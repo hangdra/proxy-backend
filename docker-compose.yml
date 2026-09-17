@@ -1,0 +1,13 @@
+services:
+  proxy:
+    build: .
+    container_name: proxy-console
+    restart: unless-stopped
+    ports:
+      - "1080:1080"    # 代理端口
+      - "8080:8080"    # 控制台
+    volumes:
+      - ./data:/data   # 配置持久化
+    # hysteria 出站节点由镜像内置的 hysteria 客户端子进程运行，无需额外端口映射
+    # 需要连内网设备时才打开
+    # network_mode: host

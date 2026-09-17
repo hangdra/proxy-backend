@@ -1,0 +1,881 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Proxy Console</title>
+<style>
+:root{
+  --bg:#0e1014; --panel:#161a21; --panel2:#1c212a; --line:#262c37;
+  --text:#e6eaf2; --muted:#8b93a7; --accent:#4f8cff;
+  --green:#3ddc97; --red:#ff5c6c; --orange:#ffb454;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0;background:var(--bg);color:var(--text);
+  font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  -webkit-font-smoothing:antialiased;
+}
+code,pre,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+
+/* ---------- 顶栏 ---------- */
+.topbar{
+  display:flex;align-items:center;gap:18px;
+  padding:0 22px;height:58px;
+  background:#12151b;border-bottom:1px solid var(--line);
+  position:sticky;top:0;z-index:20;
+}
+.brand{font-weight:600;font-size:15px;letter-spacing:.4px;display:flex;align-items:center;gap:8px}
+.brand .logo{color:var(--accent);font-size:17px}
+.meta{margin-left:auto;display:flex;gap:16px;color:var(--muted);font-size:12px;align-items:center}
+.meta b{color:var(--text);font-weight:500}
+.pill{display:inline-flex;align-items:center;gap:6px}
+.pill i{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 8px var(--green)}
+.pill.off i{background:var(--red);box-shadow:0 0 8px var(--red)}
+
+/* ---------- 按钮 ---------- */
+.btn{
+  background:var(--panel2);border:1px solid #2b3340;color:var(--text);
+  padding:8px 14px;border-radius:8px;cursor:pointer;font-size:13px;
+  font-family:inherit;transition:.15s;white-space:nowrap;
+}
+.btn:hover{background:#232a35;border-color:#3a4454}
+.btn:active{transform:translateY(1px)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:500}
+.btn.primary:hover{background:#3d7bf0;border-color:#3d7bf0}
+.btn.primary:disabled{opacity:.35;cursor:not-allowed;transform:none}
+.btn.sm{padding:5px 10px;font-size:12px;border-radius:7px}
+.btn.danger{color:var(--red)}
+.btn.danger:hover{background:#2a1a1e;border-color:#5a2a33}
+.btn.ghost{background:transparent;border-color:transparent;color:var(--muted)}
+.btn.ghost:hover{background:var(--panel2);color:var(--text)}
+
+/* ---------- Tabs ---------- */
+.tabs{
+  display:flex;gap:2px;padding:0 22px;background:#12151b;
+  border-bottom:1px solid var(--line);position:sticky;top:58px;z-index:19;
+}
+.tab{
+  background:none;border:none;color:var(--muted);padding:12px 14px;
+  cursor:pointer;font-size:13.5px;font-family:inherit;
+  border-bottom:2px solid transparent;transition:.15s;margin-bottom:-1px;
+}
+.tab:hover{color:#c3cad8}
+.tab.active{color:var(--text);border-bottom-color:var(--accent)}
+
+/* ---------- 布局 ---------- */
+main{padding:24px 22px 80px;max-width:920px;margin:0 auto}
+.pane{display:none;animation:fade .18s ease}
+.pane.active{display:block}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+
+.pane-head{display:flex;align-items:flex-start;gap:16px;margin-bottom:16px}
+.pane-head h2{margin:0 0 4px;font-size:15px;font-weight:600}
+.pane-head .hint{margin:0;color:var(--muted);font-size:12.5px;line-height:1.6}
+.pane-head > div:first-child{flex:1}
+
+/* ---------- 卡片 ---------- */
+.list{display:flex;flex-direction:column;gap:9px}
+.card{
+  display:flex;align-items:center;gap:14px;
+  background:var(--panel);border:1px solid #232a35;border-radius:11px;
+  padding:13px 15px;transition:.15s;
+}
+.card:hover{border-color:#2f3947;background:#181d25}
+.card.off{opacity:.5}
+.card-body{flex:1;min-width:0}
+.card-title{display:flex;align-items:center;gap:9px;font-size:13.5px;flex-wrap:wrap}
+.card-title strong{font-weight:600}
+.card-sub{color:var(--muted);font-size:12px;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card-actions{display:flex;gap:5px;flex-shrink:0}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--green);flex-shrink:0}
+.dot.proxy{background:var(--accent)}
+.dot.reject{background:var(--red)}
+.tag{
+  font-size:10.5px;padding:2px 7px;border-radius:5px;background:#232a35;
+  color:var(--muted);letter-spacing:.5px;text-transform:uppercase;font-weight:500;
+}
+.tag.final{background:#1d3a2c;color:var(--green)}
+.tag.idx{background:transparent;border:1px solid #2b3340;color:var(--muted);min-width:22px;text-align:center}
+.empty{
+  padding:36px;text-align:center;color:var(--muted);font-size:13px;
+  border:1px dashed #2b3340;border-radius:11px;
+}
+
+/* ---------- 表单 ---------- */
+.form{background:var(--panel);border:1px solid #232a35;border-radius:11px;padding:20px}
+.field{margin-bottom:15px}
+.field:last-child{margin-bottom:0}
+.field label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px;font-weight:500}
+.field .hint{display:block;font-size:11.5px;color:#5f6879;margin-top:5px}
+input,select{
+  width:100%;background:#0d1015;border:1px solid #2b3340;color:var(--text);
+  padding:9px 11px;border-radius:8px;font-size:13px;font-family:inherit;transition:.15s;
+}
+input:focus,select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(79,140,255,.12)}
+input::placeholder{color:#4a5262}
+select{cursor:pointer;appearance:none;
+  background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'><path d='M2 4l4 4 4-4' stroke='%238b93a7' stroke-width='1.5' fill='none' stroke-linecap='round'/></svg>");
+  background-repeat:no-repeat;background-position:right 11px center;padding-right:30px;
+}
+.row{display:flex;gap:12px}
+.grow{flex:1;min-width:0}
+.w120{width:120px;flex-shrink:0}
+.switch{display:flex;align-items:center;gap:9px;cursor:pointer;user-select:none}
+.switch input{width:auto;accent-color:var(--accent);cursor:pointer}
+
+/* ---------- 模态框 ---------- */
+.mask{
+  position:fixed;inset:0;background:rgba(5,7,10,.72);backdrop-filter:blur(3px);
+  display:flex;align-items:center;justify-content:center;z-index:100;padding:20px;
+  animation:fade .15s ease;
+}
+.modal{
+  background:var(--panel);border:1px solid #2b3340;border-radius:13px;
+  width:100%;max-width:500px;max-height:88vh;display:flex;flex-direction:column;
+  box-shadow:0 22px 60px rgba(0,0,0,.55);
+}
+.modal-head{padding:16px 20px;font-weight:600;font-size:14px;border-bottom:1px solid #232a35}
+.modal-body{padding:20px;overflow:auto}
+.modal-foot{padding:14px 20px;display:flex;justify-content:flex-end;gap:8px;border-top:1px solid #232a35}
+
+/* ---------- Toast ---------- */
+.toast{
+  position:fixed;bottom:26px;left:50%;transform:translate(-50%,16px);
+  background:var(--panel2);border:1px solid #2b3340;color:var(--text);
+  padding:11px 20px;border-radius:9px;font-size:13px;z-index:300;
+  opacity:0;pointer-events:none;transition:.22s;
+  box-shadow:0 10px 30px rgba(0,0,0,.5);
+}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+.toast.error{border-color:#5a2a33;color:#ff8b96}
+.toast.ok{border-color:#1d3a2c;color:var(--green)}
+
+::-webkit-scrollbar{width:9px;height:9px}
+::-webkit-scrollbar-thumb{background:#2b3340;border-radius:5px}
+::-webkit-scrollbar-thumb:hover{background:#3a4454}
+::-webkit-scrollbar-track{background:transparent}
+
+@media (max-width:640px){
+  .topbar{padding:0 14px;gap:10px}
+  .meta{display:none}
+  main{padding:18px 14px 70px}
+  .card{flex-direction:column;align-items:stretch}
+  .card-actions{justify-content:flex-end}
+  .row{flex-direction:column;gap:0}
+  .w120{width:100%}
+}
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand"><span class="logo">◈</span> Proxy Console</div>
+  <div class="meta" id="meta"></div>
+  <button class="btn primary" id="saveBtn" disabled>保存配置</button>
+</header>
+
+<nav class="tabs">
+  <button class="tab active" data-tab="nodes">出站节点</button>
+  <button class="tab" data-tab="rules">分流规则</button>
+  <button class="tab" data-tab="settings">全局设置</button>
+</nav>
+
+<main>
+  <!-- 节点 -->
+  <section class="pane active" id="pane-nodes">
+    <div class="pane-head">
+      <div>
+        <h2>出站节点</h2>
+        <p class="hint">流量最终从哪个出口发出。DIRECT 表示直连；HTTP / SOCKS5 / Hysteria 表示经上游代理转发。</p>
+      </div>
+      <button class="btn" id="addNodeBtn">+ 新建节点</button>
+    </div>
+    <div class="list" id="nodeList"></div>
+  </section>
+
+  <!-- 规则 -->
+  <section class="pane" id="pane-rules">
+    <div class="pane-head">
+      <div>
+        <h2>分流规则</h2>
+        <p class="hint">自上而下逐条匹配，命中第一条即生效。全部未命中时使用「默认出站」。</p>
+      </div>
+      <button class="btn" id="addRuleBtn">+ 新建规则</button>
+    </div>
+    <div class="list" id="ruleList"></div>
+  </section>
+
+  <!-- 设置 -->
+  <section class="pane" id="pane-settings">
+    <div class="pane-head">
+      <div>
+        <h2>全局设置</h2>
+        <p class="hint">监听地址的修改需要重启容器后生效；其余配置即时生效。</p>
+      </div>
+    </div>
+    <div class="form" id="settingsForm"></div>
+  </section>
+</main>
+
+<div id="toast" class="toast"></div>
+<div id="modalRoot"></div>
+
+<script>
+/* ============================================================
+ *  工具函数
+ * ============================================================ */
+const $  = (sel, el = document) => el.querySelector(sel);
+const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
+const esc = s => String(s ?? '').replace(/[&<>"']/g,
+  c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, opts);
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = { error: text }; }
+  if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
+  return data;
+}
+
+let toastTimer = null;
+function toast(msg, type = '') {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.className = 'toast show ' + type;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.className = 'toast ' + type, 2400);
+}
+
+/* ============================================================
+ *  状态
+ * ============================================================ */
+let cfg = null;
+let dirty = false;
+
+function markDirty() {
+  dirty = true;
+  $('#saveBtn').disabled = false;
+}
+
+function clearDirty() {
+  dirty = false;
+  $('#saveBtn').disabled = true;
+}
+
+/* ============================================================
+ *  Tab 切换
+ * ============================================================ */
+$$('.tab').forEach(t => t.addEventListener('click', () => {
+  $$('.tab').forEach(x => x.classList.toggle('active', x === t));
+  $$('.pane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + t.dataset.tab));
+}));
+
+/* ============================================================
+ *  渲染 —— 节点
+ * ============================================================ */
+function renderNodes() {
+  const list = $('#nodeList');
+  const items = cfg.outbounds || [];
+  if (!items.length) {
+    list.innerHTML = `<div class="empty">还没有出站节点，点击右上角「新建节点」开始。</div>`;
+    return;
+  }
+
+  list.innerHTML = items.map((ob, i) => {
+    const isDirect = (ob.type || 'direct') === 'direct';
+    const authed = ob.type === 'hysteria' ? !!ob.auth : !!ob.username;
+    const sub = isDirect
+      ? '直连互联网 · 不经过任何上游'
+      : `${esc(ob.server || '—')}:${esc(ob.port || '—')}` +
+        (authed ? (ob.type === 'hysteria' ? ' · Hysteria 认证已配置' : ' · 已启用认证') : '') +
+        (ob.remark ? ' · ' + esc(ob.remark) : '');
+    const isFinal = ob.name === cfg.final_outbound;
+
+    return `
+      <div class="card" data-i="${i}">
+        <span class="dot ${isDirect ? '' : 'proxy'}"></span>
+        <div class="card-body">
+          <div class="card-title">
+            <strong>${esc(ob.name)}</strong>
+            <span class="tag">${esc(ob.type || 'direct')}</span>
+            ${isFinal ? '<span class="tag final">默认出口</span>' : ''}
+          </div>
+          <div class="card-sub">${sub}</div>
+        </div>
+        <div class="card-actions">
+          <button class="btn sm" data-act="test">测试</button>
+          <button class="btn sm" data-act="edit">编辑</button>
+          <button class="btn sm danger" data-act="del">删除</button>
+        </div>
+      </div>`;
+  }).join('');
+}
+
+$('#nodeList').addEventListener('click', async e => {
+  const btn = e.target.closest('button[data-act]');
+  if (!btn) return;
+  const i = +btn.closest('.card').dataset.i;
+  const act = btn.dataset.act;
+
+  if (act === 'edit') return nodeModal(i);
+  if (act === 'del') {
+    const ob = cfg.outbounds[i];
+    const used = (cfg.rules || []).filter(r => r.outbound === ob.name).length;
+    let msg = `确定删除节点「${ob.name}」？`;
+    if (used) msg += `\n\n注意：有 ${used} 条规则正在引用它。`;
+    if (cfg.final_outbound === ob.name) msg += `\n\n它当前是默认出口，删除后请重新指定。`;
+    if (!confirm(msg)) return;
+
+    cfg.outbounds.splice(i, 1);
+    if (cfg.final_outbound === ob.name) {
+      cfg.final_outbound = (cfg.outbounds[0] || {}).name || '';
+    }
+    markDirty();
+    renderNodes();
+    renderRules();
+    renderSettings();
+    return;
+  }
+
+  if (act === 'test') {
+    if (dirty) {
+      toast('有未保存的改动，请先点击「保存配置」再测试', 'error');
+      return;
+    }
+    btn.disabled = true;
+    const old = btn.textContent;
+    btn.textContent = '测试中…';
+    try {
+      const r = await api('/api/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ outbound: cfg.outbounds[i].name })
+      });
+      if (r.ok) toast(`「${cfg.outbounds[i].name}」连通正常 · ${r.latency_ms} ms`, 'ok');
+      else toast(`连接失败：${r.error}`, 'error');
+    } catch (err) {
+      toast('测试失败：' + err.message, 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  }
+});
+
+/* ============================================================
+ *  渲染 —— 规则
+ * ============================================================ */
+const RULE_LABEL = {
+  'domain':        '域名完全匹配',
+  'domain-suffix': '域名后缀匹配',
+  'domain-keyword':'域名关键词',
+  'ip-cidr':       'IP 段',
+  'final':         '兜底（全部匹配）'
+};
+
+function renderRules() {
+  const list = $('#ruleList');
+  const rules = cfg.rules || [];
+  if (!rules.length) {
+    list.innerHTML = `<div class="empty">暂无规则，所有流量都会走默认出口「${esc(cfg.final_outbound || '—')}」。</div>`;
+    return;
+  }
+
+  list.innerHTML = rules.map((r, i) => `
+    <div class="card ${r.enabled ? '' : 'off'}" data-i="${i}">
+      <span class="tag idx">${i + 1}</span>
+      <div class="card-body">
+        <div class="card-title">
+          <strong>${esc(r.value || (r.type === 'final' ? '＊' : '—'))}</strong>
+          <span class="tag">${esc(r.type)}</span>
+          ${r.enabled ? '' : '<span class="tag">已停用</span>'}
+        </div>
+        <div class="card-sub">${esc(RULE_LABEL[r.type] || r.type)} → 出口 <b>${esc(r.outbound)}</b>${r.remark ? ' · ' + esc(r.remark) : ''}</div>
+      </div>
+      <div class="card-actions">
+        <button class="btn sm ghost" data-act="up"   ${i === 0 ? 'disabled' : ''}>↑</button>
+        <button class="btn sm ghost" data-act="down" ${i === rules.length - 1 ? 'disabled' : ''}>↓</button>
+        <button class="btn sm" data-act="toggle">${r.enabled ? '停用' : '启用'}</button>
+        <button class="btn sm" data-act="edit">编辑</button>
+        <button class="btn sm danger" data-act="del">删除</button>
+      </div>
+    </div>`).join('');
+}
+
+$('#ruleList').addEventListener('click', e => {
+  const btn = e.target.closest('button[data-act]');
+  if (!btn || btn.disabled) return;
+  const i = +btn.closest('.card').dataset.i;
+  const act = btn.dataset.act;
+  const rules = cfg.rules;
+
+  if (act === 'up' && i > 0) {
+    [rules[i - 1], rules[i]] = [rules[i], rules[i - 1]];
+  } else if (act === 'down' && i < rules.length - 1) {
+    [rules[i + 1], rules[i]] = [rules[i], rules[i + 1]];
+  } else if (act === 'toggle') {
+    rules[i].enabled = !rules[i].enabled;
+  } else if (act === 'del') {
+    rules.splice(i, 1);
+  } else if (act === 'edit') {
+    return ruleModal(i);
+  } else {
+    return;
+  }
+  markDirty();
+  renderRules();
+});
+
+/* ============================================================
+ *  渲染 —— 设置
+ * ============================================================ */
+function renderSettings() {
+  const outOpts = (cfg.outbounds || [])
+    .map(o => `<option value="${esc(o.name)}" ${o.name === cfg.final_outbound ? 'selected' : ''}>${esc(o.name)}</option>`)
+    .join('');
+
+  $('#settingsForm').innerHTML = `
+    <div class="row">
+      <div class="field grow">
+        <label>代理监听地址</label>
+        <input data-key="proxy_listen" value="${esc(cfg.proxy_listen)}" placeholder=":1080">
+        <span class="hint">HTTP / SOCKS5 混合端口，修改后需重启容器</span>
+      </div>
+      <div class="field grow">
+        <label>Web 控制台监听地址</label>
+        <input data-key="web_listen" value="${esc(cfg.web_listen)}" placeholder=":8080">
+        <span class="hint">本页面的访问端口，修改后需重启容器</span>
+      </div>
+    </div>
+
+    <div class="field">
+      <label>默认出口（兜底）</label>
+      <select id="finalSel">${outOpts || '<option value="">（无可用节点）</option>'}</select>
+      <span class="hint">所有规则都未命中时使用的出站节点</span>
+    </div>
+
+    <div class="field">
+      <label>连通性测试目标</label>
+      <input data-key="test_target" value="${esc(cfg.test_target || '')}" placeholder="1.1.1.1:443">
+      <span class="hint">「测试」按钮探测的 host:port，请填当前网络可达的地址（如 bing.com:443）</span>
+    </div>
+
+    <div class="row">
+      <div class="field grow">
+        <label>控制台用户名（可选）</label>
+        <input data-key="web_username" value="${esc(cfg.web_username || '')}" placeholder="留空则不启用认证">
+      </div>
+      <div class="field grow">
+        <label>控制台密码</label>
+        <input data-key="web_password" type="password" value="${esc(cfg.web_password || '')}" placeholder="留空则不启用认证">
+      </div>
+    </div>
+  `;
+
+  $('#finalSel').addEventListener('change', e => {
+    cfg.final_outbound = e.target.value;
+    markDirty();
+    renderNodes();
+  });
+}
+
+$('#settingsForm').addEventListener('input', e => {
+  const k = e.target.dataset.key;
+  if (!k) return;
+  cfg[k] = e.target.value;
+  markDirty();
+});
+
+/* ============================================================
+ *  模态框
+ * ============================================================ */
+function openModal(title, bodyHTML, onConfirm) {
+  const root = $('#modalRoot');
+  root.innerHTML = `
+    <div class="mask">
+      <div class="modal">
+        <div class="modal-head">${esc(title)}</div>
+        <div class="modal-body">${bodyHTML}</div>
+        <div class="modal-foot">
+          <button class="btn" data-close>取消</button>
+          <button class="btn primary" data-ok>确定</button>
+        </div>
+      </div>
+    </div>`;
+
+  const mask = $('.mask', root);
+  const close = () => { root.innerHTML = ''; };
+
+  mask.addEventListener('click', e => {
+    if (e.target === mask || e.target.hasAttribute('data-close')) close();
+  });
+  document.addEventListener('keydown', function onEsc(e) {
+    if (e.key === 'Escape') { close(); document.removeEventListener('keydown', onEsc); }
+  });
+
+  $('[data-ok]', mask).addEventListener('click', () => {
+    if (onConfirm(mask) !== false) close();
+  });
+
+  return mask;
+}
+
+/* ============================================================
+ *  节点编辑
+ * ============================================================ */
+function nodeModal(index) {
+  const isNew = index < 0;
+  const ob = isNew
+    ? { name: '', type: 'socks5', server: '', port: 1080, username: '', password: '',
+        auth: '', sni: '', obfs: '', insecure: false, protocol: 'udp', alpn: '',
+        up_mbps: '', down_mbps: '', remark: '' }
+    : { ...cfg.outbounds[index] };
+
+  const html = `
+    <div class="field">
+      <label>节点名称</label>
+      <input id="f-name" value="${esc(ob.name)}" placeholder="例如：香港节点">
+      <span class="hint">名称唯一，规则中通过它来引用</span>
+    </div>
+
+    <div class="field">
+      <label>类型</label>
+      <select id="f-type">
+        <option value="direct">direct —— 直连</option>
+        <option value="http">http —— HTTP 上游代理</option>
+        <option value="socks5">socks5 —— SOCKS5 上游代理</option>
+        <option value="hysteria">hysteria —— Hysteria 上游代理</option>
+      </select>
+    </div>
+
+    <div id="f-remote">
+      <div class="row">
+        <div class="field grow">
+          <label>服务器地址</label>
+          <input id="f-server" value="${esc(ob.server)}" placeholder="1.2.3.4 或 example.com">
+        </div>
+        <div class="field w120">
+          <label>端口</label>
+          <input id="f-port" type="number" min="1" max="65535" value="${ob.port || ''}" placeholder="1080">
+        </div>
+      </div>
+      <div class="row" id="f-auth-cred">
+        <div class="field grow">
+          <label>用户名（可选）</label>
+          <input id="f-user" value="${esc(ob.username || '')}" autocomplete="off">
+        </div>
+        <div class="field grow">
+          <label>密码（可选）</label>
+          <input id="f-pass" type="password" value="${esc(ob.password || '')}" autocomplete="new-password">
+        </div>
+      </div>
+    </div>
+
+    <div id="f-hysteria">
+      <div class="field">
+        <label>认证口令 auth（必填）</label>
+        <input id="f-auth" type="password" value="${esc(ob.auth || '')}" autocomplete="new-password" placeholder="服务端配置的认证口令">
+        <span class="hint">与服务端的 auth 一致</span>
+      </div>
+      <div class="row">
+        <div class="field grow">
+          <label>协议</label>
+          <select id="f-protocol">
+            <option value="udp">udp —— UDP（默认）</option>
+            <option value="wechat-video">wechat-video —— 伪装微信视频</option>
+            <option value="faketcp">faketcp —— 伪装 TCP</option>
+          </select>
+        </div>
+        <div class="field grow">
+          <label>ALPN（可选）</label>
+          <input id="f-alpn" value="${esc(ob.alpn || '')}" placeholder="h3">
+        </div>
+      </div>
+      <div class="row">
+        <div class="field grow">
+          <label>SNI（可选）</label>
+          <input id="f-sni" value="${esc(ob.sni || '')}" placeholder="伪装域名，留空用服务器地址">
+        </div>
+        <div class="field grow">
+          <label>混淆口令 obfs（可选）</label>
+          <input id="f-obfs" type="password" value="${esc(ob.obfs || '')}" autocomplete="new-password" placeholder="服务端 obfs 口令，留空关闭">
+        </div>
+      </div>
+      <div class="row">
+        <div class="field grow">
+          <label>上行带宽 Mbps（可选）</label>
+          <input id="f-up" type="number" min="0" value="${esc(ob.up_mbps || '')}" placeholder="如 100">
+        </div>
+        <div class="field grow">
+          <label>下行带宽 Mbps（可选）</label>
+          <input id="f-down" type="number" min="0" value="${esc(ob.down_mbps || '')}" placeholder="如 200">
+        </div>
+      </div>
+      <div class="field">
+        <label class="switch">
+          <input type="checkbox" id="f-insecure" ${ob.insecure ? 'checked' : ''}>
+          <span>跳过证书校验（TLS 允许不安全）</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="field">
+      <label>备注（可选）</label>
+      <input id="f-remark" value="${esc(ob.remark || '')}" placeholder="随便写点什么">
+    </div>
+  `;
+
+  const mask = openModal(isNew ? '新建节点' : '编辑节点', html, m => {
+    const name = $('#f-name', m).value.trim();
+    if (!name) { toast('请填写节点名称', 'error'); return false; }
+    if (cfg.outbounds.some((o, i) => i !== index && o.name === name)) {
+      toast('名称已被占用', 'error'); return false;
+    }
+
+    const type = $('#f-type', m).value;
+    const item = {
+      name,
+      type,
+      server:   $('#f-server', m).value.trim(),
+      port:     parseInt($('#f-port', m).value, 10) || 0,
+      username: $('#f-user', m).value.trim(),
+      password: $('#f-pass', m).value,
+      auth:     $('#f-auth', m).value.trim(),
+      sni:      $('#f-sni', m).value.trim(),
+      obfs:     $('#f-obfs', m).value.trim(),
+      insecure: $('#f-insecure', m).checked,
+      protocol: $('#f-protocol', m).value,
+      alpn:     $('#f-alpn', m).value.trim(),
+      up_mbps:  parseInt($('#f-up', m).value, 10) || 0,
+      down_mbps: parseInt($('#f-down', m).value, 10) || 0,
+      remark:   $('#f-remark', m).value.trim()
+    };
+
+    if (type !== 'direct') {
+      if (!item.server) { toast('请填写服务器地址', 'error'); return false; }
+      if (!item.port || item.port < 1 || item.port > 65535) { toast('端口不合法', 'error'); return false; }
+      if (type === 'hysteria' && !item.auth) { toast('请填写 hysteria 认证口令 auth', 'error'); return false; }
+    } else {
+      item.server = ''; item.port = 0; item.username = ''; item.password = '';
+      item.auth = ''; item.sni = ''; item.obfs = ''; item.insecure = false;
+      item.protocol = ''; item.alpn = '';
+      item.up_mbps = 0; item.down_mbps = 0;
+    }
+
+    const oldName = isNew ? null : cfg.outbounds[index].name;
+
+    if (isNew) {
+      cfg.outbounds.push(item);
+    } else {
+      cfg.outbounds[index] = item;
+      // 名称变更时同步更新引用
+      if (oldName && oldName !== name) {
+        (cfg.rules || []).forEach(r => { if (r.outbound === oldName) r.outbound = name; });
+        if (cfg.final_outbound === oldName) cfg.final_outbound = name;
+      }
+    }
+
+    markDirty();
+    renderNodes();
+    renderRules();
+    renderSettings();
+    return true;
+  });
+
+  const sel = $('#f-type', mask);
+  sel.value = ob.type || 'socks5';
+  $('#f-protocol', mask).value = ob.protocol || 'udp';
+  const toggle = () => {
+    const t = sel.value;
+    $('#f-remote', mask).style.display = t === 'direct' ? 'none' : '';
+    $('#f-auth-cred', mask).style.display = (t === 'http' || t === 'socks5') ? '' : 'none';
+    $('#f-hysteria', mask).style.display = t === 'hysteria' ? '' : 'none';
+  };
+  sel.addEventListener('change', toggle);
+  toggle();
+}
+
+/* ============================================================
+ *  规则编辑
+ * ============================================================ */
+function ruleModal(index) {
+  const isNew = index < 0;
+  const r = isNew
+    ? { id: '', type: 'domain-suffix', value: '', outbound: cfg.final_outbound || '', enabled: true, remark: '' }
+    : { ...cfg.rules[index] };
+
+  const outOpts = (cfg.outbounds || [])
+    .map(o => `<option value="${esc(o.name)}">${esc(o.name)}</option>`).join('');
+
+  const html = `
+    <div class="field">
+      <label>规则类型</label>
+      <select id="f-type">
+        <option value="domain-suffix">域名后缀匹配 —— 如 google.com</option>
+        <option value="domain">域名完全匹配 —— 如 www.google.com</option>
+        <option value="domain-keyword">域名关键词 —— 如 google</option>
+        <option value="ip-cidr">IP 段 —— 如 8.8.8.0/24</option>
+        <option value="final">兜底 —— 匹配全部</option>
+      </select>
+    </div>
+
+    <div class="field" id="f-value-wrap">
+      <label>匹配值</label>
+      <input id="f-value" value="${esc(r.value)}" placeholder="google.com">
+      <span class="hint" id="f-value-hint"></span>
+    </div>
+
+    <div class="field">
+      <label>使用出口</label>
+      <select id="f-out">${outOpts}</select>
+    </div>
+
+    <div class="field">
+      <label class="switch">
+        <input type="checkbox" id="f-enabled" ${r.enabled ? 'checked' : ''}>
+        <span>启用此规则</span>
+      </label>
+    </div>
+
+    <div class="field">
+      <label>备注（可选）</label>
+      <input id="f-remark" value="${esc(r.remark || '')}">
+    </div>
+  `;
+
+  const HINTS = {
+    'domain-suffix':  '匹配该域名及其所有子域名',
+    'domain':         '只匹配这个确切的域名',
+    'domain-keyword': '域名中包含该字符串即命中',
+    'ip-cidr':        '目标为 IP 字面量时按网段匹配',
+    'final':          '无需填写匹配值，匹配所有剩余流量'
+  };
+
+  const mask = openModal(isNew ? '新建规则' : '编辑规则', html, m => {
+    const type  = $('#f-type', m).value;
+    const value = $('#f-value', m).value.trim();
+    const out   = $('#f-out', m).value;
+
+    if (type !== 'final' && !value) { toast('请填写匹配值', 'error'); return false; }
+    if (type === 'ip-cidr' && !/^\d+\.\d+\.\d+\.\d+\/\d+$/.test(value) && !value.includes(':')) {
+      toast('IP 段格式示例：8.8.8.0/24', 'error'); return false;
+    }
+    if (!out) { toast('请选择出口节点', 'error'); return false; }
+
+    const item = {
+      id: r.id || (Date.now().toString(36) + Math.random().toString(36).slice(2, 7)),
+      type,
+      value: type === 'final' ? '' : value,
+      outbound: out,
+      enabled: $('#f-enabled', m).checked,
+      remark: $('#f-remark', m).value.trim()
+    };
+
+    if (isNew) cfg.rules.push(item);
+    else cfg.rules[index] = item;
+
+    markDirty();
+    renderRules();
+    return true;
+  });
+
+  const sel = $('#f-type', mask);
+  sel.value = r.type;
+
+  const refresh = () => {
+    const t = sel.value;
+    $('#f-value-wrap', mask).style.display = t === 'final' ? 'none' : '';
+    $('#f-value-hint', mask).textContent = HINTS[t] || '';
+    const ph = { 'domain-suffix': 'google.com', 'domain': 'www.google.com',
+                 'domain-keyword': 'google', 'ip-cidr': '8.8.8.0/24' };
+    if (ph[t]) $('#f-value', mask).placeholder = ph[t];
+  };
+  sel.addEventListener('change', refresh);
+  refresh();
+
+  $('#f-out', mask).value = r.outbound || (cfg.outbounds[0] || {}).name || '';
+}
+
+/* ============================================================
+ *  保存
+ * ============================================================ */
+$('#saveBtn').addEventListener('click', async () => {
+  const btn = $('#saveBtn');
+  btn.disabled = true;
+  btn.textContent = '保存中…';
+  try {
+    const r = await api('/api/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(cfg)
+    });
+    clearDirty();
+    toast(r.restart_required ? '已保存 · 监听地址变更需重启容器生效' : '配置已保存并即时生效', 'ok');
+    const fresh = await api('/api/config');
+    cfg = fresh;
+    renderAll();
+  } catch (e) {
+    toast('保存失败：' + e.message, 'error');
+    btn.disabled = false;
+  } finally {
+    btn.textContent = '保存配置';
+  }
+});
+
+/* ============================================================
+ *  状态轮询
+ * ============================================================ */
+async function pollStatus() {
+  try {
+    const s = await api('/api/status');
+    $('#meta').innerHTML = `
+      <span class="pill ${s.running ? '' : 'off'}"><i></i>${s.running ? '运行中' : '已停止'}</span>
+      <span>入站 <b>${esc(s.proxy_listen)}</b></span>
+      <span>活跃 <b>${s.connections}</b></span>
+      <span>累计 <b>${s.total_connections}</b></span>
+      <span>运行 <b>${esc(s.uptime)}</b></span>`;
+  } catch {
+    $('#meta').innerHTML = `<span class="pill off"><i></i>连接中断</span>`;
+  }
+}
+
+/* ============================================================
+ *  启动
+ * ============================================================ */
+function renderAll() {
+  renderNodes();
+  renderRules();
+  renderSettings();
+}
+
+async function init() {
+  try {
+    cfg = await api('/api/config');
+  } catch (e) {
+    document.body.innerHTML =
+      `<div style="padding:60px;text-align:center;color:#8b93a7;font-family:sans-serif">
+         <h2 style="color:#e6eaf2">无法加载配置</h2>
+         <p>${esc(e.message)}</p>
+         <p style="font-size:12px">若已设置控制台账号密码，请确认浏览器已通过认证。</p>
+       </div>`;
+    return;
+  }
+  renderAll();
+  pollStatus();
+  setInterval(pollStatus, 5000);
+}
+
+$('#addNodeBtn').addEventListener('click', () => nodeModal(-1));
+$('#addRuleBtn').addEventListener('click', () => ruleModal(-1));
+
+window.addEventListener('beforeunload', e => {
+  if (dirty) { e.preventDefault(); e.returnValue = ''; }
+});
+
+init();
+</script>
+</body>
+</html>
