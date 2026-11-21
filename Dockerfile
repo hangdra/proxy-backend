@@ -1,21 +1,20 @@
 FROM python:3.11-slim
 
 WORKDIR /app
-COPY main.py index.html ./
+COPY main.py index.html singbox_support.py ./
 
-# 内置官方 hysteria 客户端二进制（Hysteria v1，最后一个 v1 tag），用于 hysteria 出站节点
-ARG TARGETARCH
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
- && case "${TARGETARCH:-amd64}" in \
-      arm64) A=arm64 ;; \
-      arm)   A=arm ;; \
-      386)   A=386 ;; \
-      *)     A=amd64 ;; \
-    esac \
- && curl -fL -o /usr/local/bin/hysteria \
-      "https://github.com/apernet/hysteria/releases/download/v1.3.5/hysteria-linux-${A}" \
- && chmod +x /usr/local/bin/hysteria \
- && apt-get purge -y curl && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
+# 内置官方 hysteria 客户端二进制（Hysteria v1.3.5，静态链接），用于 hysteria 出站节点。
+# 该二进制为架构相关（当前仓库内为 linux/arm64）。如需其它架构，请从
+#   https://github.com/apernet/hysteria/releases/download/v1.3.5/hysteria-linux-<arch>
+# 下载对应版本并重命名为 ./hysteria-bin 后重新构建。
+COPY hysteria-bin /usr/local/bin/hysteria
+RUN chmod +x /usr/local/bin/hysteria
+
+# 内置 sing-box（当前为 v1.14.4 linux/arm64），用于 VLESS / VMess / Hysteria2 /
+# Trojan / Shadowsocks 等出站节点。其它架构请从 https://github.com/SagerNet/sing-box/releases
+# 下载对应二进制并重命名为 ./singbox-bin。
+COPY singbox-bin /usr/local/bin/sing-box
+RUN chmod +x /usr/local/bin/sing-box
 
 ENV DATA_DIR=/data \
     PYTHONUNBUFFERED=1
