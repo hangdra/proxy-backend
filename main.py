@@ -17,6 +17,7 @@ BASE_DIR    = os.path.dirname(os.path.abspath(__file__))
 # 容器里仍由环境变量 DATA_DIR=/data 覆盖。
 DATA_DIR    = os.environ.get("DATA_DIR") or os.path.join(BASE_DIR, "data")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+NODE_STATS_PATH = os.path.join(DATA_DIR, "node_stats.json")
 INDEX_PATH  = os.path.join(BASE_DIR, "index.html")
 START_TIME  = time.time()
 DEFAULT_TEST_TARGET = "1.1.1.1:443"
@@ -34,6 +35,25 @@ MAX_AUTO_RULES = 500
 MAX_AUTO_DIRECT_RULES = 500
 AUTO_RULE_REMARK = "自动学习：直连失败后改走默认代理出口"
 AUTO_DIRECT_REMARK = "自动学习：直连成功，记录为直连分流"
+# 自动直连规则连续失败多少次后，降级为代理规则。
+# GFW 对同一域名常常时通时不通，只凭一次直连成功就永久钉成 DIRECT，
+# 会让后续每次请求都先撞一次直连超时。失败到阈值就改回代理。
+DEMOTE_AFTER_FAILURES = 3
+# TLS 探测失败说明线路确定不可用（典型是 TCP 放行、带 SNI 的 ClientHello 被重置），
+# 不再等多次失败，直接把自动直连规则降级成代理规则。
+DEMOTE_AFTER_TLS_FAILURES = 1
+# 自动直连规则最近一次 TLS 探测通过的时间（单调时钟，仅内存）。
+# 443 端口的自动直连规则在使用前会复核一次真实 TLS 握手，通过后 TTL 内复用结果，
+# 避免每条连接都多开一次握手；TTL 过期后会重新探测，防止线路后来被墙仍一直走直连。
+AUTO_DIRECT_VERIFY_TTL = 300
+AUTO_DIRECT_VERIFIED = {}
+# 默认代理故障切换：默认出口连不上时，按历史测速速度从快到慢挑候选节点，
+# 逐个做一次真实 HTTP(S) 探测，第一个能通的直接设为新的默认代理。
+FAILOVER_TEST_TARGET = "https://www.gstatic.com/generate_204"
+FAILOVER_PROBE_TIMEOUT = 4.0       # 单个候选节点的探测超时（秒）
+FAILOVER_MAX_CANDIDATES = 8        # 一次故障最多测试几个候选
+FAILOVER_MIN_INTERVAL = 8.0        # 两次切换尝试之间的最小间隔（秒）
+FAILOVER_RETRY_INTERVAL = 60.0     # 所有候选都失败后，多久再试（秒）
 # 分流规则里的保留出口名：始终指向当前的「默认代理出口」。
 # 这样切换默认代理时，所有走代理的规则会一起跟着切换。
 PROXY_ALIAS = "PROXY"
@@ -740,10 +760,10 @@ LEARN_LOCK = asyncio.Lock()
 
 
 async def learn_route(host, outbound=PROXY_ALIAS, kind="proxy"):
-    """自动学习一条分流规则并持久化。
+    """自动学习一条分流规则并持久化，返回新建的规则（未添加时返回 False）。
 
     kind=proxy：直连失败、默认代理连接成功；
-    kind=direct：未命中规则且直连成功。
+    kind=direct：未命中规则且直连已通过真实 TLS 握手验证。
     """
     h = normalize_host(host)
     if not h or match_bypass(h):
@@ -770,14 +790,59 @@ async def learn_route(host, outbound=PROXY_ALIAS, kind="proxy"):
             print(f"[learn] {h} 直连成功，已添加直连规则 {rule['type']} {rule['value']}",
                   flush=True)
         else:
-            print(f"[learn] {h} 直连失败，已添加规则 {rule['type']} {rule['value']} "
+            print(f"[learn] {h} 直连不可用，已添加规则 {rule['type']} {rule['value']} "
                   f"-> 默认代理出口 {outbound}", flush=True)
+        return rule
+
+
+async def _direct_tls_ok(ob, target, timeout=5.0):
+    """用一次真实 TLS 握手验证「直连」这条路是否真的可用。
+
+    很多被墙域名 TCP 能连上（SYN 放行），但带 SNI 的 ClientHello 会被直接重置。
+    只凭 TCP 连接成功就学习「直连规则」，会把这类域名永久记成直连，
+    浏览器随后在 TLS 阶段被重置，页面图片/接口全部失败。
+    """
+    if not ob or (ob.get("type") or "direct") != "direct":
         return True
+    conn = None
+    try:
+        conn = await _open_https_tunnel(ob, target, 443, timeout)
+        return True
+    except Exception as e:
+        print(f"[learn] {target}:443 直连 TLS 探测失败: {type(e).__name__}: {e}", flush=True)
+        return False
+    finally:
+        if conn is not None:
+            await conn.close()
 
 
 def is_auto_direct_rule(rule):
     return bool(rule) and bool(rule.get("auto")) \
         and (rule.get("kind") or "proxy") == "direct"
+
+
+def _auto_direct_key(rule):
+    return (rule or {}).get("id") or f"obj-{id(rule)}"
+
+
+def auto_direct_needs_probe(rule):
+    """自动直连规则是否需要在本次使用前复核 TLS。
+
+    刚学过/刚探测通过的规则在 AUTO_DIRECT_VERIFY_TTL 内直接复用结果；
+    超过 TTL（或从未探测过，例如旧版本只按 TCP 学到的规则）就重新握手。
+    """
+    if not is_auto_direct_rule(rule):
+        return False
+    verified = AUTO_DIRECT_VERIFIED.get(_auto_direct_key(rule))
+    return verified is None or (time.monotonic() - verified) > AUTO_DIRECT_VERIFY_TTL
+
+
+def mark_auto_direct_verified(rule):
+    AUTO_DIRECT_VERIFIED[_auto_direct_key(rule)] = time.monotonic()
+
+
+def forget_auto_direct_verified(rule):
+    AUTO_DIRECT_VERIFIED.pop(_auto_direct_key(rule), None)
 
 
 SUCCESS_DIRTY = set()
@@ -819,8 +884,13 @@ async def success_counter_flusher():
             print(f"[learn] 成功次数写入配置失败: {e}", flush=True)
 
 
-def record_direct_rule_failure(rule):
-    """命中自动直连规则但连接失败时，给规则累加失败次数并持久化。"""
+def record_direct_rule_failure(rule, reason="connect"):
+    """命中自动直连规则但连接失败时，给规则累加失败次数并持久化。
+
+    - TCP 都连不上：累计 DEMOTE_AFTER_FAILURES 次后降级为代理规则；
+    - TLS 握手被重置/超时：说明 TCP 通只是假象，达到 DEMOTE_AFTER_TLS_FAILURES
+      次（默认 1 次）就立即降级，避免每次请求都先撞一次直连。
+    """
     rid = (rule or {}).get("id")
     target = None
     for r in C.get("rules", []):
@@ -831,13 +901,34 @@ def record_direct_rule_failure(rule):
         return
     target["fail_count"] = int(target.get("fail_count") or 0) + 1
     target["last_fail_at"] = time.time()
+    target["last_fail_kind"] = "tls" if reason == "tls" else "connect"
+    need = DEMOTE_AFTER_TLS_FAILURES if reason == "tls" else DEMOTE_AFTER_FAILURES
+    failed_times = target["fail_count"]
+
+    demoted = False
+    if (target.get("kind") or "") == "direct" and target["fail_count"] >= need:
+        target["outbound"] = PROXY_ALIAS
+        target["kind"] = "proxy"
+        target["fail_count"] = 0
+        target["demoted_at"] = time.time()
+        target["remark"] = "自动降级：直连被 TLS 重置/反复失败，已改走默认代理出口"
+        forget_auto_direct_verified(target)
+        demoted = True
+
     bump_config_rev()
     try:
         save_config(C)
     except Exception as e:
         print(f"[learn] 失败次数已记录但写入配置失败: {e}", flush=True)
-    print(f"[learn] 直连规则 {target.get('value')} 连接失败，累计 "
-          f"{target['fail_count']} 次", flush=True)
+
+    label = "TLS 握手失败" if reason == "tls" else "连接失败"
+    if demoted:
+        print(f"[learn] 直连规则 {target.get('value')} {label} {failed_times} 次，"
+              f"已降级为代理规则", flush=True)
+    else:
+        print(f"[learn] 直连规则 {target.get('value')} {label}，累计 "
+              f"{target['fail_count']} 次（{need} 次后自动降级为代理）",
+              flush=True)
 
 
 # ------------------------------------------------------------------
@@ -948,65 +1039,99 @@ async def _connect(ob, host, port, timeout=15):
     return await asyncio.wait_for(establish(ob, host, port), timeout)
 
 
+async def _proxy_fallback(ob, target, port, err_msg, learn_proxy=False):
+    """直连不可用时改走默认代理出口，返回 (reader, writer, outbound, error)。"""
+    proxy = default_proxy_outbound() if C.get("auto_learn", True) else None
+    if not proxy:
+        return None, None, ob, f"{err_msg}；未配置默认代理出口"
+    try:
+        r, w = await _connect(proxy, target, port)
+    except Exception as proxy_err:
+        schedule_default_proxy_failover(proxy, target, port, proxy_err)
+        return None, None, ob, (f"{err_msg}；默认代理出口 {proxy.get('name')} 也失败"
+                                f"（{type(proxy_err).__name__}: {proxy_err}）")
+    if learn_proxy:
+        await learn_route(target, proxy["name"], "proxy")
+    return r, w, proxy, None
+
+
 async def open_tunnel(host, port):
     """按分流规则建立隧道，返回 (reader, writer, outbound, error)。
 
-    - 未命中规则时一律先直连；直连成功会学习一条直连规则；
+    - 未命中规则时一律先直连；443 端口必须再通过一次真实 TLS 握手才算
+      「直连成功」，否则改走默认代理出口并学习一条代理规则；
     - 直连失败且开启自动学习时改走默认代理出口，成功后学习一条代理规则；
-    - 命中自动直连规则但连接失败时，只累加该规则的失败次数。
+    - 命中自动直连规则时同样复核 TLS：旧版本只按 TCP 学到的坏规则会在这里
+      立即降级为代理规则，并让本次请求改走代理。
     """
     target = normalize_host(host) or host
     ob, meta = select_outbound(target)
 
     if meta.get("reason") == "rule":
+        rule = meta.get("rule")
+        auto_direct = is_auto_direct_rule(rule)
+        direct_ob = auto_direct and (ob.get("type") or "direct") == "direct"
         try:
             r, w = await _connect(ob, target, port)
-            if is_auto_direct_rule(meta.get("rule")):
-                record_direct_rule_success(meta.get("rule"))
-            return r, w, ob, None
         except Exception as direct_err:
-            rule = meta.get("rule")
-            if not is_auto_direct_rule(rule):
+            if not auto_direct:
+                # 规则指向的正好是当前默认代理：同样启动故障切换
+                if (ob.get("type") or "direct") != "direct" \
+                        and ob.get("name") == C.get("final_outbound"):
+                    schedule_default_proxy_failover(ob, target, port, direct_err)
                 return None, None, ob, f"{type(direct_err).__name__}: {direct_err}"
-            # 自动学习的直连规则失败：记录失败次数，并临时改走默认代理出口。
-            # 规则本身保持直连，失败次数用于在控制台观察线路稳定性。
+            # 自动学习的直连规则连 TCP 都失败：记录失败次数，并临时改走默认代理出口。
             record_direct_rule_failure(rule)
-            proxy = default_proxy_outbound() if C.get("auto_learn", True) else None
-            if not proxy:
-                return None, None, ob, f"{type(direct_err).__name__}: {direct_err}"
             print(f"[route] {target}:{port} 直连规则失败: "
-                  f"{type(direct_err).__name__}: {direct_err}，改用默认代理出口 "
-                  f"{proxy.get('name')}", flush=True)
-            try:
-                r, w = await _connect(proxy, target, port)
-            except Exception as proxy_err:
-                msg = (f"直连规则失败（{type(direct_err).__name__}: {direct_err}）；"
-                       f"默认代理出口 {proxy.get('name')} 也失败"
-                       f"（{type(proxy_err).__name__}: {proxy_err}）")
-                return None, None, ob, msg
-            return r, w, proxy, None
+                  f"{type(direct_err).__name__}: {direct_err}，改用默认代理出口", flush=True)
+            return await _proxy_fallback(
+                ob, target, port,
+                f"直连规则失败（{type(direct_err).__name__}: {direct_err}）")
+
+        if direct_ob:
+            # 旧版本只按 TCP 成功就学直连，可能留下「TCP 通但 TLS 被重置」的规则。
+            # 443 端口在使用前复核一次真实 TLS 握手；失败就立即降级并改走代理。
+            if port == 443 and auto_direct_needs_probe(rule):
+                if await _direct_tls_ok(ob, target):
+                    mark_auto_direct_verified(rule)
+                else:
+                    forget_auto_direct_verified(rule)
+                    try:
+                        w.close()
+                    except Exception:
+                        pass
+                    record_direct_rule_failure(rule, reason="tls")
+                    msg = "直连 TLS 握手失败（TCP 能连上但被重置，疑似被墙）"
+                    print(f"[route] {target}:{port} {msg}，改用默认代理出口", flush=True)
+                    return await _proxy_fallback(ob, target, port, msg)
+            record_direct_rule_success(rule)
+        return r, w, ob, None
 
     if meta.get("reason") == "fallback" and C.get("auto_learn", True):
-        proxy = default_proxy_outbound()
         try:
             r, w = await _connect(ob, target, port)
         except Exception as direct_err:
             print(f"[route] {target}:{port} 直连失败: "
                   f"{type(direct_err).__name__}: {direct_err}", flush=True)
-            if not proxy:
-                return None, None, ob, (f"直连失败（{type(direct_err).__name__}: "
-                                        f"{direct_err}）；未配置默认代理出口")
+            return await _proxy_fallback(
+                ob, target, port,
+                f"直连失败（{type(direct_err).__name__}: {direct_err}）",
+                learn_proxy=True)
+        # TCP 连上不代表能用：443 端口额外做一次真实 TLS 握手验证
+        if port == 443 and not await _direct_tls_ok(ob, target):
             try:
-                r, w = await _connect(proxy, target, port)
-            except Exception as proxy_err:
-                msg = (f"直连失败（{type(direct_err).__name__}: {direct_err}）；"
-                       f"默认代理出口 {proxy.get('name')} 也失败"
-                       f"（{type(proxy_err).__name__}: {proxy_err}）")
-                return None, None, ob, msg
-            await learn_route(target, proxy["name"], "proxy")
-            return r, w, proxy, None
-        await learn_route(target, (find_direct_outbound() or {}).get("name") or DIRECT_ALIAS,
-                          "direct")
+                w.close()
+            except Exception:
+                pass
+            return await _proxy_fallback(
+                ob, target, port,
+                "直连 TLS 握手失败（TCP 能连上但被重置，疑似被墙）",
+                learn_proxy=True)
+        learned = await learn_route(
+            target, (find_direct_outbound() or {}).get("name") or DIRECT_ALIAS, "direct")
+        if learned:
+            # 刚完成 TLS 探测，后续请求在 TTL 内不必重复握手
+            mark_auto_direct_verified(learned)
         return r, w, ob, None
 
     try:
@@ -1366,6 +1491,7 @@ async def handle_web(reader, writer):
                 return
 
             C = new
+            AUTO_DIRECT_VERIFIED.clear()  # 规则可能被替换，旧的 TLS 校验结果作废
             bump_config_rev()
             reconcile_hysteria()
             reconcile_singbox()
@@ -1427,6 +1553,32 @@ async def handle_web(reader, writer):
                 await send_json(writer, {"error": f"节点不存在: {', '.join(unknown[:5])}"}, 400)
                 return
             await send_json(writer, await run_speed_test(names))
+            return
+
+        # ---- 同步浏览器里的历史测速结果（供默认代理故障切换排序）----
+        if route == "/api/speed-history" and method == "POST":
+            try:
+                req = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                req = {}
+            raw = req.get("results") if isinstance(req, dict) else None
+            if not isinstance(raw, dict):
+                await send_json(writer, {"error": "results 必须是对象"}, 400)
+                return
+            known = {ob.get("name") for ob in C.get("outbounds", [])}
+            items = []
+            for name, item in list(raw.items())[:256]:
+                if name not in known or not isinstance(item, dict) or not item.get("ok"):
+                    continue
+                try:
+                    kbps = float(item.get("kbps") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if kbps <= 0:
+                    continue
+                items.append({"name": name, **item})
+            record_speed_results(items)
+            await send_json(writer, {"ok": True, "count": len(items)})
             return
 
         # ---- 视频测速（取真实 googlevideo 流）----
@@ -2022,11 +2174,300 @@ async def run_speed_test(names):
         return {"name": name, **res}
 
     results = await asyncio.gather(*[one(n) for n in names])
+    record_speed_results(results, at=time.time())
     return {
         "ok": True,
         "target": f"{target.get('scheme') or 'http'}://{target['host']}{target.get('path') or '/'}",
         "results": results,
     }
+
+
+# ------------------------------------------------------------------
+# 测速历史 + 默认代理自动切换
+# ------------------------------------------------------------------
+NODE_STATS = {}
+
+
+def load_node_stats():
+    """加载 data/node_stats.json；文件不存在或损坏时从空历史开始。"""
+    global NODE_STATS
+    stats = {}
+    try:
+        with open(NODE_STATS_PATH, encoding="utf-8") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        NODE_STATS = stats
+        return stats
+    except Exception as e:
+        print(f"[failover] 读取测速历史失败: {e}", flush=True)
+        NODE_STATS = stats
+        return stats
+    if isinstance(raw, dict):
+        for name, item in raw.items():
+            if not isinstance(name, str) or not isinstance(item, dict):
+                continue
+            try:
+                stats[name] = {
+                    "last_kbps": float(item.get("last_kbps") or 0),
+                    "best_kbps": float(item.get("best_kbps") or 0),
+                    "latency_ms": int(item.get("latency_ms") or 0),
+                    "last_ok_at": float(item.get("last_ok_at") or 0),
+                    "last_fail_at": float(item.get("last_fail_at") or 0),
+                    "last_tested_at": float(item.get("last_tested_at") or 0),
+                    "last_error": str(item.get("last_error") or "")[:200],
+                }
+            except (TypeError, ValueError):
+                continue
+    NODE_STATS = stats
+    return stats
+
+
+def save_node_stats():
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        tmp = NODE_STATS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(NODE_STATS, f, ensure_ascii=False, indent=2, sort_keys=True)
+        os.replace(tmp, NODE_STATS_PATH)
+    except Exception as e:
+        print(f"[failover] 写入测速历史失败: {e}", flush=True)
+
+
+def _epoch_seconds(value):
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if v > 1e12:          # 前端 Date.now() 是毫秒
+        v /= 1000.0
+    return v
+
+
+def record_speed_results(results, at=None):
+    """把一次测速结果合并进本地历史，供故障切换按速度排序。
+
+    只保留最近一次成功速度和历史最佳速度；旧数据不会覆盖更新的结果。
+    """
+    now = _epoch_seconds(at) or time.time()
+    changed = False
+    for item in results or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        stats = NODE_STATS.setdefault(name, {})
+        ts = _epoch_seconds(item.get("at")) or now
+        stats["last_tested_at"] = max(float(stats.get("last_tested_at") or 0), ts)
+        if item.get("ok"):
+            try:
+                kbps = float(item.get("kbps") or 0)
+            except (TypeError, ValueError):
+                kbps = 0.0
+            if kbps > 0:
+                if ts >= float(stats.get("last_ok_at") or 0):
+                    stats["last_ok_at"] = ts
+                    stats["last_kbps"] = round(kbps, 1)
+                    stats["latency_ms"] = int(item.get("latency_ms") or 0)
+                stats["best_kbps"] = round(
+                    max(float(stats.get("best_kbps") or 0), kbps), 1)
+        elif ts >= float(stats.get("last_fail_at") or 0):
+            stats["last_fail_at"] = ts
+            stats["last_error"] = str(item.get("error") or "")[:200]
+        changed = True
+    if changed:
+        save_node_stats()
+
+
+def rank_failover_candidates(exclude=None):
+    """按历史测速速度从快到慢排列其他代理节点，没有历史的排后面。"""
+    scored = []
+    for index, ob in enumerate(C.get("outbounds", [])):
+        name = (ob.get("name") or "").strip()
+        if not name or name == exclude or (ob.get("type") or "direct") == "direct":
+            continue
+        st = NODE_STATS.get(name) or {}
+        kbps = float(st.get("last_kbps") or 0) or float(st.get("best_kbps") or 0)
+        last_ok = float(st.get("last_ok_at") or 0)
+        last_fail = float(st.get("last_fail_at") or 0)
+        healthy = 1 if last_ok >= last_fail else 0
+        scored.append((kbps, healthy, last_ok, -index, ob))
+    scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+    return [item[-1] for item in scored]
+
+
+def failover_test_target():
+    """配置里有显式 HTTPS URL 就用它，否则用内置的 204 健康检查地址。"""
+    raw = C.get("test_target") or os.environ.get("TEST_TARGET") or DEFAULT_TEST_TARGET
+    for line in test_target_lines(raw) or [DEFAULT_TEST_TARGET]:
+        if "://" not in line:
+            continue          # 裸 host:443 不代表一定是 HTTPS 站点
+        target = parse_target(line)
+        if target and target.get("scheme") == "https":
+            return target
+    return parse_target(FAILOVER_TEST_TARGET)
+
+
+def _failover_probe_target(host, port):
+    """优先用刚才失败的目标复测；IP 或非 HTTP(S) 目标改用公共健康检查 URL。"""
+    if port in (80, 443) and host and not _is_ip(host):
+        return {"host": host, "port": port,
+                "scheme": "https" if port == 443 else "http", "path": "/",
+                "target": f"{host}:{port}"}
+    return failover_test_target()
+
+
+async def _quick_probe_outbound(ob, target, timeout=FAILOVER_PROBE_TIMEOUT):
+    """对候选节点做一次真实的 HTTP(S) 探测；managed 节点给两次启动机会。"""
+    kind = ob.get("type", "direct")
+    if kind == "hysteria":
+        ensure_hysteria_running(ob["name"])
+    elif kind == "singbox":
+        ensure_singbox_running(ob["name"])
+    attempts = 2 if kind in ("hysteria", "singbox") else 1
+    last = {"ok": False, "error": "探测失败"}
+    for i in range(attempts):
+        try:
+            res = await asyncio.wait_for(
+                _test_one_target(ob, target, managed=False), timeout)
+        except asyncio.TimeoutError:
+            res = {"ok": False, "error": "探测超时"}
+        except Exception as e:
+            res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        if res.get("ok"):
+            return True, res
+        last = res
+        if i + 1 < attempts:
+            await asyncio.sleep(0.8)
+    return False, last
+
+
+async def _pick_failover_candidate(candidates, target):
+    """按历史速度顺序探测候选，返回第一个连通的节点；都失败返回 None。"""
+    for ob in candidates[:FAILOVER_MAX_CANDIDATES]:
+        cand = ob.get("name")
+        st = NODE_STATS.get(cand) or {}
+        speed = float(st.get("last_kbps") or 0)
+        hint = f"（历史 {speed:.0f} KB/s）" if speed > 0 else ""
+        print(f"[failover] 测试候选 {cand}{hint}"
+              f"（{target['host']}:{target['port']}）...", flush=True)
+        ok, res = await _quick_probe_outbound(ob, target)
+        if ok:
+            return ob
+        print(f"[failover] 候选 {cand} 不可用: {res.get('error', '')}", flush=True)
+    return None
+
+
+def _switch_default_proxy(failed_name, cand, target):
+    """把默认出口切到 cand；如果用户期间手动改过默认出口则放弃。"""
+    if C.get("final_outbound") != failed_name:
+        return False
+    C["final_outbound"] = cand
+    bump_config_rev()
+    try:
+        save_config(C)
+    except Exception as e:
+        print(f"[failover] 切换后写入配置失败: {e}", flush=True)
+    FAILOVER_STATE.update({"at_mono": time.monotonic(), "at": time.time(),
+                           "ok": True, "from": failed_name, "to": cand})
+    print(f"[failover] 默认代理已从 {failed_name} 切换为 {cand}"
+          f"（{target['host']}:{target['port']} 连通）", flush=True)
+    return True
+
+
+FAILOVER_TASK = None
+FAILOVER_LOCK = asyncio.Lock()
+FAILOVER_STATE = {"at_mono": 0.0, "at": 0.0, "ok": False, "from": "", "to": ""}
+
+
+def schedule_default_proxy_failover(proxy, host, port, error):
+    """默认代理连接失败时，在后台按历史速度寻找可替代节点并切换。"""
+    global FAILOVER_TASK
+    name = (proxy or {}).get("name")
+    if not name or name != C.get("final_outbound"):
+        return
+    if FAILOVER_TASK is not None and not FAILOVER_TASK.done():
+        return
+    reason = f"{host}:{port} {type(error).__name__}: {error}"
+    print(f"[failover] 默认代理 {name} 连接失败（{reason}），"
+          f"开始按测速历史寻找替代节点", flush=True)
+    try:
+        FAILOVER_TASK = asyncio.create_task(
+            _failover_default_proxy(name, host, port, reason))
+    except RuntimeError:
+        FAILOVER_TASK = None      # 事件循环正在关闭
+
+
+async def _failover_default_proxy(failed_name, host=None, port=0, reason=""):
+    """默认代理失败后的自动切换主体。
+
+    1. 先用同一个目标复测旧默认，恢复则不切换；
+    2. 按历史测速速度从快到慢测试候选，第一个能连通的设为新的默认出口；
+    3. 切换会写入 config.json 并 bump 配置版本，Web 控制台下一次轮询即可看到。
+    """
+    global FAILOVER_TASK
+    try:
+        async with FAILOVER_LOCK:
+            if C.get("final_outbound") != failed_name:
+                return
+            old = find_outbound(failed_name)
+            if not old or (old.get("type") or "direct") == "direct":
+                return
+            now = time.monotonic()
+            interval = FAILOVER_MIN_INTERVAL if FAILOVER_STATE.get("ok") \
+                else FAILOVER_RETRY_INTERVAL
+            if now - float(FAILOVER_STATE.get("at_mono") or 0) < interval:
+                return
+
+            target = _failover_probe_target(host, port)
+            ok, _ = await _quick_probe_outbound(old, target)
+            if ok:
+                FAILOVER_STATE.update({"at_mono": now, "at": time.time(), "ok": True,
+                                       "from": failed_name, "to": failed_name})
+                print(f"[failover] 默认代理 {failed_name} 复测可用"
+                      f"（{target['host']}:{target['port']}），不切换", flush=True)
+                return
+
+            candidates = rank_failover_candidates(exclude=failed_name)
+            if not candidates:
+                FAILOVER_STATE.update({"at_mono": now, "at": time.time(), "ok": False})
+                print(f"[failover] 没有其他代理节点可切换"
+                      f"（默认 {failed_name} 不可用）", flush=True)
+                return
+
+            probe_target = target
+            chosen = await _pick_failover_candidate(candidates, probe_target)
+            if chosen is None:
+                # 失败的目标本身可能不可达：用公共健康检查地址再确认旧默认是否真的挂了
+                neutral = failover_test_target()
+                same_endpoint = (neutral["host"], neutral["port"]) == \
+                                (target["host"], target["port"])
+                if not same_endpoint:
+                    ok, _ = await _quick_probe_outbound(old, neutral)
+                    if ok:
+                        FAILOVER_STATE.update({"at_mono": time.monotonic(),
+                                               "at": time.time(), "ok": True,
+                                               "from": failed_name, "to": failed_name})
+                        print(f"[failover] 默认代理 {failed_name} 在公共健康检查地址可用，"
+                              f"判定为 {target['host']}:{target['port']} 自身不可达，不切换",
+                              flush=True)
+                        return
+                    print(f"[failover] 旧默认在公共健康检查地址也不可用，"
+                          f"改用公共地址测试候选", flush=True)
+                    probe_target = neutral
+                    chosen = await _pick_failover_candidate(candidates, probe_target)
+
+            if chosen is not None:
+                _switch_default_proxy(failed_name, chosen.get("name"), probe_target)
+                return
+
+            FAILOVER_STATE.update({"at_mono": time.monotonic(),
+                                   "at": time.time(), "ok": False})
+            print(f"[failover] 所有候选均不可用，保留默认代理 {failed_name}", flush=True)
+    except Exception as e:
+        print(f"[failover] 自动切换异常: {type(e).__name__}: {e}", flush=True)
+    finally:
+        FAILOVER_TASK = None
 
 
 # ------------------------------------------------------------------
@@ -2215,8 +2656,13 @@ async def _open_https_tunnel(ob, host, port, timeout):
         server_hostname=None if _is_ip(host) else host,
     )
     conn = _TunnelConn(reader, writer, sslobj, incoming, outgoing)
-    conn.set_deadline(timeout)
-    await conn.handshake()
+    try:
+        conn.set_deadline(timeout)
+        await conn.handshake()
+    except BaseException:
+        # 握手被重置/超时时把底层连接关掉，避免探测失败后泄漏 socket
+        conn.close()
+        raise
     return conn
 
 
@@ -2516,6 +2962,7 @@ def _install_windows_console_cleanup():
 async def main():
     global C
     C = load_config()
+    load_node_stats()
     wh, wp = parse_listen(C["web_listen"])
     ph, pp = parse_listen(C["proxy_listen"])
 

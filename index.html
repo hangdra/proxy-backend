@@ -3106,6 +3106,29 @@ function saveSelection() {
   try { localStorage.setItem(SEL_KEY, JSON.stringify([...(selectedNodes || [])])); } catch {}
 }
 
+/* 把浏览器里的历史测速结果同步给后端，供默认代理故障切换按速度排序 */
+async function syncSpeedHistory() {
+  const results = {};
+  for (const [name, r] of Object.entries(speedResults)) {
+    if (!r || !r.ok || !(Number(r.kbps) > 0) || !(r.at > 0)) continue;
+    if (!outboundByName(name)) continue;
+    results[name] = {
+      ok: true,
+      kbps: r.kbps,
+      latency_ms: r.latency_ms || 0,
+      at: r.at
+    };
+  }
+  if (!Object.keys(results).length) return;
+  try {
+    await api('/api/speed-history', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ results })
+    });
+  } catch {}
+}
+
 function isPicked(name) {
   return selectedNodes ? selectedNodes.has(name) : true;
 }
@@ -4259,10 +4282,20 @@ $('#saveBtn').addEventListener('click', () => {
  * ============================================================ */
 async function refreshLearnedConfig() {
   try {
-    cfg = await api('/api/config');
+    const fresh = await api('/api/config');
+    const finalChanged = !!(cfg && fresh.final_outbound !== cfg.final_outbound);
+    cfg = fresh;
     renderRules();
     renderBypass();
-  } catch {}
+    // 只有默认出口被后端自动切换时才重绘节点/设置，避免每次学到新规则都整页重绘
+    if (finalChanged) {
+      renderNodes();
+      renderSettings();
+    }
+    return finalChanged;
+  } catch {
+    return false;
+  }
 }
 
 async function pollStatus() {
@@ -4281,8 +4314,14 @@ async function pollStatus() {
           configRev = s.config_rev;
         } else if (s.config_rev !== configRev) {
           configRev = s.config_rev;
-          // 后端自动学习了新规则：没有未保存改动时静默刷新列表
-          if (!dirty && !saving) refreshLearnedConfig();
+          // 后端自动学习/自动切换：没有未保存改动时刷新列表
+          if (!dirty && !saving) {
+            const prevFinal = cfg.final_outbound;
+            const finalChanged = await refreshLearnedConfig();
+            if (finalChanged && prevFinal !== cfg.final_outbound) {
+              toast(`默认代理已自动切换：${prevFinal || '未知'} → ${cfg.final_outbound}`, 'ok');
+            }
+          }
         }
       }
     } catch {
@@ -4318,6 +4357,7 @@ async function init() {
   savedAuth = { username: cfg.web_username || '', password: cfg.web_password || '' };
   syncApiAuth(savedAuth);
   renderAll();
+  syncSpeedHistory();
   pollStatus();
   setInterval(pollStatus, 5000);
 }

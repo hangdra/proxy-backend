@@ -15,7 +15,8 @@
 - **sing-box 协议**：支持 `vless://`、`vmess://`、`trojan://`、`hysteria2://`、`hy2://`、`ss://` 分享链接，或直接粘贴 sing-box outbound JSON
 - **规则分流**：`domain` / `domain-suffix` / `domain-keyword` / `ip-cidr` / `final`（兜底）；**未命中任何规则时一律直连**
 - **代理规则跟随默认出口**：规则里的代理出口默认解析为全局「默认代理出口」，换节点后所有代理规则一起切换，可关闭以按规则指定不同节点
-- **自动学习**：未命中规则的请求先直连；直连成功记为直连规则，直连失败则改走默认代理出口，代理连成功后记为代理规则
+- **自动学习**：未命中规则的请求先直连；**443 端口还要通过一次真实 TLS 握手**才算直连成功，TCP 能连上但 TLS 被重置的域名会改走默认代理并记为代理规则，而不是直连规则
+- **默认代理自动切换**：默认代理连接失败时，按历史测速速度从快到慢测试其他节点，第一个能连通的自动设为新默认出口，并写回配置
 - **自动规则统计**：直连规则累计连接失败次数，按失败次数、添加时间排序；控制台把自动规则分成「代理规则」与「直连规则」两栏
 - **绕过代理**：独立于规则的直连白名单（`localhost`、`127.0.0.1`、内网网段等），命中后始终直连，也不会触发自动学习
 - **Web 控制台**：可视化编辑节点、规则、绕过列表与全局设置，改动自动保存，一键连通性测试
@@ -112,9 +113,9 @@ Windows 上不需要 Docker，也不需要安装 Python：用 `pack-windows.sh` 
 ```
 
 - `proxy_listen` / `web_listen`：监听地址，`:8080` 表示绑定所有网卡，`127.0.0.1:8080` 表示仅本机
-- `final_outbound`：**默认代理出口**，必须指向某个 `outbounds` 中的节点名。它不再作为普通兜底：未命中规则的流量先直连，直连失败后才改走它；指向 `DIRECT` 时没有代理可回退，但仍会学习直连规则
+- `final_outbound`：**默认代理出口**，必须指向某个 `outbounds` 中的节点名。它不再作为普通兜底：未命中规则的流量先直连，直连失败后才改走它；指向 `DIRECT` 时没有代理可回退，但仍会学习直连规则。默认出口连接失败时，后端会按历史测速速度自动切换到其他可连通节点（见下文「默认代理故障切换」）
 - `bypass_domains`：绕过代理列表，命中的目标始终直连（优先于所有规则，且不参与自动学习）。支持域名后缀（`localhost`、`.local`）、IP（`127.0.0.1`、`::1`）与 CIDR（`10.0.0.0/8`）
-- `auto_learn`：是否开启自动学习，默认 `true`。开启后，直连成功会追加直连规则，直连失败会尝试默认代理并追加代理规则
+- `auto_learn`：是否开启自动学习，默认 `true`。开启后，直连成功（443 端口需通过真实 TLS 握手）会追加直连规则；直连不可用会尝试默认代理并追加代理规则
 - `follow_default_proxy`：规则中的代理出口是否统一跟随默认代理出口，默认 `true`。开启后，所有指向代理节点的规则都改走 `final_outbound`，换默认代理时无需逐条修改；关闭后每条规则按自己的 `outbound` 选择节点。`PROXY` / `DIRECT` 是保留出口值，任何模式下分别表示默认代理出口和直连，`PROXY` 不能用作节点名
 - `web_username` / `web_password`：都为空表示关闭控制台认证
 - `test_target`：连通性测试目标，支持 `host:port`、`host` 或完整 URL（如 `https://www.youtube.com/`）；**每行一个，最多 50 个**。HTTP(S) 目标会实际发起请求并返回状态码（TLS 探测不校验证书），其他端口只测 TCP
@@ -233,15 +234,15 @@ ss://base64(method:password)@host:port
 
 只有第 3 种情况（未命中任何规则、且不在绕过列表）才会触发自动学习：
 
-- **直连成功**：自动追加一条直连规则，`outbound` 为保留值 `DIRECT`（即当前直连节点），`kind` 为 `direct`。以后命中该规则仍先尝试直连；失败时记录次数并临时改走默认代理出口
-- **直连失败**：若 `auto_learn` 开启且 `final_outbound` 指向一个代理节点，则改走该节点重试
-- **代理连接成功**：自动追加一条代理规则，`outbound` 为保留值 `PROXY`（即当前默认代理出口），`kind` 为 `proxy`。之后切换默认代理出口，这条规则会自动跟随
+- **直连成功**：先完成 TCP 连接；如果是 **443 端口**，再用该直连出口做一次带 SNI 的真实 TLS 握手，握手通过才算成功。成功后自动追加一条直连规则，`outbound` 为保留值 `DIRECT`（即当前直连节点），`kind` 为 `direct`
+- **直连失败 / TLS 被重置**：TCP 连不上，或者 TCP 连上但 TLS 握手被重置/超时，都视为「直连不可用」。若 `auto_learn` 开启且 `final_outbound` 指向一个代理节点，则改走该节点重试；代理连接成功后自动追加一条代理规则，`outbound` 为保留值 `PROXY`（即当前默认代理出口），`kind` 为 `proxy`。之后切换默认代理出口，这条规则会自动跟随
 - 普通域名生成 `domain-suffix` 规则，IP 生成 `ip-cidr` 规则（`/32` 或 `/128`），自动规则带上 `"auto": true`、`created_at` 和 `fail_count`
 - 规则写入 `data/config.json`，重启后仍然生效；同一域名不会重复添加（已有任意启用规则命中时跳过）
 - 代理规则、直连规则各自最多 500 条，可在控制台「清理自动规则」或直接删除
-- 命中自动直连规则但连接失败时，累加该规则的 `fail_count` 并记录 `last_fail_at`，当次请求会临时改走默认代理出口（失败次数仍然照记）；**不会**因此把规则自动改成代理，避免规则在代理/直连两栏之间来回跳。想长期改走代理时，手动把该规则出口改为 `PROXY`
+- **自动直连规则的使用前复核**：命中自动直连规则时，443 端口会重新做一次 TLS 握手。校验结果缓存 5 分钟，避免每条连接都多握手一次；超过 5 分钟会重新校验，防止线路后来被墙仍一直走直连
+- **自动降级**：自动直连规则 TLS 校验失败时立即降级为代理规则（`kind` 改为 `proxy`、`outbound` 改为 `PROXY`），当次请求直接改走代理；TCP 连接失败则累计 `fail_count`，达到 3 次后降级。这同时会修复旧版本只按 TCP 成功学到的坏规则
 - 控制台「自动学习的分流规则」分成代理规则、直连规则左右两栏；直连规则按 `fail_count` 降序、`created_at` 降序排列，便于发现不稳定的直连线路
-- 判断依据是**直连 TCP 能否建立**：直连 TCP 都连不上才会改走代理并影响失败次数；如果 TCP 握手成功、只是随后被 TLS 重置或返回错误页，仍会被记为直连成功，需要手动加代理规则
+- **判断依据是「TCP + TLS 是否都能建立」**：只 TCP 连上、随后 TLS 被重置的域名不会再被学成直连。典型例子是 `i.redd.it` / `preview.redd.it` 这类 Reddit 图片 CDN：TCP 可以连上，但带 SNI 的 ClientHello 会被直接 RST，旧版本会把它们记成直连，导致 `r/...` 页面图片全部加载失败
 
 ```json
 { "type": "domain-suffix", "value": "example.com", "outbound": "PROXY",
@@ -249,7 +250,7 @@ ss://base64(method:password)@host:port
   "created_at": 1763800000.0, "remark": "自动学习：直连失败后改走默认代理出口" }
 ```
 
-直连规则形状相同，只是 `outbound` 为 `"DIRECT"`、`kind` 为 `"direct"`，备注为“自动学习：直连成功，记录为直连分流”。
+直连规则形状相同，只是 `outbound` 为 `"DIRECT"`、`kind` 为 `"direct"`，备注为“自动学习：直连成功，记录为直连分流”。被自动降级的规则备注为“自动降级：直连被 TLS 重置/反复失败，已改走默认代理出口”。
 
 | type | 匹配方式 |
 | ---- | ---- |
@@ -259,11 +260,30 @@ ss://base64(method:password)@host:port
 | `ip-cidr` | IP 段（CIDR） |
 | `final` | 兜底，命中所有（一般不需要：未命中时本来就直连） |
 
+## 默认代理故障切换
+
+默认代理出口（`final_outbound`）连接失败时，后端会自动寻找替代节点：
+
+1. 先用刚才失败的目标复测旧默认出口；如果已经恢复（例如单次抖动），不切换。
+2. 读取 `data/node_stats.json` 中的历史测速速度，把其他代理节点按最近一次成功速度从快到慢排序；没有历史记录的节点排在后面。
+3. 依次做一次真实 HTTP(S) 探测（最多 8 个候选，每次探测 4 秒超时），第一个连通的直接写成新的 `final_outbound`。
+4. 写回 `data/config.json` 并递增 `config_rev`；控制台下一次 5 秒轮询会刷新「默认代理」标记，并弹出切换提示。
+
+补充说明：
+
+- 故障切换只测连通性，不重新跑完整下载测速；速度排序来自历史测速结果。
+- 历史速度来源：控制台「测速选中」的结果会由后端自动记录；页面加载时也会把浏览器 localStorage 里已有的历史速度同步到后端（`POST /api/speed-history`）。
+- 两次自动切换尝试至少间隔 8 秒；所有候选都失败后 60 秒内不再重试，避免反复冲击节点。
+- 只有「默认代理」失败才会触发；规则里明确指向其他节点的出口失败不会改全局默认。
+- 探测目标优先用刚才失败的域名/端口（HTTP/HTTPS）；IP 或非 Web 端口改用 `https://www.gstatic.com/generate_204`。
+- 如果刚才失败的目标本身不可达（所有候选都连不上），会用公共健康检查地址再确认旧默认是否真的挂了；只有旧默认在公共地址也不可用时才切换，避免把「站点故障」误判成「节点故障」。
+- 如果候选节点是 hysteria / sing-box，探测前会先确保本地客户端已拉起。
+
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |
 | ---- | ---- | ---- |
-| `DATA_DIR` | 程序目录下的 `data`（镜像内为 `/data`） | 数据目录（配置文件、hysteria / sing-box 日志） |
+| `DATA_DIR` | 程序目录下的 `data`（镜像内为 `/data`） | 数据目录（config.json、node_stats.json、hysteria / sing-box 日志） |
 | `HYSTERIA_BIN` | 自动查找：`<程序目录>/bin/hysteria[.exe]` → `<程序目录>/hysteria[.exe]` → `PATH` 里的 `hysteria` | hysteria 客户端二进制路径 |
 | `SINGBOX_BIN` | 自动查找：`<程序目录>/bin/sing-box[.exe]` → `<程序目录>/sing-box[.exe]` → `PATH` 里的 `sing-box` | sing-box 客户端二进制路径 |
 | `TEST_TARGET` | 取配置 | 覆盖连通性测试目标；多个目标用换行分隔 |
@@ -277,6 +297,8 @@ ss://base64(method:password)@host:port
 | `PUT` | `/api/config` | 保存并应用配置 |
 | `GET` | `/api/status` | 运行状态（含 `config_rev` 配置版本，`auto_rules` / `auto_proxy_rules` / `auto_direct_rules` 自动规则数） |
 | `POST` | `/api/test` | 连通性测试，body `{"outbound":"节点名"}` |
+| `POST` | `/api/speedtest` | 批量测速（连通性 + 下载速度），body `{"outbounds":["节点名"]}`；结果自动写入速度历史 |
+| `POST` | `/api/speed-history` | 同步浏览器里的历史测速结果，供默认代理故障切换排序，body `{"results":{"节点名":{"ok":true,"kbps":123,"at":1700000000000}}}` |
 
 `POST /api/test` 会逐个测试 `test_target` 中的所有目标，并返回每个目标的结果：
 
@@ -339,7 +361,7 @@ extra_hosts:
 ├── README-Windows.md  # Windows 包内的使用说明
 ├── hysteria-bin       # 容器用 hysteria v1.3.5 客户端（Linux，已 gitignore）
 ├── singbox-bin        # 容器用 sing-box v1.14.4 客户端（Linux，已 gitignore）
-└── data/              # 运行时数据（config.json、hysteria / sing-box 日志）
+└── data/              # 运行时数据（config.json、node_stats.json、hysteria / sing-box 日志）
 ```
 
 ## 说明
