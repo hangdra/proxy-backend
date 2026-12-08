@@ -7,13 +7,17 @@ Proxy Console 后端
   · 配置持久化到 DATA_DIR/config.json
 仅依赖 Python 3.9+ 标准库。
 """
-import asyncio, base64, ipaddress, json, os, re, secrets, shutil, socket, ssl, struct, subprocess, time
-from urllib.parse import urlparse
-from singbox_support import parse_node_config, build_config as build_singbox_config
+import asyncio, base64, ipaddress, json, os, re, secrets, shutil, signal, socket, ssl, struct, subprocess, sys, time
+from urllib.parse import urlparse, quote
+from singbox_support import parse_node_config, build_config as build_singbox_config, to_share_link
 
-DATA_DIR    = os.environ.get("DATA_DIR", "/data")
+IS_WINDOWS  = os.name == "nt"
+BASE_DIR    = os.path.dirname(os.path.abspath(__file__))
+# 默认把数据放在程序目录下的 data/，Windows / macOS / Linux 都适用；
+# 容器里仍由环境变量 DATA_DIR=/data 覆盖。
+DATA_DIR    = os.environ.get("DATA_DIR") or os.path.join(BASE_DIR, "data")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
-INDEX_PATH  = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
+INDEX_PATH  = os.path.join(BASE_DIR, "index.html")
 START_TIME  = time.time()
 DEFAULT_TEST_TARGET = "1.1.1.1:443"
 MAX_TEST_TARGETS = 50
@@ -59,8 +63,68 @@ C = {}                                  # 当前生效配置
 CONFIG_REV = 0                          # 配置版本号：每次保存/自动学习 +1
 STATS = {"active": 0, "total": 0}
 
+# ------------------------------------------------------------------
+# 客户端二进制定位（Linux / Windows 通用）
+# ------------------------------------------------------------------
+def _exe_name(name):
+    """Windows 上客户端二进制带 .exe 后缀。"""
+    return name + ".exe" if IS_WINDOWS else name
+
+
+def binary_ready(path):
+    """路径可以直接执行（绝对路径存在，或能在 PATH 里找到）。"""
+    if not path:
+        return False
+    if os.path.isfile(path):
+        return True
+    return bool(shutil.which(path))
+
+
+def resolve_bin(env_name, app_name):
+    """定位 hysteria / sing-box 客户端。
+
+    优先级：环境变量 > 程序目录/bin/ > 程序目录/ > PATH。
+    返回绝对路径；找不到时返回 PATH 里的常用命令名，交给调用方判断并告警，
+    这样只使用 direct / http / socks5 出站时，缺少客户端也不影响启动。
+    """
+    raw = (os.environ.get(env_name) or "").strip()
+    if raw:
+        p = os.path.expanduser(raw)
+        looks_like_path = os.path.isabs(p) or os.sep in p or bool(os.altsep and os.altsep in p)
+        if looks_like_path and not os.path.isabs(p):
+            p = os.path.join(BASE_DIR, p)
+        if os.path.isfile(p):
+            return os.path.abspath(p)
+        found = shutil.which(p)
+        return found or raw
+
+    exe = _exe_name(app_name)
+    for cand in (os.path.join(BASE_DIR, "bin", exe),
+                 os.path.join(BASE_DIR, exe)):
+        if os.path.isfile(cand):
+            return os.path.abspath(cand)
+    return shutil.which(app_name) or shutil.which(exe) or exe
+
+
+def popen_kwargs(log_file):
+    """子进程通用参数：日志重定向；Windows 上不额外弹控制台窗口。"""
+    kw = {
+        "stdout": log_file,
+        "stderr": subprocess.STDOUT,
+        "stdin": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if IS_WINDOWS:
+        # 用 pythonw.exe / 双击 bat 的方式启动时，避免每个客户端弹出一个黑框
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return kw
+
+
+# ------------------------------------------------------------------
 # hysteria 客户端二进制与运行时状态
-HY_BIN      = os.environ.get("HYSTERIA_BIN", "hysteria")
+# ------------------------------------------------------------------
+HY_BIN      = resolve_bin("HYSTERIA_BIN", "hysteria")
+WIN_CTRL_HANDLER = None                 # Windows 控制台事件回调，需保持引用
 HY_DIR      = os.path.join(DATA_DIR, "hysteria")
 HY_BASE_PORT = 12700                    # 每节点本机 SOCKS5 端口起始值
 HY_RESTART_INTERVAL = 10                # 秒：客户端重新拉起的最小间隔
@@ -69,7 +133,7 @@ HY_LOCAL    = {}                        # node name -> 本机 SOCKS5 端口
 hy_last_start = {}                      # node name -> 上次启动时间戳
 
 # sing-box 客户端（VLESS / VMess / Hysteria2 / Trojan / Shadowsocks 等）
-SB_BIN      = os.environ.get("SINGBOX_BIN", "sing-box")
+SB_BIN      = resolve_bin("SINGBOX_BIN", "sing-box")
 SB_DIR      = os.path.join(DATA_DIR, "singbox")
 SB_BASE_PORT = 12800                    # 每节点本机 SOCKS5 端口起始值
 SB_RESTART_INTERVAL = 10                # 秒：sing-box 重新拉起的最小间隔
@@ -106,6 +170,8 @@ def load_config():
                 r["kind"] = kind if kind in ("proxy", "direct") else "proxy"
                 if not isinstance(r.get("fail_count"), int):
                     r["fail_count"] = 0
+                if not isinstance(r.get("success_count"), int):
+                    r["success_count"] = 0
                 if not isinstance(r.get("created_at"), (int, float)):
                     r["created_at"] = 0
             return cfg
@@ -246,11 +312,13 @@ def _start_hysteria(name, ob, local_port):
             pass
 
     log = open(log_path, "ab")
-    proc = subprocess.Popen(
-        [HY_BIN, "-config", cfg_path, "client"],
-        stdout=log, stderr=subprocess.STDOUT,
-        close_fds=True,
-    )
+    try:
+        proc = subprocess.Popen(
+            [HY_BIN, "-config", cfg_path, "client"],
+            **popen_kwargs(log),
+        )
+    finally:
+        log.close()
     hy_procs[name] = proc
     hy_last_start[name] = time.time()
     print(f"[hysteria] {name} -> {resolve_host(ob['server'])}:{ob['port']} (本地 SOCKS5 127.0.0.1:{local_port})", flush=True)
@@ -286,7 +354,7 @@ async def hysteria_watchdog():
 def reconcile_hysteria():
     """按当前配置 C 同步 hysteria 客户端子进程。"""
     global HY_LOCAL
-    if not shutil.which(HY_BIN):
+    if not binary_ready(HY_BIN):
         HY_LOCAL = {}
         for name, proc in list(hy_procs.items()):
             try:
@@ -393,11 +461,13 @@ def _start_singbox(name, ob, local_port):
             pass
 
     log = open(log_path, "ab")
-    proc = subprocess.Popen(
-        [SB_BIN, "run", "-c", cfg_path],
-        stdout=log, stderr=subprocess.STDOUT,
-        close_fds=True,
-    )
+    try:
+        proc = subprocess.Popen(
+            [SB_BIN, "run", "-c", cfg_path],
+            **popen_kwargs(log),
+        )
+    finally:
+        log.close()
     sb_procs[name] = proc
     sb_last_start[name] = time.time()
     print(
@@ -436,7 +506,7 @@ async def singbox_watchdog():
 def reconcile_singbox():
     """按当前配置 C 同步 sing-box 客户端子进程。"""
     global SB_LOCAL
-    if not shutil.which(SB_BIN):
+    if not binary_ready(SB_BIN):
         SB_LOCAL = {}
         for name, proc in list(sb_procs.items()):
             try:
@@ -660,6 +730,7 @@ def build_learned_rule(host, outbound=PROXY_ALIAS, kind="proxy"):
         "auto": True,
         "kind": "direct" if kind == "direct" else "proxy",
         "fail_count": 0,
+        "success_count": 0,
         "created_at": time.time(),
         "remark": AUTO_DIRECT_REMARK if kind == "direct" else AUTO_RULE_REMARK,
     }
@@ -707,6 +778,45 @@ async def learn_route(host, outbound=PROXY_ALIAS, kind="proxy"):
 def is_auto_direct_rule(rule):
     return bool(rule) and bool(rule.get("auto")) \
         and (rule.get("kind") or "proxy") == "direct"
+
+
+SUCCESS_DIRTY = set()
+SUCCESS_FLUSH_SECONDS = 20
+
+
+def _find_rule(rule):
+    rid = (rule or {}).get("id")
+    for r in C.get("rules", []):
+        if (rid and r.get("id") == rid) or r is rule:
+            return r
+    return None
+
+
+def record_direct_rule_success(rule):
+    """命中自动直连规则且连接成功时累加成功次数。
+
+    成功次数不做逐请求落盘，只标记 dirty，由 success_counter_flusher 定时合并写入，
+    避免每条连接都写一次配置文件。
+    """
+    target = _find_rule(rule)
+    if target is None:
+        return
+    target["success_count"] = int(target.get("success_count") or 0) + 1
+    target["last_success_at"] = time.time()
+    SUCCESS_DIRTY.add(target.get("id") or f"obj-{id(target)}")
+
+
+async def success_counter_flusher():
+    while True:
+        await asyncio.sleep(SUCCESS_FLUSH_SECONDS)
+        if not SUCCESS_DIRTY:
+            continue
+        SUCCESS_DIRTY.clear()
+        try:
+            bump_config_rev()
+            save_config(C)
+        except Exception as e:
+            print(f"[learn] 成功次数写入配置失败: {e}", flush=True)
 
 
 def record_direct_rule_failure(rule):
@@ -851,6 +961,8 @@ async def open_tunnel(host, port):
     if meta.get("reason") == "rule":
         try:
             r, w = await _connect(ob, target, port)
+            if is_auto_direct_rule(meta.get("rule")):
+                record_direct_rule_success(meta.get("rule"))
             return r, w, ob, None
         except Exception as direct_err:
             rule = meta.get("rule")
@@ -1288,6 +1400,55 @@ async def handle_web(reader, writer):
             await send_json(writer, result)
             return
 
+        # ---- 分享链接（节点二维码）----
+        if route == "/api/share" and method == "GET":
+            links = {}
+            for ob in C.get("outbounds", []):
+                link, note = build_share_link(ob)
+                links[ob.get("name")] = {"link": link, "note": note}
+            await send_json(writer, {"links": links})
+            return
+
+        # ---- 批量测速（连通性 + 下载速度）----
+        if route == "/api/speedtest" and method == "POST":
+            try:
+                req = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                req = {}
+            names = req.get("outbounds")
+            if not isinstance(names, list) or not names:
+                names = [ob.get("name") for ob in C.get("outbounds", [])]
+            names = [str(n).strip() for n in names if str(n or "").strip()][:64]
+            if not names:
+                await send_json(writer, {"error": "没有可测速的节点"}, 400)
+                return
+            unknown = [n for n in names if find_outbound(n) is None]
+            if unknown:
+                await send_json(writer, {"error": f"节点不存在: {', '.join(unknown[:5])}"}, 400)
+                return
+            await send_json(writer, await run_speed_test(names))
+            return
+
+        # ---- 视频测速（取真实 googlevideo 流）----
+        if route == "/api/videotest" and method == "POST":
+            try:
+                req = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                req = {}
+            names = req.get("outbounds")
+            if not isinstance(names, list) or not names:
+                names = [ob.get("name") for ob in C.get("outbounds", [])]
+            names = [str(n).strip() for n in names if str(n or "").strip()][:32]
+            if not names:
+                await send_json(writer, {"error": "没有可测速的节点"}, 400)
+                return
+            unknown = [n for n in names if find_outbound(n) is None]
+            if unknown:
+                await send_json(writer, {"error": f"节点不存在: {', '.join(unknown[:5])}"}, 400)
+                return
+            await send_json(writer, await run_video_test(names))
+            return
+
         await send_raw(writer, "404 Not Found", "text/plain; charset=utf-8", b"Not Found")
     except Exception as e:
         print(f"[web] 处理异常: {type(e).__name__}: {e}", flush=True)
@@ -1677,25 +1838,715 @@ async def test_outbound(name):
 
 
 # ------------------------------------------------------------------
+# 批量测速：连通性 + 实际下载速度
+# ------------------------------------------------------------------
+SPEED_MAX_BYTES = 2 * 1024 * 1024      # 每个节点最多下载 2MB 用于估算速度
+SPEED_BUDGET = 12.0                    # 单个节点总耗时上限（秒）
+SPEED_CONNECT_TIMEOUT = 8.0            # 建连（含拉起客户端）等待上限（秒）
+SPEED_CONCURRENCY = 1                  # 串行测速：并发会互相抢带宽，测出来的速度偏低
+
+
+def speed_test_target():
+    """测速目标：取第一个带 scheme 的测试目标，默认 YouTube 首页。"""
+    raw = C.get("test_target") or os.environ.get("TEST_TARGET") or DEFAULT_TEST_TARGET
+    for line in test_target_lines(raw) or [DEFAULT_TEST_TARGET]:
+        target = parse_target(line)
+        if target and target.get("scheme"):
+            return target
+    return parse_target(DEFAULT_TEST_TARGET)
+
+
+def _parse_http_status(head):
+    line = head.split(b"\r\n", 1)[0]
+    if not line.startswith(b"HTTP/"):
+        raise ConnectionError(f"未收到 HTTP 响应：{line[:80]!r}")
+    parts = line.split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        raise ConnectionError(f"HTTP 状态行异常：{line[:80]!r}")
+    return int(parts[1])
+
+
+async def _speed_probe(ob, target, max_bytes=SPEED_MAX_BYTES, budget=SPEED_BUDGET,
+                       connect_timeout=SPEED_CONNECT_TIMEOUT):
+    """经节点真实 GET 一次目标，统计首字节延迟与平均下载速度。
+
+    只测 TCP 会被“能连上但不转发”的免费节点骗到，所以这里一定读到响应体。
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + budget
+    host, port = target["host"], target["port"]
+
+    def left():
+        return max(0.1, deadline - loop.time())
+
+    host_disp = f"[{host}]" if ":" in host else host
+    host_header = host_disp if port in (80, 443) else f"{host_disp}:{port}"
+    request = (
+        f"GET {target.get('path') or '/'} HTTP/1.1\r\n"
+        f"Host: {host_header}\r\n"
+        "User-Agent: Mozilla/5.0 (ProxyConsole-SpeedTest)\r\n"
+        "Accept: text/html,application/xhtml+xml,*/*\r\n"
+        "Accept-Encoding: identity\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("latin-1", "replace")
+
+    t0 = time.time()
+    writer = None
+    try:
+        reader, writer = await asyncio.wait_for(
+            establish(ob, host, port), connect_timeout)
+
+        incoming = outgoing = sslobj = None
+        if target.get("scheme") == "https":
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+            sslobj = ctx.wrap_bio(
+                incoming, outgoing, server_side=False,
+                server_hostname=None if _is_ip(host) else host,
+            )
+
+        async def flush_out():
+            data = outgoing.read()
+            if data:
+                writer.write(data)
+                await writer.drain()
+
+        async def feed_in():
+            data = await asyncio.wait_for(reader.read(65536), left())
+            if not data:
+                raise ConnectionError("上游关闭了连接")
+            incoming.write(data)
+
+        async def send(data):
+            if sslobj is None:
+                writer.write(data)
+                await writer.drain()
+                return
+            try:
+                sslobj.write(data)
+            except ssl.SSLWantWriteError:
+                await flush_out()
+                sslobj.write(data)
+            await flush_out()
+
+        async def recv(n):
+            if sslobj is None:
+                return await asyncio.wait_for(reader.read(n), left())
+            while True:
+                try:
+                    return sslobj.read(n)
+                except ssl.SSLWantReadError:
+                    await feed_in()
+                except ssl.SSLWantWriteError:
+                    await flush_out()
+
+        if sslobj is not None:
+            while True:
+                try:
+                    sslobj.do_handshake()
+                    break
+                except ssl.SSLWantReadError:
+                    await flush_out()
+                    await feed_in()
+                except ssl.SSLWantWriteError:
+                    await flush_out()
+            await flush_out()
+
+        await send(request)
+
+        head = b""
+        while b"\r\n\r\n" not in head and len(head) < 65536:
+            chunk = await recv(4096)
+            if not chunk:
+                break
+            head += chunk
+        status = _parse_http_status(head)
+        latency_ms = int((time.time() - t0) * 1000)
+
+        received = len(head.split(b"\r\n\r\n", 1)[1]) if b"\r\n\r\n" in head else 0
+        body0 = time.time()
+        while received < max_bytes:
+            try:
+                chunk = await recv(65536)
+            except (asyncio.TimeoutError, ConnectionError):
+                break
+            if not chunk:
+                break
+            received += len(chunk)
+        seconds = round(max(0.001, time.time() - body0), 2)
+        kbps = round(received / 1024.0 / max(seconds, 0.001), 1)
+        ok = 200 <= status < 400 and received > 0
+        return {
+            "ok": ok,
+            "status": status,
+            "latency_ms": latency_ms,
+            "bytes": received,
+            "seconds": seconds,
+            "kbps": kbps,
+            "error": "" if ok else f"HTTP {status}，没有收到有效内容",
+        }
+    except asyncio.TimeoutError:
+        return {"ok": False, "latency_ms": int((time.time() - t0) * 1000),
+                "error": "超时：节点在限定时间内没有返回数据"}
+    except Exception as e:
+        return {"ok": False, "latency_ms": int((time.time() - t0) * 1000),
+                "error": describe_test_error(ob, e)}
+    finally:
+        if writer:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+
+async def run_speed_test(names):
+    target = speed_test_target()
+    sem = asyncio.Semaphore(SPEED_CONCURRENCY)
+
+    async def one(name):
+        ob = find_outbound(name)
+        if not ob:
+            return {"name": name, "ok": False, "error": "节点不存在"}
+        kind = ob.get("type", "direct")
+        try:
+            if kind == "hysteria":
+                ensure_hysteria_running(name)
+            elif kind == "singbox":
+                ensure_singbox_running(name)
+            async with sem:
+                res = await _speed_probe(ob, target)
+        except Exception as e:
+            res = {"ok": False, "error": describe_test_error(ob, e)}
+        return {"name": name, **res}
+
+    results = await asyncio.gather(*[one(n) for n in names])
+    return {
+        "ok": True,
+        "target": f"{target.get('scheme') or 'http'}://{target['host']}{target.get('path') or '/'}",
+        "results": results,
+    }
+
+
+# ------------------------------------------------------------------
+# 分享链接（给 Shadowrocket 等客户端扫码导入）
+# ------------------------------------------------------------------
+def _shareable_host(host):
+    return (host or "").strip().lower() not in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+
+
+def build_share_link(ob):
+    """返回 (link, note)。link 为空表示该节点无法导出。"""
+    t = (ob.get("type") or "direct").lower()
+    name = ob.get("name") or ""
+    if t == "direct":
+        return "", "直连节点没有可分享的配置"
+    if t == "singbox":
+        try:
+            parsed = parse_node_config(ob.get("config") or "")
+        except Exception as e:
+            return "", f"无法生成分享链接：{e}"
+        if not _shareable_host(parsed.get("server")):
+            return "", "节点地址是本机回环，只能本机使用，无法分享给手机等其它设备"
+        return to_share_link(parsed, name), ""
+    host = ob.get("server") or ""
+    port = ob.get("port") or ""
+    if not host or not port:
+        return "", "节点缺少服务器地址或端口"
+    if not _shareable_host(host):
+        return "", "节点地址是本机回环，只能本机使用，无法分享给手机等其它设备"
+
+    if t == "hysteria":
+        q = []
+        if ob.get("auth"):
+            q.append("auth=" + quote(str(ob["auth"]), safe=""))
+        if ob.get("sni"):
+            q.append("peer=" + quote(str(ob["sni"]), safe=""))
+        if ob.get("insecure"):
+            q.append("insecure=1")
+        if ob.get("up_mbps"):
+            q.append(f"upmbps={int(ob['up_mbps'])}")
+        if ob.get("down_mbps"):
+            q.append(f"downmbps={int(ob['down_mbps'])}")
+        if ob.get("alpn"):
+            q.append("alpn=" + quote(str(ob["alpn"]), safe=","))
+        if ob.get("obfs"):
+            q.append("obfs=" + quote(str(ob["obfs"]), safe=""))
+        query = "&".join(q)
+        link = f"hysteria://{host}:{port}" + (f"?{query}" if query else "")
+        return link + "#" + quote(name, safe=""), "Hysteria v1 协议，Shadowrocket 不支持导入，仅作备份"
+
+    if t in ("http", "socks5"):
+        scheme = "http" if t == "http" else "socks5"
+        cred = ""
+        if ob.get("username"):
+            cred = quote(str(ob["username"]), safe="")
+            if ob.get("password"):
+                cred += ":" + quote(str(ob["password"]), safe="")
+            cred += "@"
+        link = f"{scheme}://{cred}{host}:{port}#" + quote(name, safe="")
+        return link, "通用代理 URI，部分客户端（如 Shadowrocket）可能不支持导入"
+
+    return "", f"暂不支持导出 {t} 类型"
+
+
+# ------------------------------------------------------------------
+# 视频测速：取 YouTube 视频直链，真实下载一段视频流
+# ------------------------------------------------------------------
+VIDEO_TEST_ID = "aqz-KE-bpKQ"          # Big Buck Bunny，公开可播放
+VIDEO_TEST_API_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
+VIDEO_TEST_MAX_BYTES = 4 * 1024 * 1024  # 每个节点最多拉 4MB 视频流
+VIDEO_TEST_TIMEOUT = 15.0
+VIDEO_TEST_CONCURRENCY = 1              # 串行，避免同时抢带宽
+VIDEO_TEST_CLIENT = {
+    "clientName": "IOS",
+    "clientVersion": "20.10.4",
+    "deviceMake": "Apple",
+    "deviceModel": "iPhone16,2",
+    "osName": "iPhone",
+    "osVersion": "18.3.2.22D82",
+    "hl": "en",
+    "gl": "US",
+}
+
+
+class _TunnelConn:
+    """在已建立的代理隧道上做 HTTP(S) 请求的轻量封装（手动 TLS）。"""
+
+    def __init__(self, reader, writer, sslobj=None, incoming=None, outgoing=None):
+        self.reader = reader
+        self.writer = writer
+        self.sslobj = sslobj
+        self.incoming = incoming
+        self.outgoing = outgoing
+        self.deadline = None
+
+    def set_deadline(self, seconds):
+        self.deadline = asyncio.get_running_loop().time() + seconds
+
+    def _left(self):
+        if self.deadline is None:
+            return 30.0
+        return max(0.1, self.deadline - asyncio.get_running_loop().time())
+
+    async def _flush(self):
+        data = self.outgoing.read()
+        if data:
+            self.writer.write(data)
+            await self.writer.drain()
+
+    async def _feed(self):
+        """从隧道读一段喂给 TLS；返回 False 表示上游正常关闭（EOF）。"""
+        data = await asyncio.wait_for(self.reader.read(65536), self._left())
+        if not data:
+            return False
+        self.incoming.write(data)
+        return True
+
+    async def handshake(self):
+        while True:
+            try:
+                self.sslobj.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                await self._flush()
+                if not await self._feed():
+                    raise ConnectionError("TLS 握手时上游关闭了连接")
+            except ssl.SSLWantWriteError:
+                await self._flush()
+        await self._flush()
+
+    async def write(self, data):
+        if self.sslobj is None:
+            self.writer.write(data)
+            await self.writer.drain()
+            return
+        try:
+            self.sslobj.write(data)
+        except ssl.SSLWantWriteError:
+            await self._flush()
+            self.sslobj.write(data)
+        await self._flush()
+
+    async def read(self, n=65536):
+        if self.sslobj is None:
+            return await asyncio.wait_for(self.reader.read(n), self._left())
+        while True:
+            try:
+                return self.sslobj.read(n)
+            except ssl.SSLWantReadError:
+                if not await self._feed():
+                    # 上游正常关闭：把 TLS 里剩余的数据读完，之后返回空表示结束
+                    try:
+                        return self.sslobj.read(n)
+                    except ssl.SSLWantReadError:
+                        return b""
+            except ssl.SSLWantWriteError:
+                await self._flush()
+
+    async def read_headers(self, limit=65536):
+        buf = b""
+        while b"\r\n\r\n" not in buf and len(buf) < limit:
+            chunk = await self.read(4096)
+            if not chunk:
+                break
+            buf += chunk
+        if b"\r\n\r\n" not in buf:
+            raise ConnectionError("未收到完整的 HTTP 响应头")
+        head, _, body = buf.partition(b"\r\n\r\n")
+        return head, body
+
+    async def close(self):
+        try:
+            self.writer.close()
+        except Exception:
+            pass
+
+
+async def _open_https_tunnel(ob, host, port, timeout):
+    reader, writer = await asyncio.wait_for(establish(ob, host, port), timeout)
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    sslobj = ctx.wrap_bio(
+        incoming, outgoing, server_side=False,
+        server_hostname=None if _is_ip(host) else host,
+    )
+    conn = _TunnelConn(reader, writer, sslobj, incoming, outgoing)
+    conn.set_deadline(timeout)
+    await conn.handshake()
+    return conn
+
+
+def player_api_request(host):
+    body = json.dumps({
+        "context": {"client": dict(VIDEO_TEST_CLIENT)},
+        "videoId": VIDEO_TEST_ID,
+        "contentCheckOk": True,
+        "racyCheckOk": True,
+    }).encode()
+    return (
+        ("POST", f"/youtubei/v1/player?key={VIDEO_TEST_API_KEY}&prettyPrint=false"),
+        body,
+    )
+
+
+def video_stream_formats(player):
+    sd = (player or {}).get("streamingData") or {}
+    out = []
+    for f in (sd.get("adaptiveFormats") or []) + (sd.get("formats") or []):
+        if not f.get("url") or "video" not in (f.get("mimeType") or ""):
+            continue
+        try:
+            f["_height"] = int(f.get("height") or 0)
+        except (TypeError, ValueError):
+            f["_height"] = 0
+        out.append(f)
+    return out
+
+
+def pick_video_format(formats):
+    """优先选 720p，其次 480p / 360p，都没有就选码率最低的。"""
+    if not formats:
+        return None
+    for target in (720, 480, 360, 240):
+        same = [f for f in formats if f["_height"] == target]
+        if same:
+            return min(same, key=lambda f: int(f.get("bitrate") or 0))
+    return min(formats, key=lambda f: f["_height"] or 9999)
+
+
+def video_capability(formats, kbps):
+    """按实测速度能稳定带动的最高分辨率（留 20% 余量）。"""
+    best = 0
+    speed_bps = float(kbps) * 1024 * 8 * 0.8
+    for f in formats:
+        h = f["_height"]
+        br = int(f.get("bitrate") or f.get("averageBitrate") or 0)
+        if h and br and br <= speed_bps and h > best:
+            best = h
+    return best
+
+
+async def _video_probe(ob, timeout=VIDEO_TEST_TIMEOUT):
+    """取一个真实视频流并下载 4MB，测首字节和下载速度。"""
+    t0 = time.time()
+    conn = None
+    try:
+        conn = await _open_https_tunnel(ob, "www.youtube.com", 443, timeout)
+        (method, path), body = player_api_request("www.youtube.com")
+        req = (
+            f"{method} {path} HTTP/1.1\r\n"
+            "Host: www.youtube.com\r\n"
+            "User-Agent: com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)\r\n"
+            "Content-Type: application/json\r\n"
+            "X-YouTube-Client-Name: 5\r\n"
+            f"X-YouTube-Client-Version: {VIDEO_TEST_CLIENT['clientVersion']}\r\n"
+            "Accept-Encoding: identity\r\n"
+            "Connection: close\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n"
+        ).encode() + body
+        conn.set_deadline(timeout)
+        await conn.write(req)
+        head, rest = await conn.read_headers()
+        status = _parse_http_status(head)
+        if status != 200:
+            raise ConnectionError(f"播放器接口返回 HTTP {status}")
+        raw = rest
+        while True:
+            try:
+                chunk = await conn.read(65536)
+            except asyncio.TimeoutError:
+                break
+            if not chunk:
+                break
+            raw += chunk
+            if len(raw) > 4 * 1024 * 1024:
+                break
+        if b"transfer-encoding: chunked" in head.lower():
+            raw = _dechunk(raw)
+        player = json.loads(raw.decode("utf-8", "ignore"))
+        ps = (player.get("playabilityStatus") or {}).get("status")
+        if ps not in (None, "OK"):
+            reason = (player.get("playabilityStatus") or {}).get("reason") or ps
+            raise ConnectionError(f"YouTube 拒绝播放：{reason[:80]}")
+        formats = video_stream_formats(player)
+        picked = pick_video_format(formats)
+        if not picked:
+            raise ConnectionError("没有拿到视频流地址")
+        url = picked["url"]
+        rest_url = url.split("://", 1)[1]
+        host, _, qs = rest_url.partition("/")
+        path = "/" + qs
+
+        conn.close()
+        conn = await _open_https_tunnel(ob, host, 443, timeout)
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            "User-Agent: Mozilla/5.0\r\n"
+            "Accept: */*\r\n"
+            "Accept-Encoding: identity\r\n"
+            f"Range: bytes=0-{VIDEO_TEST_MAX_BYTES - 1}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode()
+        conn.set_deadline(timeout)
+        t_req = time.time()
+        await conn.write(req)
+        head, body = await conn.read_headers()
+        ttfb = time.time() - t_req
+        status = _parse_http_status(head)
+        if status not in (200, 206):
+            raise ConnectionError(f"视频流返回 HTTP {status}")
+
+        received = len(body)
+        t_body = time.time()
+        while received < VIDEO_TEST_MAX_BYTES:
+            try:
+                chunk = await conn.read(65536)
+            except (asyncio.TimeoutError, ConnectionError):
+                break
+            if not chunk:
+                break
+            received += len(chunk)
+        seconds = max(0.001, time.time() - t_body)
+        kbps = round(received / 1024.0 / seconds, 1)
+        height = picked["_height"]
+        bitrate = int(picked.get("bitrate") or picked.get("averageBitrate") or 0)
+        cap = video_capability(formats, kbps)
+        return {
+            "ok": True,
+            "status": status,
+            "height": height,
+            "bitrate_kbps": round(bitrate / 1024, 0) if bitrate else 0,
+            "speed_kbps": kbps,
+            "bytes": received,
+            "seconds": round(seconds, 2),
+            "latency_ms": int(ttfb * 1000),
+            "capable": cap or 0,
+            "error": "",
+        }
+    except asyncio.TimeoutError:
+        return {"ok": False, "error": "超时：取流或下载视频数据超时"}
+    except Exception as e:
+        return {"ok": False, "error": describe_test_error(ob, e)}
+    finally:
+        if conn is not None:
+            await conn.close()
+
+
+def _dechunk(data):
+    out = b""
+    i = 0
+    while i < len(data):
+        j = data.find(b"\r\n", i)
+        if j < 0:
+            break
+        try:
+            n = int(data[i:j].split(b";")[0], 16)
+        except ValueError:
+            break
+        i = j + 2
+        if n == 0:
+            break
+        out += data[i:i + n]
+        i += n + 2
+    return out
+
+
+async def run_video_test(names):
+    sem = asyncio.Semaphore(VIDEO_TEST_CONCURRENCY)
+
+    async def one(name):
+        ob = find_outbound(name)
+        if not ob:
+            return {"name": name, "ok": False, "error": "节点不存在"}
+        kind = ob.get("type", "direct")
+        try:
+            if kind == "hysteria":
+                ensure_hysteria_running(name)
+            elif kind == "singbox":
+                ensure_singbox_running(name)
+            async with sem:
+                res = await _video_probe(ob)
+        except Exception as e:
+            res = {"ok": False, "error": describe_test_error(ob, e)}
+        return {"name": name, **res}
+
+    results = await asyncio.gather(*[one(n) for n in names])
+    return {"ok": True, "target": f"https://www.youtube.com/watch?v={VIDEO_TEST_ID}", "results": results}
+
+
+# ------------------------------------------------------------------
 # 启动
 # ------------------------------------------------------------------
+def _bind_addr(host):
+    """空主机名在 Windows 上会让 getaddrinfo 失败；Windows 用 None 表示通配地址。"""
+    if host:
+        return host
+    return None if IS_WINDOWS else host
+
+
+def _setup_stdio():
+    """Windows 重定向输出时默认用 GBK，日志里的特殊字符会直接抛异常，这里统一为 UTF-8。"""
+    if not IS_WINDOWS:
+        return
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def _install_stop_handler(loop, stop):
+    """注册退出信号。
+
+    Windows 的 Proactor 事件循环不支持 loop.add_signal_handler，退回 signal.signal；
+    这样 Ctrl+C / 关闭控制台窗口时会先回收 hysteria、sing-box 子进程。
+    """
+    def set_stop():
+        if not stop.done():
+            stop.set_result(None)
+
+    def on_signal(signum, frame):
+        try:
+            loop.call_soon_threadsafe(set_stop)
+        except RuntimeError:
+            pass
+
+    add_ok = False
+    for name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            loop.add_signal_handler(sig, set_stop)
+            add_ok = True
+        except (NotImplementedError, AttributeError, RuntimeError):
+            pass
+
+    if not add_ok:
+        for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+            sig = getattr(signal, name, None)
+            if sig is None:
+                continue
+            try:
+                signal.signal(sig, on_signal)
+            except (ValueError, OSError):
+                pass
+
+
+def _install_windows_console_cleanup():
+    """Windows 关闭控制台窗口 / 注销时不会发 SIGTERM，这里尽力先回收客户端子进程。
+
+    只接管 CLOSE / LOGOFF / SHUTDOWN；Ctrl+C 仍然交给 Python 的 SIGINT 处理。
+    """
+    global WIN_CTRL_HANDLER
+    if not IS_WINDOWS:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        handler_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+    except Exception:
+        return
+
+    def on_ctrl(event):
+        if event in (2, 5, 6):
+            try:
+                stop_hysteria()
+                stop_singbox()
+            except Exception:
+                pass
+            os._exit(0)
+        return False
+
+    try:
+        handler = handler_type(on_ctrl)
+        if not ctypes.windll.kernel32.SetConsoleCtrlHandler(handler, True):
+            return
+        # 必须持有引用，否则回调对象被回收后窗口关闭时会崩
+        WIN_CTRL_HANDLER = handler
+    except Exception:
+        WIN_CTRL_HANDLER = None
+
+
 async def main():
     global C
     C = load_config()
+    wh, wp = parse_listen(C["web_listen"])
+    ph, pp = parse_listen(C["proxy_listen"])
+
+    web_srv = proxy_srv = None
+    try:
+        web_srv   = await asyncio.start_server(handle_web,   _bind_addr(wh), wp)
+        proxy_srv = await asyncio.start_server(handle_proxy, _bind_addr(ph), pp)
+    except OSError as e:
+        print(f"[main] 监听失败：{e}", flush=True)
+        print(f"[main] 控制台 {C['web_listen']} / 代理 {C['proxy_listen']}，"
+              f"端口可能已被占用或被安全软件拦截。", flush=True)
+        for srv in (web_srv, proxy_srv):
+            if srv is not None:
+                srv.close()
+                try:
+                    await srv.wait_closed()
+                except Exception:
+                    pass
+        stop_hysteria()
+        stop_singbox()
+        return
+
     reconcile_hysteria()
     reconcile_singbox()
     watchdog = asyncio.create_task(hysteria_watchdog())
     sb_watchdog = asyncio.create_task(singbox_watchdog())
-
-    wh, wp = parse_listen(C["web_listen"])
-    ph, pp = parse_listen(C["proxy_listen"])
-
-    web_srv   = await asyncio.start_server(handle_web,   wh, wp)
-    proxy_srv = await asyncio.start_server(handle_proxy, ph, pp)
+    success_flusher = asyncio.create_task(success_counter_flusher())
 
     print("=" * 52, flush=True)
     print("  Proxy Console", flush=True)
-    print(f"  控制台   http://0.0.0.0:{wp}", flush=True)
+    print(f"  控制台   http://127.0.0.1:{wp}", flush=True)
     print(f"  代理端口 {C['proxy_listen']}  (HTTP + SOCKS5 混合)", flush=True)
     print("  兜底出口 DIRECT（未命中规则一律直连）", flush=True)
     print(f"  默认代理 {C.get('final_outbound')}"
@@ -1707,12 +2558,18 @@ async def main():
           f"直连 {auto_rule_count('direct')} 条", flush=True)
     print(f"  配置版本 rev={CONFIG_REV}", flush=True)
     print(f"  配置文件 {CONFIG_PATH}", flush=True)
+    if IS_WINDOWS:
+        print(f"  运行平台 Windows ({os.environ.get('PROCESSOR_ARCHITECTURE', '')})", flush=True)
     if HOST_ALIAS:
         print(f"  回环上游映射 127.0.0.1 -> {HOST_ALIAS}", flush=True)
     hy_count = sum(1 for o in C.get("outbounds", []) if o.get("type") == "hysteria")
+    print(f"  hysteria 客户端 {HY_BIN}"
+          f"{'' if binary_ready(HY_BIN) else '（未找到，相关节点不可用）'}", flush=True)
+    sb_count = sum(1 for o in C.get("outbounds", []) if o.get("type") == "singbox")
+    print(f"  sing-box 客户端 {SB_BIN}"
+          f"{'' if binary_ready(SB_BIN) else '（未找到，相关节点不可用）'}", flush=True)
     if hy_count:
         print(f"  hysteria 节点 {hy_count} 个（内置客户端运行中）", flush=True)
-    sb_count = sum(1 for o in C.get("outbounds", []) if o.get("type") == "singbox")
     if sb_count:
         print(f"  sing-box 节点 {sb_count} 个（VLESS / VMess / Hysteria2 等）", flush=True)
     if C.get("web_username"):
@@ -1721,13 +2578,7 @@ async def main():
 
     loop = asyncio.get_running_loop()
     stop = loop.create_future()
-    for sig in ("SIGINT", "SIGTERM"):
-        try:
-            import signal
-            loop.add_signal_handler(getattr(signal, sig),
-                                    lambda: stop.done() or stop.set_result(None))
-        except (NotImplementedError, AttributeError):
-            pass
+    _install_stop_handler(loop, stop)
 
     try:
         await stop
@@ -1744,6 +2595,8 @@ async def main():
 
 
 if __name__ == "__main__":
+    _setup_stdio()
+    _install_windows_console_cleanup()
     try:
         asyncio.run(main())
     except KeyboardInterrupt:

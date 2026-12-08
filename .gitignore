@@ -3,3 +3,5 @@ data/
 __pycache__
 hysteria-bin
 singbox-bin
+dist/
+.DS_Store

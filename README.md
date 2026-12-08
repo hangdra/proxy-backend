@@ -6,6 +6,7 @@
 - Hysteria 出站由镜像内置的官方 Hysteria v1 客户端（`hysteria v1.3.5`）子进程实现
 - sing-box 出站由镜像内置的 sing-box 子进程实现，支持 VLESS / VMess / Hysteria2 / Trojan / Shadowsocks 等
 - 配置持久化到 `data/config.json`，支持环境变量覆盖
+- 同时支持 Docker（Linux）与 **Windows 免安装包**（无需容器，见「Windows 部署」）
 
 ## 功能特性
 
@@ -18,6 +19,10 @@
 - **自动规则统计**：直连规则累计连接失败次数，按失败次数、添加时间排序；控制台把自动规则分成「代理规则」与「直连规则」两栏
 - **绕过代理**：独立于规则的直连白名单（`localhost`、`127.0.0.1`、内网网段等），命中后始终直连，也不会触发自动学习
 - **Web 控制台**：可视化编辑节点、规则、绕过列表与全局设置，改动自动保存，一键连通性测试
+- **节点测速**：勾选要测的节点后逐个串行测速，真实下载一段内容，得到首字节延迟与下载速度；结果按节点展示并保存在浏览器本地
+- **视频测速**：用真实 YouTube 视频流（googlevideo）测速，给出实际可流畅播放的最高画质；免费节点能不能看视频一眼就能判断
+- **直连规则成功率**：自动学习的直连规则同时统计成功/失败次数与失败率，避免把本来能直连的域名误改成代理
+- **设为默认**：节点卡片上一键切换默认代理出口（配合「跟随默认出口」时全部代理规则一起切换）
 - **进程自愈**：hysteria / sing-box 客户端退出后自动重新拉起
 - 可选的控制台 Basic Auth
 
@@ -43,15 +48,33 @@ docker compose up -d --build
 ### 本地运行
 
 ```bash
-# 需要系统里有 hysteria 客户端（仅使用 hysteria 出站时才需要）
+# 需要系统里有 hysteria / sing-box 客户端（仅使用对应出站时才需要）
 python3 main.py
 ```
 
-默认 `DATA_DIR=/data`，本地运行建议改为当前目录下的 `data`：
+数据目录默认是程序所在目录下的 `data/`（Docker 里由环境变量 `DATA_DIR=/data` 覆盖），
+所以直接运行即可；需要换目录时：
 
 ```bash
-DATA_DIR=./data python3 main.py
+DATA_DIR=./my-data python3 main.py
 ```
+
+### Windows 部署（无需容器）
+
+Windows 上不需要 Docker，也不需要安装 Python：用 `pack-windows.sh` 生成免安装包，
+里面自带 Python 运行时、`hysteria.exe` 和 `sing-box.exe`，解压后双击 `start.bat` 即可。
+
+```bash
+# 在 macOS / Linux 上打包（默认 Windows x64，可选 arm64）
+./pack-windows.sh
+./pack-windows.sh arm64
+
+# 输出：dist/ProxyConsole-Windows-amd64.zip
+```
+
+把 zip 发到 Windows 上解压运行，详细说明见包内 `README-Windows.md`（仓库里也有同名文件）。
+程序会自动从 `bin\hysteria.exe`、`bin\sing-box.exe` 查找客户端，数据默认写到
+`data\config.json`，无需端口映射，也不需要设置容器里的 `HOST_ALIAS`。
 
 ## 端口说明
 
@@ -240,11 +263,11 @@ ss://base64(method:password)@host:port
 
 | 变量 | 默认值 | 说明 |
 | ---- | ---- | ---- |
-| `DATA_DIR` | `/data` | 数据目录（配置文件、hysteria / sing-box 日志） |
-| `HYSTERIA_BIN` | `hysteria` | hysteria 客户端二进制路径 |
-| `SINGBOX_BIN` | `sing-box` | sing-box 客户端二进制路径 |
+| `DATA_DIR` | 程序目录下的 `data`（镜像内为 `/data`） | 数据目录（配置文件、hysteria / sing-box 日志） |
+| `HYSTERIA_BIN` | 自动查找：`<程序目录>/bin/hysteria[.exe]` → `<程序目录>/hysteria[.exe]` → `PATH` 里的 `hysteria` | hysteria 客户端二进制路径 |
+| `SINGBOX_BIN` | 自动查找：`<程序目录>/bin/sing-box[.exe]` → `<程序目录>/sing-box[.exe]` → `PATH` 里的 `sing-box` | sing-box 客户端二进制路径 |
 | `TEST_TARGET` | 取配置 | 覆盖连通性测试目标；多个目标用换行分隔 |
-| `HOST_ALIAS` | 空（不映射） | 非空时，把节点里的 `127.0.0.1` / `localhost` 改连到该宿主机别名，例如 `host.docker.internal` |
+| `HOST_ALIAS` | 空（不映射） | 非空时，把节点里的 `127.0.0.1` / `localhost` 改连到该宿主机别名，例如 `host.docker.internal`（Windows 本机运行不要设置） |
 
 ## API
 
@@ -305,13 +328,17 @@ extra_hosts:
 
 ```
 .
-├── main.py            # 后端（代理 + Web + API + hysteria / sing-box 子进程管理）
+├── main.py            # 后端（代理 + Web + API + hysteria / sing-box 子进程管理，跨平台）
 ├── singbox_support.py # 分享链接 -> sing-box outbound 转换
 ├── index.html         # Web 控制台（单文件前端）
 ├── Dockerfile         # 镜像（COPY hysteria-bin / singbox-bin，构建时不联网）
 ├── docker-compose.yml
-├── hysteria-bin       # hysteria v1.3.5 客户端（架构相关，已 gitignore）
-├── singbox-bin        # sing-box v1.14.4 客户端（架构相关，已 gitignore）
+├── start.bat          # Windows 启动脚本（免安装包内使用）
+├── stop.bat           # Windows 残留子进程清理
+├── pack-windows.sh    # 生成 Windows 免安装 zip（自带 Python + 两个客户端）
+├── README-Windows.md  # Windows 包内的使用说明
+├── hysteria-bin       # 容器用 hysteria v1.3.5 客户端（Linux，已 gitignore）
+├── singbox-bin        # 容器用 sing-box v1.14.4 客户端（Linux，已 gitignore）
 └── data/              # 运行时数据（config.json、hysteria / sing-box 日志）
 ```
 
