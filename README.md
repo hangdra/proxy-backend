@@ -19,9 +19,11 @@
 - **默认代理自动切换**：默认代理连接失败时，按历史测速速度从快到慢测试其他节点，第一个能连通的自动设为新默认出口，并写回配置；可在「全局设置 → 节点故障自动切换」里关闭
 - **自动规则统计**：直连规则累计连接失败次数，按失败次数、添加时间排序；控制台把自动规则分成「代理规则」与「直连规则」两栏
 - **绕过代理**：独立于规则的直连白名单（`localhost`、`127.0.0.1`、内网网段等），命中后始终直连，也不会触发自动学习
-- **Web 控制台**：可视化编辑节点、规则、绕过列表与全局设置，改动自动保存，一键连通性测试
+- **Web 控制台**：可视化编辑节点、规则、绕过列表与全局设置，改动自动保存，一键延迟 / 视频测速
 - **节点测速**：勾选要测的节点后逐个串行测速，真实下载一段内容，得到首字节延迟与下载速度；结果按节点展示并保存在浏览器本地
 - **视频测速**：用真实 YouTube 视频流（googlevideo）测速，给出实际可流畅播放的最高画质；免费节点能不能看视频一眼就能判断
+- **节点导入**：支持单条链接、每行一条批量粘贴、整段 base64 订阅、订阅 URL、二维码图片（选择 / 拖拽 / Ctrl+V 粘贴）和 `.txt` / `.json` 文件；兼容 VLESS / VMess / Trojan / Hysteria2 / SS / HTTP / SOCKS5 / Hysteria v1
+- **节点备份与恢复**：每次节点列表变化前自动备份旧配置（保留最近 30 份）；「节点恢复」里可以按名称/服务器搜索历史节点，勾选后追加回当前列表，同名节点自动改名，不覆盖现有节点
 - **直连规则成功率**：自动学习的直连规则同时统计成功/失败次数与失败率，避免把本来能直连的域名误改成代理
 - **设为默认**：节点卡片上一键切换默认代理出口（配合「跟随默认出口」时全部代理规则一起切换）
 - **进程自愈**：hysteria / sing-box 客户端退出后自动重新拉起
@@ -35,7 +37,9 @@
 ./build.sh
 ```
 
-`build.sh` 会先用当前日期时间生成一个额外镜像标签（例如 `proxy-console:20261212-054812`），再执行 `docker compose up -d --build`。服务本身仍使用 `proxy-console:latest`，日期标签用于保留每次构建的历史镜像：旧镜像不会变成 `<none>`。
+`build.sh` 会先用当前日期时间生成一个额外镜像标签（例如 `proxy-console:20261212-054812`），然后依次：构建新镜像 → 停止并移除旧容器 → 用新镜像启动容器。服务本身仍使用 `proxy-console:latest`，日期标签用于保留每次构建的历史镜像：旧镜像不会变成 `<none>`。
+
+> `docker images` 里看到 `latest` 和日期标签两行是正常的：它们通常指向同一个 IMAGE ID，只是同一个镜像的两个标签，不会重复占用磁盘空间。用 `docker images --format '{{.ID}}\t{{.Repository}}:{{.Tag}}'` 可以确认。
 
 也可以直接执行：
 
@@ -64,7 +68,7 @@ IMAGE_TAG=$(date +%Y%m%d-%H%M%S) docker compose up -d --build
 | 管理控制台 | http://localhost:8080 |
 | 代理端口 | `localhost:1080`（HTTP + SOCKS5 混合） |
 
-修改代码或 Dockerfile 后需要重新构建镜像：推荐 `./build.sh`；也可以 `docker compose up -d --build`（使用默认日期标签，或先用 `IMAGE_TAG` 指定标签）。
+修改代码或 Dockerfile 后需要重新构建镜像：推荐 `./build.sh`（构建后会自动停掉旧容器并启动新容器）；也可以 `docker compose up -d --build`（使用默认日期标签，或先用 `IMAGE_TAG` 指定标签）。
 
 > 镜像内的 hysteria 客户端来自仓库根目录的 `hysteria-bin` 文件（构建时 `COPY` 进镜像），**不在构建时联网下载**，因此在无法访问 GitHub 的网络环境下也能正常构建。该文件是架构相关的二进制，当前为 `linux/arm64`，且已被 `.gitignore` 忽略。详见下方「构建与 hysteria 二进制」。
 
@@ -412,11 +416,12 @@ extra_hosts:
 ├── README-Windows.md  # Windows 包内的使用说明
 ├── hysteria-bin       # 容器用 hysteria v1.3.5 客户端（Linux，已 gitignore）
 ├── singbox-bin        # 容器用 sing-box v1.14.4 客户端（Linux，已 gitignore）
-└── data/              # 运行时数据（config.json、node_stats.json、hysteria / sing-box 日志）
+└── data/              # 运行时数据（config.json、node_stats.json、backups/、hysteria / sing-box 日志）
 ```
 
 ## 说明
 
 - `data/hysteria/*.json` 与 `*.log` 由程序自动生成，请勿手工修改；旧版本遗留的 `*.yaml` 不会被使用，可安全删除。
 - `data/singbox/*.json` 与 `*.log` 由程序根据节点配置自动生成，修改节点后会自动重建。
+- `data/backups/config-*.json` 是节点变更前的自动备份，`config-*-manual.json` 是「节点恢复」里手动点的备份；它们和 `config.json` 一样含明文凭据，请一并妥善保管。程序只自动清理自己生成的备份，保留最近 30 份。
 - 代理入口无鉴权，请勿直接暴露到公网；控制台认证只保护管理界面，不保护代理端口。

@@ -7,8 +7,9 @@ Proxy Console 后端
   · 配置持久化到 DATA_DIR/config.json
 仅依赖 Python 3.9+ 标准库。
 """
-import asyncio, base64, ipaddress, json, os, re, secrets, shutil, signal, socket, ssl, struct, subprocess, sys, time
-from urllib.parse import urlparse, quote
+import asyncio, base64, hashlib, ipaddress, json, os, re, secrets, shutil, signal, socket, ssl, struct, subprocess, sys, time
+import urllib.request
+from urllib.parse import urlparse, quote, unquote, parse_qs
 from singbox_support import parse_node_config, build_config as build_singbox_config, to_share_link
 
 IS_WINDOWS  = os.name == "nt"
@@ -18,10 +19,20 @@ BASE_DIR    = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR    = os.environ.get("DATA_DIR") or os.path.join(BASE_DIR, "data")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 NODE_STATS_PATH = os.path.join(DATA_DIR, "node_stats.json")
+# 节点恢复用的配置备份。每次节点列表发生变化前，先把旧配置原样存一份；
+# 文件名带时间戳，最多保留 MAX_NODE_BACKUPS 份，旧的自动清理。
+BACKUP_DIR = os.path.join(DATA_DIR, "backups")
+MAX_NODE_BACKUPS = 30
+MAX_BACKUP_FILE_BYTES = 8 * 1024 * 1024
 INDEX_PATH  = os.path.join(BASE_DIR, "index.html")
 START_TIME  = time.time()
 DEFAULT_TEST_TARGET = "1.1.1.1:443"
 MAX_TEST_TARGETS = 50
+# 节点导入：限制单次粘贴/订阅的大小和节点数量，避免误粘贴大文件把页面卡死。
+MAX_IMPORT_TEXT_BYTES = 2 * 1024 * 1024
+MAX_IMPORT_NODES = 200
+MAX_SUBSCRIPTION_BYTES = 5 * 1024 * 1024
+SUBSCRIPTION_TIMEOUT = 20.0
 
 # 绕过代理（始终直连）的默认条目：回环、内网、链路本地地址。
 # 域名按后缀匹配，IP / CIDR 按地址匹配。
@@ -280,6 +291,222 @@ def save_config(cfg):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
     os.replace(tmp, CONFIG_PATH)
+
+
+# ------------------------------------------------------------------
+# 节点备份 / 恢复
+# ------------------------------------------------------------------
+def node_fingerprint(ob):
+    """节点内容指纹：忽略 updated_at，用来判断两个节点是否同一份配置。"""
+    if not isinstance(ob, dict):
+        return ""
+    o = {k: v for k, v in ob.items() if k != "updated_at"}
+    return json.dumps(o, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def node_content_fingerprint(ob):
+    """只比较连接参数（忽略名称、备注、更新时间），用于识别重复导入。
+
+    旧配置里的节点可能省略空字段，新导入的节点会补全所有字段；
+    这里统一补默认值并忽略空值差异，避免同一个节点被当成两个。
+    """
+    if not isinstance(ob, dict):
+        return ""
+    t = str(ob.get("type") or "direct").lower()
+    out = {"type": t}
+    for k in ("server", "username", "password", "auth", "sni", "obfs",
+              "protocol", "alpn", "config"):
+        v = ob.get(k)
+        out[k] = str(v).strip() if v is not None else ""
+    try:
+        out["port"] = int(ob.get("port") or 0)
+    except (TypeError, ValueError):
+        out["port"] = 0
+    out["insecure"] = bool(ob.get("insecure"))
+    for k in ("up_mbps", "down_mbps"):
+        try:
+            out[k] = int(ob.get(k) or 0)
+        except (TypeError, ValueError):
+            out[k] = 0
+    if t == "singbox":
+        cfg = out["config"]
+        if "://" in cfg:
+            cfg = cfg.split("#", 1)[0]
+        if cfg.startswith("{"):
+            try:
+                cfg = json.dumps(json.loads(cfg), ensure_ascii=False,
+                                 sort_keys=True, separators=(",", ":"))
+            except Exception:
+                pass
+        out["config"] = cfg
+    return json.dumps(out, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def outbounds_fingerprint(obs):
+    return json.dumps([node_fingerprint(ob) for ob in (obs or [])],
+                      ensure_ascii=False, separators=(",", ":"))
+
+
+def _is_backup_filename(name):
+    if re.fullmatch(r"config-\d{8}-\d{6}(?:-manual)?(?:-\d+)?\.json", name):
+        return True
+    if re.match(r"^config\.json\.bak", name):
+        return True
+    return name.startswith("config") and name.endswith(".json") and "backup" in name
+
+
+def prune_node_backups():
+    """只清理本程序生成的备份，保留最近 MAX_NODE_BACKUPS 份。"""
+    try:
+        names = [n for n in os.listdir(BACKUP_DIR)
+                 if re.fullmatch(r"config-\d{8}-\d{6}(?:-manual)?(?:-\d+)?\.json", n)]
+    except OSError:
+        return
+    def mtime(n):
+        try:
+            return os.path.getmtime(os.path.join(BACKUP_DIR, n))
+        except OSError:
+            return 0
+    names.sort(key=mtime)
+    for name in names[:-MAX_NODE_BACKUPS] if MAX_NODE_BACKUPS > 0 else names:
+        try:
+            os.remove(os.path.join(BACKUP_DIR, name))
+        except OSError:
+            pass
+
+
+def create_node_backup(cfg, manual=False):
+    """把 cfg 的节点列表备份到 DATA_DIR/backups，返回备份文件名。"""
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    suffix = "-manual" if manual else ""
+    name = f"config-{stamp}{suffix}.json"
+    path = os.path.join(BACKUP_DIR, name)
+    i = 2
+    while os.path.exists(path):
+        name = f"config-{stamp}{suffix}-{i}.json"
+        path = os.path.join(BACKUP_DIR, name)
+        i += 1
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    prune_node_backups()
+    return name
+
+
+def _backup_candidates():
+    """找出所有可用的配置备份文件（含旧版本留下的手动备份）。"""
+    found = []
+    seen = set()
+    for dirpath, dirnames, filenames in os.walk(DATA_DIR):
+        rel = os.path.relpath(dirpath, DATA_DIR)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        if depth >= 2:
+            dirnames[:] = []
+        dirnames[:] = [d for d in dirnames
+                       if d not in ("hysteria", "singbox", "__pycache__", ".git")]
+        for fn in filenames:
+            if not _is_backup_filename(fn):
+                continue
+            path = os.path.join(dirpath, fn)
+            if path == CONFIG_PATH or path in seen:
+                continue
+            try:
+                if os.path.getsize(path) > MAX_BACKUP_FILE_BYTES:
+                    continue
+            except OSError:
+                continue
+            seen.add(path)
+            found.append(path)
+    found.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    return found[:60]
+
+
+def list_node_backups(limit_nodes=500):
+    """返回备份列表 + 去重后的历史节点，供前端做「节点恢复」。"""
+    current_names = set()
+    current_ids = set()
+    for ob in C.get("outbounds", []) or []:
+        if not isinstance(ob, dict):
+            continue
+        name = str(ob.get("name") or "").strip()
+        if name:
+            current_names.add(name)
+        key = node_content_fingerprint(ob) + "|name=" + name.casefold()
+        current_ids.add(hashlib.sha1(key.encode("utf-8")).hexdigest()[:16])
+
+    backups = []
+    records = {}
+    for path in _backup_candidates():
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        obs = data.get("outbounds") if isinstance(data, dict) else None
+        if not isinstance(obs, list):
+            continue
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            mtime = time.time()
+        rel = os.path.relpath(path, DATA_DIR)
+        bid = hashlib.sha1(rel.encode("utf-8")).hexdigest()[:12]
+        label = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime))
+        source = "自动备份" if os.path.dirname(path) == BACKUP_DIR else "历史备份"
+        if "-manual" in os.path.basename(path):
+            source = "手动备份"
+        backups.append({
+            "id": bid,
+            "time": mtime,
+            "label": label,
+            "source": source,
+            "node_count": len([x for x in obs if isinstance(x, dict) and x.get("name")]),
+        })
+
+        for ob in obs:
+            if not isinstance(ob, dict):
+                continue
+            name = str(ob.get("name") or "").strip()
+            if not name or name.upper() in (PROXY_ALIAS, DIRECT_ALIAS):
+                continue
+            t = str(ob.get("type") or "direct")
+            if t not in ("direct", "http", "socks5", "hysteria", "singbox"):
+                continue
+            # 用归一化连接参数 + 名称做去重：旧配置省略空字段、新配置补全空字段，
+            # 不应因此把同一个节点显示成两条历史记录。
+            fp = node_content_fingerprint(ob) + "|name=" + name.casefold()
+            nid = hashlib.sha1(fp.encode("utf-8")).hexdigest()[:16]
+            rec = records.get(nid)
+            if rec is None:
+                rec = {
+                    "id": nid,
+                    "node": ob,
+                    "count": 0,
+                    "first_seen": mtime,
+                    "last_seen": mtime,
+                    "sources": [],
+                }
+                records[nid] = rec
+            rec["count"] += 1
+            rec["first_seen"] = min(rec["first_seen"], mtime)
+            rec["last_seen"] = max(rec["last_seen"], mtime)
+            if len(rec["sources"]) < 5 and label not in rec["sources"]:
+                rec["sources"].append(label)
+
+    nodes = sorted(records.values(), key=lambda r: (-r["last_seen"],
+                                                    str((r["node"] or {}).get("name") or "")))
+    for rec in nodes:
+        name = str((rec["node"] or {}).get("name") or "").strip()
+        rec["in_current"] = name in current_names
+        rec["same_as_current"] = rec["id"] in current_ids
+    return {
+        "backups": backups,
+        "nodes": nodes[:limit_nodes],
+        "total_nodes": len(nodes),
+        "current_names": sorted(current_names),
+    }
 
 
 def parse_listen(s):
@@ -1561,6 +1788,17 @@ async def handle_web(reader, writer):
                 await send_json(writer, {"error": err}, 400)
                 return
 
+            # 节点列表有变化时，先把保存前的旧配置留一份，供「节点恢复」使用。
+            # 必须在 stamp_node_updates 之前比较，否则 updated_at 变化会被误判成节点改动。
+            outbounds_changed = (outbounds_fingerprint(new.get("outbounds")) !=
+                                 outbounds_fingerprint(C.get("outbounds")))
+            if outbounds_changed:
+                try:
+                    backup_name = create_node_backup(C)
+                    print(f"[web] 节点变更前已备份配置: {backup_name}", flush=True)
+                except Exception as e:
+                    print(f"[web] 节点备份失败（不影响保存）: {e}", flush=True)
+
             # 只有节点内容真的变了才刷新该节点的最后更新日期
             stamp_node_updates(new, C)
 
@@ -1615,6 +1853,45 @@ async def handle_web(reader, writer):
                 link, note = build_share_link(ob)
                 links[ob.get("name")] = {"link": link, "note": note}
             await send_json(writer, {"links": links})
+            return
+
+        # ---- 节点备份列表 / 立即备份 ----
+        if route == "/api/node-backups" and method == "GET":
+            try:
+                await send_json(writer, list_node_backups())
+            except Exception as e:
+                await send_json(writer, {"error": f"读取备份失败: {e}"}, 500)
+            return
+        if route == "/api/node-backups" and method == "POST":
+            try:
+                name = create_node_backup(C, manual=True)
+            except Exception as e:
+                await send_json(writer, {"error": f"备份失败: {e}"}, 500)
+                return
+            await send_json(writer, {"ok": True, "name": name})
+            return
+
+        # ---- 节点导入（粘贴链接 / JSON / 订阅地址）----
+        if route == "/api/nodes/parse" and method == "POST":
+            if len(body) > MAX_IMPORT_TEXT_BYTES * 3:
+                await send_json(writer, {"error": "导入内容过大"}, 413)
+                return
+            try:
+                req = json.loads(body.decode("utf-8") or "{}")
+            except Exception as e:
+                await send_json(writer, {"error": f"JSON 解析失败: {e}"}, 400)
+                return
+            text = req.get("text") if isinstance(req, dict) else None
+            force_sub = bool(req.get("subscription")) if isinstance(req, dict) else False
+            try:
+                result = await parse_node_import(text, force_subscription=force_sub)
+            except ValueError as e:
+                await send_json(writer, {"error": str(e)}, 400)
+                return
+            except Exception as e:
+                await send_json(writer, {"error": f"解析失败: {e}"}, 500)
+                return
+            await send_json(writer, result)
             return
 
         # ---- 批量测速（连通性 + 下载速度）----
@@ -2655,6 +2932,435 @@ def build_share_link(ob):
         return link, "通用代理 URI，部分客户端（如 Shadowrocket）可能不支持导入"
 
     return "", f"暂不支持导出 {t} 类型"
+
+
+# ------------------------------------------------------------------
+# 节点导入：分享链接 / sing-box JSON / 二维码文本 / 订阅地址
+# ------------------------------------------------------------------
+IMPORT_LINK_RE = re.compile(
+    r"(?i)\b(?:vless|vmess|trojan|hysteria2|hysteria|hy2|https|http|socks5h|socks5|socks|ss)://[^\s\"'<>]+"
+)
+IMPORT_SINGBOX_TYPES = ("vless", "vmess", "trojan", "hysteria2", "shadowsocks")
+IMPORT_SCHEME_LABEL = {
+    "vless": "VLESS", "vmess": "VMess", "trojan": "Trojan",
+    "hysteria2": "HY2", "hy2": "HY2", "shadowsocks": "SS",
+}
+
+
+def _empty_import_node(name, kind, **kw):
+    ob = {
+        "name": name, "type": kind, "server": "", "port": 0,
+        "username": "", "password": "", "auth": "", "sni": "", "obfs": "",
+        "insecure": False, "protocol": "", "alpn": "", "up_mbps": 0,
+        "down_mbps": 0, "config": "", "remark": "",
+    }
+    ob.update(kw)
+    return ob
+
+
+def _normalize_import_text(text):
+    s = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    s = s.replace("&amp;", "&").strip("\ufeff \t\n")
+    return s
+
+
+def _clean_import_link(link):
+    s = str(link or "").strip().strip("`")
+    while s and s[-1] in "`'\"),;，；、]}。":
+        s = s[:-1]
+    return s
+
+
+def _decode_base64_text(text):
+    """订阅常见做法：整份内容用 base64 包一层。只在解出来像节点列表时才采用。"""
+    compact = re.sub(r"\s+", "", text or "")
+    if not compact or "://" in compact or compact[:1] in ("{", "["):
+        return text
+    if len(compact) < 16 or len(compact) > MAX_IMPORT_TEXT_BYTES * 2:
+        return text
+    if not re.fullmatch(r"[A-Za-z0-9+/=_-]+", compact):
+        return text
+    s = compact.replace("-", "+").replace("_", "/")
+    s += "=" * (-len(s) % 4)
+    try:
+        decoded = base64.b64decode(s, validate=False).decode("utf-8")
+    except Exception:
+        return text
+    if "://" in decoded or decoded.lstrip().startswith(("{", "[")):
+        return decoded
+    return text
+
+
+def _import_source_is_subscription(url):
+    """http(s) 链接带路径或查询串时按订阅地址处理；http 代理一般只有 host:port。"""
+    try:
+        u = urlparse(url)
+    except Exception:
+        return False
+    if (u.scheme or "").lower() not in ("http", "https") or not u.hostname:
+        return False
+    return u.path not in ("", "/") or bool(u.query)
+
+
+def _fetch_subscription_text(url):
+    if not re.match(r"(?i)^https?://", url or ""):
+        raise ValueError("订阅地址必须以 http:// 或 https:// 开头")
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "ProxyConsole/1.0 (node import; +https://github.com/)",
+        "Accept": "*/*",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=SUBSCRIPTION_TIMEOUT) as resp:
+            data = resp.read(MAX_SUBSCRIPTION_BYTES + 1)
+            charset = resp.headers.get_content_charset() or "utf-8"
+    except Exception as e:
+        raise ValueError(f"订阅地址访问失败：{e}")
+    if len(data) > MAX_SUBSCRIPTION_BYTES:
+        raise ValueError("订阅内容超过 5MB，已停止读取")
+    try:
+        return data.decode(charset, "replace")
+    except LookupError:
+        return data.decode("utf-8", "replace")
+
+
+def _subscription_label(url):
+    try:
+        u = urlparse(url)
+        return f"订阅 {u.hostname or ''}"
+    except Exception:
+        return "订阅"
+
+
+def _link_fragment_name(link):
+    try:
+        return unquote(urlparse(link).fragment or "").strip()
+    except Exception:
+        return ""
+
+
+def _vmess_link_name(link):
+    raw = link[len("vmess://"):].split("#", 1)[0].strip() if "://" in link else ""
+    if not raw:
+        return ""
+    s = raw.replace("-", "+").replace("_", "/")
+    s += "=" * (-len(s) % 4)
+    try:
+        data = json.loads(base64.b64decode(s, validate=False).decode("utf-8"))
+    except Exception:
+        return ""
+    return str(data.get("ps") or data.get("remarks") or "").strip() if isinstance(data, dict) else ""
+
+
+def _parsed_node_label(parsed):
+    t = str(parsed.get("type") or "node").lower()
+    label = IMPORT_SCHEME_LABEL.get(t, t.upper() or "NODE")
+    host = str(parsed.get("server") or "").strip()
+    port = parsed.get("server_port") or ""
+    return f"{label}-{host}:{port}" if host else label
+
+
+def _native_proxy_node(link, kind):
+    u = urlparse(link)
+    host = u.hostname or ""
+    if not host:
+        raise ValueError("链接缺少服务器地址")
+    try:
+        port = u.port
+    except ValueError:
+        raise ValueError("端口不合法")
+    if not port:
+        raise ValueError("链接缺少端口")
+    name = _link_fragment_name(link) or f"{kind.upper()}-{host}:{port}"
+    return _empty_import_node(
+        name, kind, server=host, port=port,
+        username=unquote(u.username or ""), password=unquote(u.password or ""),
+    )
+
+
+def _hysteria_v1_node(link):
+    u = urlparse(link)
+    host = u.hostname or ""
+    if not host:
+        raise ValueError("Hysteria 链接缺少服务器地址")
+    try:
+        port = u.port
+    except ValueError:
+        raise ValueError("端口不合法")
+    if not port:
+        raise ValueError("Hysteria 链接缺少端口")
+    q = parse_qs(u.query, keep_blank_values=True)
+
+    def pick(*keys):
+        for k in keys:
+            vals = q.get(k)
+            if vals:
+                return str(vals[0] or "").strip()
+        return ""
+
+    auth = pick("auth", "auth_str", "auth-str")
+    if not auth:
+        raise ValueError("Hysteria v1 链接缺少 auth 参数")
+    protocol = (pick("protocol") or "udp").lower()
+    if protocol not in ("udp", "wechat-video", "faketcp"):
+        protocol = "udp"
+    try:
+        up = int(pick("upmbps", "up_mbps") or 0)
+        down = int(pick("downmbps", "down_mbps") or 0)
+    except ValueError:
+        up = down = 0
+    name = _link_fragment_name(link) or f"HY-{host}:{port}"
+    return _empty_import_node(
+        name, "hysteria", server=host, port=port, auth=auth,
+        sni=pick("peer", "sni"), obfs=pick("obfs"),
+        insecure=pick("insecure").lower() in ("1", "true", "yes", "on"),
+        protocol=protocol, alpn=pick("alpn"),
+        up_mbps=max(0, up), down_mbps=max(0, down),
+    )
+
+
+def _node_from_link(link):
+    link = _clean_import_link(link)
+    scheme = (link.split("://", 1)[0] if "://" in link else "").lower()
+    if scheme in ("vless", "vmess", "trojan", "hysteria2", "hy2", "ss"):
+        if len(link) > 65536:
+            raise ValueError("节点分享链接过长")
+        parsed = parse_node_config(link)
+        name = _link_fragment_name(link)
+        if not name and scheme == "vmess":
+            name = _vmess_link_name(link)
+        return _empty_import_node(name or _parsed_node_label(parsed), "singbox", config=link)
+    if scheme in ("socks5", "socks5h", "socks"):
+        return _native_proxy_node(link, "socks5")
+    if scheme == "http":
+        return _native_proxy_node(link, "http")
+    if scheme == "https":
+        raise ValueError("暂不支持 https:// 形式的 HTTP 上游代理；如果是订阅地址请放到「订阅地址」里")
+    if scheme == "hysteria":
+        return _hysteria_v1_node(link)
+    raise ValueError(f"暂不支持 {scheme or '该'} 协议")
+
+
+def _node_from_outbound_json(ob):
+    if not isinstance(ob, dict):
+        raise ValueError("出站配置不是对象")
+    t = str(ob.get("type") or "").lower().strip()
+    if not t:
+        raise ValueError("出站配置缺少 type")
+    tag = str(ob.get("tag") or "").strip()
+    if t in ("direct", "block", "dns", "selector", "urltest"):
+        return None
+    if t in ("http", "socks", "socks5"):
+        tls = ob.get("tls")
+        if isinstance(tls, dict) and tls.get("enabled"):
+            raise ValueError("暂不支持带 TLS 的 HTTPS 上游代理")
+        server = str(ob.get("server") or "").strip()
+        try:
+            port = int(ob.get("server_port") or ob.get("port") or 0)
+        except (TypeError, ValueError):
+            raise ValueError("端口不合法")
+        if not server or not (1 <= port <= 65535):
+            raise ValueError("缺少服务器地址或端口")
+        return _empty_import_node(
+            tag or f"{t.upper()}-{server}:{port}",
+            "http" if t == "http" else "socks5",
+            server=server, port=port,
+            username=str(ob.get("username") or ""),
+            password=str(ob.get("password") or ""),
+        )
+    if t in IMPORT_SINGBOX_TYPES:
+        raw = json.dumps(ob, ensure_ascii=False, separators=(",", ":"))
+        if len(raw) > 65536:
+            raise ValueError("节点出站配置过长")
+        parse_node_config(raw)
+        label = IMPORT_SCHEME_LABEL.get(t, t.upper())
+        name = tag or f"{label}-{ob.get('server') or ''}:{ob.get('server_port') or ''}"
+        return _empty_import_node(name, "singbox", config=raw)
+    raise ValueError(f"暂不支持出站类型 {t}")
+
+
+def _json_import_nodes(text, source, errors):
+    try:
+        data = json.loads(text)
+    except Exception as e:
+        errors.append({"line": 1, "source": source,
+                       "message": f"JSON 解析失败：{e}"})
+        return []
+    if isinstance(data, dict) and isinstance(data.get("outbounds"), list):
+        items, single = data["outbounds"], False
+    elif isinstance(data, list):
+        items, single = data, False
+    else:
+        items, single = [data], True
+    nodes = []
+    for idx, ob in enumerate(items):
+        try:
+            node = _node_from_outbound_json(ob)
+        except Exception as e:
+            if single:
+                errors.append({"line": 1, "source": source,
+                               "message": f"第 {idx + 1} 个出站无法导入：{e}"})
+            continue
+        if node:
+            nodes.append((node, source))
+    if not nodes:
+        errors.append({"line": 1, "source": source,
+                       "message": "JSON 中没有可导入的代理节点"})
+    return nodes
+
+
+def _looks_like_clash_yaml(text):
+    return bool(re.search(r"(?m)^\s*(proxies|proxy-groups|proxy-providers)\s*:", text or ""))
+
+
+def _parse_import_source(source, raw, errors):
+    """解析一份文本（粘贴内容或订阅返回体），返回 [(node, source)]。"""
+    text = _decode_base64_text(_normalize_import_text(raw))
+    if not text.strip():
+        return []
+    low_head = text[:2000].lower()
+    if "<!doctype html" in low_head or "<html" in low_head:
+        errors.append({"line": 1, "source": source,
+                       "message": "返回的是网页而不是节点列表（订阅 token 可能失效，或需要浏览器登录）"})
+        return []
+    if _looks_like_clash_yaml(text):
+        errors.append({"line": 1, "source": source,
+                       "message": "该内容是 Clash / YAML 格式，暂不支持；请使用分享链接或 sing-box JSON 订阅"})
+        return []
+    stripped = text.lstrip()
+    if stripped.startswith(("{", "[")):
+        return _json_import_nodes(text, source, errors)
+
+    nodes = []
+    found = False
+    for m in IMPORT_LINK_RE.finditer(text):
+        link = _clean_import_link(m.group(0))
+        if not link:
+            continue
+        found = True
+        line = text.count("\n", 0, m.start()) + 1
+        if _import_source_is_subscription(link):
+            # 订阅链接应该由上层抓取；这里剩下的一般是误判或嵌套订阅，跳过并提示。
+            errors.append({"line": line, "source": source,
+                           "message": "这是一个订阅地址，请使用「订阅地址」方式导入"})
+            continue
+        try:
+            node = _node_from_link(link)
+        except Exception as e:
+            errors.append({"line": line, "source": source, "message": str(e)})
+            continue
+        nodes.append((node, source))
+    if not found:
+        errors.append({"line": 1, "source": source,
+                       "message": "没有识别到可导入的分享链接"})
+    return nodes
+
+
+def _unique_import_name(base, used):
+    name = re.sub(r"\s+", " ", str(base or "")).strip() or "节点"
+    if len(name) > 72:
+        name = name[:72]
+    if name.upper() in (PROXY_ALIAS, DIRECT_ALIAS):
+        name += "-1"
+    candidate = name
+    i = 2
+    while candidate.casefold() in used:
+        suffix = f" ({i})"
+        candidate = name[:max(1, 72 - len(suffix))] + suffix
+        i += 1
+    return candidate
+
+
+def _finalize_import_nodes(items, errors):
+    current = {}
+    used = set()
+    for ob in C.get("outbounds", []) or []:
+        if not isinstance(ob, dict):
+            continue
+        name = str(ob.get("name") or "").strip()
+        if name:
+            used.add(name.casefold())
+        current[node_content_fingerprint(ob)] = name
+    out = []
+    seen = set()
+    skipped = 0
+    for node, source in items:
+        content = node_content_fingerprint(node)
+        if content in seen:
+            skipped += 1
+            continue
+        seen.add(content)
+        duplicate = content in current
+        if duplicate:
+            # 保留链接里的名字，让用户能看出这次导入的是哪个节点；
+            # 真正勾选导入时前端会再做一次同名去重，不会覆盖现有节点。
+            parsed_name = str(node.get("name") or "").strip()
+            node["name"] = parsed_name or current[content]
+        else:
+            node["name"] = _unique_import_name(node.get("name"), used)
+        used.add(node["name"].casefold())
+        out.append({"node": node, "duplicate": duplicate, "source": source})
+    if skipped:
+        errors.append({"line": 0, "source": "",
+                       "message": f"已自动跳过 {skipped} 个批次内重复的节点"})
+    return out
+
+
+async def parse_node_import(raw_text, force_subscription=False):
+    text = _normalize_import_text(raw_text)
+    if not text:
+        raise ValueError("请先粘贴分享链接、sing-box JSON 或订阅地址")
+    if len(text.encode("utf-8")) > MAX_IMPORT_TEXT_BYTES:
+        raise ValueError("导入内容超过 2MB，请分成多次导入")
+    if force_subscription and not re.match(r"(?i)^https?://", text):
+        raise ValueError("订阅地址必须以 http:// 或 https:// 开头")
+
+    errors = []
+    sources = []
+    if force_subscription:
+        body = await asyncio.to_thread(_fetch_subscription_text, text)
+        sources.append((_subscription_label(text), body))
+    else:
+        subs = []
+        for m in IMPORT_LINK_RE.finditer(text):
+            link = _clean_import_link(m.group(0))
+            if _import_source_is_subscription(link):
+                subs.append((link, m.start(), m.end()))
+        if subs:
+            pieces, last = [], 0
+            for link, start, end in subs:
+                pieces.append(text[last:start])
+                last = end
+            pieces.append(text[last:])
+            remaining = "\n".join(pieces).strip()
+            if remaining:
+                sources.append(("粘贴内容", remaining))
+            for link, _start, _end in subs:
+                try:
+                    body = await asyncio.to_thread(_fetch_subscription_text, link)
+                except Exception as e:
+                    errors.append({"line": 1, "source": _subscription_label(link),
+                                   "message": str(e)})
+                else:
+                    sources.append((_subscription_label(link), body))
+        else:
+            sources.append(("粘贴内容", text))
+
+    items = []
+    for source, raw in sources:
+        items.extend(_parse_import_source(source, raw, errors))
+    if not items and not errors:
+        errors.append({"line": 0, "source": "", "message": "没有识别到可导入的节点"})
+    if len(items) > MAX_IMPORT_NODES:
+        errors.append({"line": 0, "source": "",
+                       "message": f"一次最多导入 {MAX_IMPORT_NODES} 个节点，多出的部分已忽略"})
+        items = items[:MAX_IMPORT_NODES]
+    nodes = _finalize_import_nodes(items, errors)
+    return {
+        "nodes": nodes,
+        "errors": errors,
+        "count": len(nodes),
+        "duplicates": sum(1 for x in nodes if x.get("duplicate")),
+    }
 
 
 # ------------------------------------------------------------------

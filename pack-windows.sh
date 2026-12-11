@@ -78,6 +78,7 @@ rm -rf "$OUT"
 mkdir -p "$OUT/bin" "$OUT/data" "$OUT/runtime"
 cp main.py index.html singbox_support.py start.bat stop.bat README-Windows.md THIRD-PARTY.md "$OUT/"
 cp licenses/hysteria-LICENSE.md "$OUT/bin/LICENSE-hysteria.md"
+cp licenses/jsqr-LICENSE.txt "$OUT/bin/LICENSE-jsQR.txt"
 
 # 可选：把当前节点的配置一起打进包里（默认不打，避免明文凭据随意外发）
 if [[ "${INCLUDE_DATA:-0}" == "1" ]]; then
