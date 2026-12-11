@@ -16,7 +16,7 @@
 - **规则分流**：`domain` / `domain-suffix` / `domain-keyword` / `ip-cidr` / `final`（兜底）；**未命中任何规则时一律直连**
 - **代理规则跟随默认出口**：规则里的代理出口默认解析为全局「默认代理出口」，换节点后所有代理规则一起切换，可关闭以按规则指定不同节点
 - **自动学习**：未命中规则的请求先直连；**443 端口还要通过一次真实 TLS 握手**才算直连成功，TCP 能连上但 TLS 被重置的域名会改走默认代理并记为代理规则，而不是直连规则
-- **默认代理自动切换**：默认代理连接失败时，按历史测速速度从快到慢测试其他节点，第一个能连通的自动设为新默认出口，并写回配置
+- **默认代理自动切换**：默认代理连接失败时，按历史测速速度从快到慢测试其他节点，第一个能连通的自动设为新默认出口，并写回配置；可在「全局设置 → 节点故障自动切换」里关闭
 - **自动规则统计**：直连规则累计连接失败次数，按失败次数、添加时间排序；控制台把自动规则分成「代理规则」与「直连规则」两栏
 - **绕过代理**：独立于规则的直连白名单（`localhost`、`127.0.0.1`、内网网段等），命中后始终直连，也不会触发自动学习
 - **Web 控制台**：可视化编辑节点、规则、绕过列表与全局设置，改动自动保存，一键连通性测试
@@ -32,8 +32,30 @@
 ### Docker（推荐）
 
 ```bash
+./build.sh
+```
+
+`build.sh` 会先用当前日期时间生成一个额外镜像标签（例如 `proxy-console:20261212-054812`），再执行 `docker compose up -d --build`。服务本身仍使用 `proxy-console:latest`，日期标签用于保留每次构建的历史镜像：旧镜像不会变成 `<none>`。
+
+也可以直接执行：
+
+```bash
 docker compose up -d --build
 ```
+
+此时服务使用 `proxy-console:latest`，同时按 `docker-compose.yml` 里的默认日期标签额外打一个标签（`IMAGE_TAG` 未设置时默认是 `2026-12-12`）。要手动指定日期标签：
+
+```bash
+IMAGE_TAG=2026-12-12-fix1 docker compose up -d --build
+```
+
+> Docker Compose 的 YAML 本身不能执行 `date`，所以直接跑原命令时日期标签是固定的默认值。要每次都自动使用当前日期时间并保留每一份旧镜像，请用 `./build.sh`，或者用 shell 在命令前展开：
+
+```bash
+IMAGE_TAG=$(date +%Y%m%d-%H%M%S) docker compose up -d --build
+```
+
+> 不要把 `image: proxy-console:$(date +%Y%m%d-%H%M%S)` 直接写进 compose 文件：Compose 不会执行 `$(...)`，会把它原样交给 Docker，构建时以 `invalid reference format` 失败。
 
 启动后：
 
@@ -42,7 +64,7 @@ docker compose up -d --build
 | 管理控制台 | http://localhost:8080 |
 | 代理端口 | `localhost:1080`（HTTP + SOCKS5 混合） |
 
-修改代码或 Dockerfile 后需要重新构建镜像：`docker compose up -d --build`。
+修改代码或 Dockerfile 后需要重新构建镜像：推荐 `./build.sh`；也可以 `docker compose up -d --build`（使用默认日期标签，或先用 `IMAGE_TAG` 指定标签）。
 
 > 镜像内的 hysteria 客户端来自仓库根目录的 `hysteria-bin` 文件（构建时 `COPY` 进镜像），**不在构建时联网下载**，因此在无法访问 GitHub 的网络环境下也能正常构建。该文件是架构相关的二进制，当前为 `linux/arm64`，且已被 `.gitignore` 忽略。详见下方「构建与 hysteria 二进制」。
 
@@ -67,10 +89,11 @@ Windows 上不需要 Docker，也不需要安装 Python：用 `pack-windows.sh` 
 
 ```bash
 # 在 macOS / Linux 上打包（默认 Windows x64，可选 arm64）
-./pack-windows.sh
-./pack-windows.sh arm64
+./pack-windows.sh          # Windows x64
+./pack-windows.sh arm64    # Windows on ARM
 
-# 输出：dist/ProxyConsole-Windows-amd64.zip
+# 输出：dist/ProxyConsole-Windows-x86_x64.zip
+# 打包脚本也接受 x64 / x86_64 作为 amd64 的别名
 ```
 
 把 zip 发到 Windows 上解压运行，详细说明见包内 `README-Windows.md`（仓库里也有同名文件）。
@@ -106,6 +129,7 @@ Windows 上不需要 Docker，也不需要安装 Python：用 `pack-windows.sh` 
                      "169.254.0.0/16", "fc00::/7", "fe80::/10", "local"],
   "auto_learn": true,
   "follow_default_proxy": true,
+  "auto_failover": true,
   "web_username": "",
   "web_password": "",
   "test_target": "1.1.1.1:443"
@@ -113,10 +137,11 @@ Windows 上不需要 Docker，也不需要安装 Python：用 `pack-windows.sh` 
 ```
 
 - `proxy_listen` / `web_listen`：监听地址，`:8080` 表示绑定所有网卡，`127.0.0.1:8080` 表示仅本机
-- `final_outbound`：**默认代理出口**，必须指向某个 `outbounds` 中的节点名。它不再作为普通兜底：未命中规则的流量先直连，直连失败后才改走它；指向 `DIRECT` 时没有代理可回退，但仍会学习直连规则。默认出口连接失败时，后端会按历史测速速度自动切换到其他可连通节点（见下文「默认代理故障切换」）
+- `final_outbound`：**默认代理出口**，必须指向某个 `outbounds` 中的节点名。它不再作为普通兜底：未命中规则的流量先直连，直连失败后才改走它；指向 `DIRECT` 时没有代理可回退，但仍会学习直连规则。默认出口连接失败时，后端会在 `auto_failover` 开启时按历史测速速度自动切换到其他可连通节点（见下文「默认代理故障切换」）
 - `bypass_domains`：绕过代理列表，命中的目标始终直连（优先于所有规则，且不参与自动学习）。支持域名后缀（`localhost`、`.local`）、IP（`127.0.0.1`、`::1`）与 CIDR（`10.0.0.0/8`）
 - `auto_learn`：是否开启自动学习，默认 `true`。开启后，直连成功（443 端口需通过真实 TLS 握手）会追加直连规则；直连不可用会尝试默认代理并追加代理规则
-- `follow_default_proxy`：规则中的代理出口是否统一跟随默认代理出口，默认 `true`。开启后，所有指向代理节点的规则都改走 `final_outbound`，换默认代理时无需逐条修改；关闭后每条规则按自己的 `outbound` 选择节点。`PROXY` / `DIRECT` 是保留出口值，任何模式下分别表示默认代理出口和直连，`PROXY` 不能用作节点名
+- `follow_default_proxy`：规则中的代理出口是否统一跟随默认代理出口，默认 `true`。开启后，所有指向代理节点的规则都改走 `final_outbound`，换默认代理时无需逐条修改；关闭后每条规则按自己的 `outbound` 选择节点。`PROXY` / `DIRECT` 是保留出口值，任何模式下分别表示默认代理出口和直连，`PROXY` 不能用作节点名。开启跟随时，加载或保存配置会把规则里指向具体代理节点的 `outbound` 归一化为 `PROXY`（指向直连节点的规则保持不变），保证存储值与实际生效出口一致；删除被规则引用的节点时，这些规则会自动改走默认代理出口，直连节点则改为 `DIRECT`
+- `auto_failover`：默认代理出口连不上时是否自动切换到其他节点，默认 `true`。控制台对应「全局设置 → 节点故障自动切换」复选框；关闭后连接失败只返回错误，不会改写 `final_outbound`。已经开始的探测也会在切换前重新检查该开关
 - `web_username` / `web_password`：都为空表示关闭控制台认证
 - `test_target`：连通性测试目标，支持 `host:port`、`host` 或完整 URL（如 `https://www.youtube.com/`）；**每行一个，最多 50 个**。HTTP(S) 目标会实际发起请求并返回状态码（TLS 探测不校验证书），其他端口只测 TCP
 
@@ -262,7 +287,7 @@ ss://base64(method:password)@host:port
 
 ## 默认代理故障切换
 
-默认代理出口（`final_outbound`）连接失败时，后端会自动寻找替代节点：
+默认代理出口（`final_outbound`）连接失败时，若 `auto_failover` 开启（默认），后端会自动寻找替代节点：
 
 1. 先用刚才失败的目标复测旧默认出口；如果已经恢复（例如单次抖动），不切换。
 2. 读取 `data/node_stats.json` 中的历史测速速度，把其他代理节点按最近一次成功速度从快到慢排序；没有历史记录的节点排在后面。
@@ -271,6 +296,7 @@ ss://base64(method:password)@host:port
 
 补充说明：
 
+- 控制台「全局设置 → 节点故障自动切换」可随时关闭该功能；关闭后新的连接失败不会触发探测或改写默认出口，已在进行的探测会在切换前放弃。
 - 故障切换只测连通性，不重新跑完整下载测速；速度排序来自历史测速结果。
 - 历史速度来源：控制台「测速选中」的结果会由后端自动记录；页面加载时也会把浏览器 localStorage 里已有的历史速度同步到后端（`POST /api/speed-history`）。
 - 两次自动切换尝试至少间隔 8 秒；所有候选都失败后 60 秒内不再重试，避免反复冲击节点。
@@ -278,6 +304,28 @@ ss://base64(method:password)@host:port
 - 探测目标优先用刚才失败的域名/端口（HTTP/HTTPS）；IP 或非 Web 端口改用 `https://www.gstatic.com/generate_204`。
 - 如果刚才失败的目标本身不可达（所有候选都连不上），会用公共健康检查地址再确认旧默认是否真的挂了；只有旧默认在公共地址也不可用时才切换，避免把「站点故障」误判成「节点故障」。
 - 如果候选节点是 hysteria / sing-box，探测前会先确保本地客户端已拉起。
+
+## 免费节点搜寻
+
+仓库里带了一套「找免费节点 → 验证 YouTube → 写进配置」的工具和手册：
+
+- 手册：[docs/free-node-hunting.md](docs/free-node-hunting.md)（方法大纲、验证标准、踩坑记录）
+- 工具：`tools/hunt/hunt.py`（抓取公开源 / 容器内批量视频探测 / 写入配置 / 同网段扫描）
+
+```bash
+# 抓取公开源（GitHub 聚合、clashnode 每日订阅、GitHub 搜索 API 发现的活跃仓库）
+python3 tools/hunt/hunt.py fetch --limit 240
+# 容器内批量测 YouTube（临时 sing-box，每节点一个本地入口）
+python3 tools/hunt/hunt.py probe --concurrency 8
+# 通过的节点追加进配置（自动备份 + 写入后复测）
+python3 tools/hunt/hunt.py apply --max-apply 15
+# 同源网段扫描（已知提供商的相邻 IP 复用同一套凭据）
+python3 tools/hunt/hunt.py scan --cidr 202.50.253.0/24 --port 19999 \
+  --password '<见 free-ss-* 的 ss:// 链接>'
+```
+
+抓取和探测的中间结果都写在 `data/hunt/`（已 gitignore）。工具不会改动现有节点、
+规则和默认出口，只往 `outbounds` 末尾追加验证通过的新节点。
 
 ## 环境变量
 
@@ -355,6 +403,9 @@ extra_hosts:
 ├── index.html         # Web 控制台（单文件前端）
 ├── Dockerfile         # 镜像（COPY hysteria-bin / singbox-bin，构建时不联网）
 ├── docker-compose.yml
+├── build.sh           # 构建并启动（镜像自动打日期时间标签）
+├── tools/hunt/        # 免费节点搜寻工具（抓取 / 探测 / 落库 / 同网段扫描）
+├── docs/free-node-hunting.md  # 免费节点搜寻手册与执行记录
 ├── start.bat          # Windows 启动脚本（免安装包内使用）
 ├── stop.bat           # Windows 残留子进程清理
 ├── pack-windows.sh    # 生成 Windows 免安装 zip（自带 Python + 两个客户端）

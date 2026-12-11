@@ -1,6 +1,18 @@
 services:
   proxy:
-    build: .
+    # 服务使用稳定标签 latest，方便后续 up/restart；同时每次构建额外打一个日期标签。
+    # 旧镜像会保留自己的日期标签（例如 proxy-console:20261212-054812），不会变成 <none>。
+    #
+    # 注意：Compose 的 YAML 不支持 $(date ...) 这种 shell 命令替换，写进去会被当成
+    # 普通字符串，构建时报 invalid reference format。动态日期由下面两种方式提供：
+    #   1) ./build.sh  （内部先 IMAGE_TAG=$(date +%Y%m%d-%H%M%S)）
+    #   2) IMAGE_TAG=$(date +%Y%m%d-%H%M%S) docker compose up -d --build
+    # ${IMAGE_TAG:-2026-12-12} 只是未设置 IMAGE_TAG 时，直接执行原命令的兜底日期。
+    image: proxy-console:latest
+    build:
+      context: .
+      tags:
+        - proxy-console:${IMAGE_TAG:-2026-12-12}
     container_name: proxy-console
     restart: unless-stopped
     ports:

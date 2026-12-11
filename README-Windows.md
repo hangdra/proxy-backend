@@ -11,7 +11,7 @@ Python 运行时、hysteria 客户端和 sing-box 客户端，解压后双击即
 ## 目录结构
 
 ```
-ProxyConsole-Windows-x64\
+ProxyConsole-Windows-x86_x64\
 ├─ start.bat            # 启动（双击）
 ├─ stop.bat             # 清理残留的 hysteria / sing-box 子进程
 ├─ main.py              # 后端（代理 + Web + API）
@@ -132,7 +132,7 @@ python main.py
 本包由仓库里的 `pack-windows.sh` 生成（在 macOS / Linux 上执行）：
 
 ```bash
-./pack-windows.sh                  # 默认 Windows x64
+./pack-windows.sh                  # 默认 Windows x64，产物 ProxyConsole-Windows-x86_x64.zip
 ./pack-windows.sh arm64            # Windows on ARM
 INCLUDE_DATA=1 ./pack-windows.sh   # 连同本机 data/config.json 一起打包
 ```

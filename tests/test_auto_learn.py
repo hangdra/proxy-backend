@@ -306,5 +306,72 @@ class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
             await server.wait_closed()
 
 
+class FollowDefaultProxyTests(unittest.TestCase):
+    """follow_default_proxy=true 时，规则的代理出口应统一存 PROXY 别名。
+
+    旧版本会把当时默认代理的具体节点名写进规则；开启跟随后这些名字在运行时
+    会被忽略，存储值和实际出口脱节，还会让「删除被引用节点」被校验拦下。
+    """
+
+    def setUp(self):
+        self.path = main.CONFIG_PATH
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump(BASE_CONFIG, f)
+
+    def write_config(self, cfg):
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+
+    def read_rules(self):
+        with open(self.path, encoding="utf-8") as f:
+            return {r["id"]: r["outbound"] for r in json.load(f)["rules"]}
+
+    def test_load_normalizes_legacy_proxy_names(self):
+        cfg = json.loads(json.dumps(BASE_CONFIG))
+        cfg["outbounds"].append({"name": "direct-lan", "type": "direct"})
+        cfg["rules"] = [
+            {"id": "r-proxy", "type": "domain-suffix", "value": "a.test",
+             "outbound": "px-b", "enabled": True},
+            {"id": "r-direct-node", "type": "domain-suffix", "value": "b.test",
+             "outbound": "direct-lan", "enabled": True},
+            {"id": "r-alias", "type": "domain-suffix", "value": "c.test",
+             "outbound": "PROXY", "enabled": True},
+            {"id": "r-dangling", "type": "domain-suffix", "value": "d.test",
+             "outbound": "gone-node", "enabled": True},
+        ]
+        self.write_config(cfg)
+
+        loaded = main.load_config()
+        outs = {r["id"]: r["outbound"] for r in loaded["rules"]}
+        self.assertEqual(outs["r-proxy"], "PROXY")
+        self.assertEqual(outs["r-direct-node"], "direct-lan")  # 指定直连节点保持原样
+        self.assertEqual(outs["r-alias"], "PROXY")
+        self.assertEqual(outs["r-dangling"], "PROXY")          # 跟随模式下解析结果就是默认出口
+
+        # 归一化结果必须立即落盘，否则运行中的进程下次保存又会写回具名节点
+        self.assertEqual(self.read_rules()["r-proxy"], "PROXY")
+        self.assertEqual(self.read_rules()["r-dangling"], "PROXY")
+
+    def test_load_keeps_node_names_when_follow_disabled(self):
+        cfg = json.loads(json.dumps(BASE_CONFIG))
+        cfg["follow_default_proxy"] = False
+        cfg["rules"] = [{"id": "r", "type": "domain-suffix", "value": "a.test",
+                         "outbound": "px-b", "enabled": True}]
+        self.write_config(cfg)
+
+        loaded = main.load_config()
+        self.assertEqual(loaded["rules"][0]["outbound"], "px-b")
+        self.assertEqual(self.read_rules()["r"], "px-b")
+
+    def test_validate_tolerates_dangling_name_only_when_following(self):
+        cfg = json.loads(json.dumps(BASE_CONFIG))
+        cfg["rules"] = [{"id": "r", "type": "domain-suffix", "value": "a.test",
+                         "outbound": "gone-node", "enabled": True}]
+        self.assertIsNone(main.validate_config(cfg))
+
+        cfg["follow_default_proxy"] = False
+        self.assertIn("指向了不存在的节点", main.validate_config(cfg))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

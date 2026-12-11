@@ -2,7 +2,7 @@
 # ============================================================
 #  生成 Windows 免安装发行包（在 macOS / Linux 上执行，不需要 Docker）
 #
-#    ./pack-windows.sh            # Windows x64（默认）
+#    ./pack-windows.sh            # Windows x64（默认，产物后缀 x86_x64）
 #    ./pack-windows.sh arm64      # Windows on ARM
 #
 #  可用环境变量：
@@ -16,10 +16,12 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-ARCH="${1:-amd64}"
-case "$ARCH" in
-  amd64|arm64) ;;
-  *) echo "用法: $0 [amd64|arm64]" >&2; exit 1 ;;
+# 入参用习惯写法（amd64/x64/x86_64），产物后缀统一成更好懂的 x86_x64；
+# 上游 release 资产名仍然是 amd64，所以两者分开保留。
+case "${1:-amd64}" in
+  amd64|x64|x86_64)  UP_ARCH=amd64; ARCH=x86_x64 ;;
+  arm64)             UP_ARCH=arm64; ARCH=arm64   ;;
+  *) echo "用法: $0 [amd64|arm64]（amd64 也可写作 x64/x86_64）" >&2; exit 1 ;;
 esac
 
 MIRROR="${GITHUB_MIRROR:-https://ghfast.top/}"
@@ -29,13 +31,13 @@ PY_VER="${PYTHON_EMBED_VERSION:-3.12.7}"
 
 PREFIX="ProxyConsole-Windows-${ARCH}"
 OUT="dist/${PREFIX}"
-CACHE="dist/.cache/${ARCH}"
+CACHE="dist/.cache/${UP_ARCH}"
 mkdir -p "$CACHE"
 
-HY_URL="https://github.com/apernet/hysteria/releases/download/v${HY_VER}/hysteria-windows-${ARCH}.exe"
-SB_URL="https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-windows-${ARCH}.zip"
-PY_URL="https://www.python.org/ftp/python/${PY_VER}/python-${PY_VER}-embed-${ARCH}.zip"
-PY_MIRROR_URL="https://registry.npmmirror.com/-/binary/python/${PY_VER}/python-${PY_VER}-embed-${ARCH}.zip"
+HY_URL="https://github.com/apernet/hysteria/releases/download/v${HY_VER}/hysteria-windows-${UP_ARCH}.exe"
+SB_URL="https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-windows-${UP_ARCH}.zip"
+PY_URL="https://www.python.org/ftp/python/${PY_VER}/python-${PY_VER}-embed-${UP_ARCH}.zip"
+PY_MIRROR_URL="https://registry.npmmirror.com/-/binary/python/${PY_VER}/python-${PY_VER}-embed-${UP_ARCH}.zip"
 
 log() { printf '\n==> %s\n' "$*"; }
 

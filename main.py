@@ -74,6 +74,8 @@ DEFAULT_CONFIG = {
     "auto_learn": True,
     # 规则里指向代理节点的出口是否统一跟随「默认代理出口」。
     "follow_default_proxy": True,
+    # 默认代理出口连不上时，是否自动按测速历史切换到其他可连通节点。
+    "auto_failover": True,
     "web_username": "",
     "web_password": "",
     "test_target": DEFAULT_TEST_TARGET,
@@ -169,12 +171,71 @@ LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 # ------------------------------------------------------------------
 # 配置
 # ------------------------------------------------------------------
+def is_direct_node(ob):
+    """节点是否为直连类型（缺省 type 视为 direct）。"""
+    return (ob.get("type") or "direct") == "direct"
+
+
+def normalize_rule_outbounds(cfg):
+    """把 follow_default_proxy=true 时冗余的具名代理出口归一化为 PROXY。
+
+    旧版本会把规则的 outbound 写成当时默认代理的具体节点名；开启跟随后这些
+    名字在运行时会被 resolve_rule_outbound 统一解析为默认代理出口，只有
+    PROXY 别名才是唯一表示。返回被改写的规则数量。
+
+    - PROXY / DIRECT 保留值原样保留；
+    - 指向直连节点的规则保持直连，避免把「指定某个直连节点」改成代理；
+    - 指向不存在节点的悬空出口也归一化为 PROXY：跟随模式下解析结果本来就是
+      默认代理出口，这样配置校验和运行行为才一致。
+    """
+    if cfg.get("follow_default_proxy", True) is not True:
+        return 0
+    direct_names = set()
+    for ob in cfg.get("outbounds") or []:
+        if isinstance(ob, dict) and is_direct_node(ob):
+            name = str(ob.get("name") or "").strip()
+            if name:
+                direct_names.add(name)
+    changed = 0
+    for r in cfg.get("rules") or []:
+        if not isinstance(r, dict):
+            continue
+        name = str(r.get("outbound") or "").strip()
+        if name.upper() in (PROXY_ALIAS, DIRECT_ALIAS) or name in direct_names:
+            continue
+        if r.get("outbound") != PROXY_ALIAS:
+            r["outbound"] = PROXY_ALIAS
+            changed += 1
+    return changed
+
+
+def _valid_node_timestamp(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def ensure_node_timestamps(cfg, fallback):
+    """给缺少 updated_at 的旧节点补一个时间，避免前端显示空白。
+
+    旧配置里没有创建/更新时间可用，退回配置文件自身的修改时间，至少是一个
+    稳定、可解释的近似值；后续任何一次保存都会把真实时间写进配置。
+    """
+    for ob in cfg.get("outbounds") or []:
+        if not isinstance(ob, dict):
+            continue
+        if not _valid_node_timestamp(ob.get("updated_at")):
+            ob["updated_at"] = fallback
+
+
 def load_config():
     os.makedirs(DATA_DIR, exist_ok=True)
     if os.path.exists(CONFIG_PATH):
         try:
             with open(CONFIG_PATH, encoding="utf-8") as f:
                 cfg = json.load(f)
+            try:
+                cfg_mtime = os.path.getmtime(CONFIG_PATH)
+            except OSError:
+                cfg_mtime = time.time()
             for k, v in DEFAULT_CONFIG.items():
                 cfg.setdefault(k, v)
             if not isinstance(cfg.get("bypass_domains"), list):
@@ -183,6 +244,9 @@ def load_config():
                 cfg["auto_learn"] = True
             if not isinstance(cfg.get("follow_default_proxy"), bool):
                 cfg["follow_default_proxy"] = True
+            if not isinstance(cfg.get("auto_failover"), bool):
+                cfg["auto_failover"] = True
+            ensure_node_timestamps(cfg, cfg_mtime)
             for r in cfg.get("rules") or []:
                 if not isinstance(r, dict) or not r.get("auto"):
                     continue
@@ -194,10 +258,20 @@ def load_config():
                     r["success_count"] = 0
                 if not isinstance(r.get("created_at"), (int, float)):
                     r["created_at"] = 0
+            changed = normalize_rule_outbounds(cfg)
+            if changed:
+                try:
+                    save_config(cfg)
+                    print(f"[config] 已把 {changed} 条规则的出口归一化为 "
+                          f"{PROXY_ALIAS}（follow_default_proxy=true）", flush=True)
+                except Exception as e:
+                    print(f"[config] 规则出口归一化后写入配置失败: {e}", flush=True)
             return cfg
         except Exception as e:
             print(f"[warn] 配置损坏，回退默认值: {e}", flush=True)
-    return json.loads(json.dumps(DEFAULT_CONFIG))
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    ensure_node_timestamps(cfg, time.time())
+    return cfg
 
 
 def save_config(cfg):
@@ -1476,11 +1550,19 @@ async def handle_web(reader, writer):
             new.setdefault("bypass_domains", list(DEFAULT_BYPASS_DOMAINS))
             new.setdefault("auto_learn", True)
             new.setdefault("follow_default_proxy", True)
+            new.setdefault("auto_failover", True)
+
+            # 旧前端 / 旧脚本可能仍把规则的代理出口写成具体节点名，
+            # 跟着默认代理的模式下统一归一化为 PROXY 别名再校验和保存。
+            normalize_rule_outbounds(new)
 
             err = validate_config(new)
             if err:
                 await send_json(writer, {"error": err}, 400)
                 return
+
+            # 只有节点内容真的变了才刷新该节点的最后更新日期
+            stamp_node_updates(new, C)
 
             restart = (new.get("proxy_listen") != C.get("proxy_listen") or
                        new.get("web_listen") != C.get("web_listen"))
@@ -1631,6 +1713,8 @@ def validate_config(cfg):
         return "auto_learn 必须是布尔值"
     if not isinstance(cfg.get("follow_default_proxy", True), bool):
         return "follow_default_proxy 必须是布尔值"
+    if not isinstance(cfg.get("auto_failover", True), bool):
+        return "auto_failover 必须是布尔值"
 
     bypass = cfg.get("bypass_domains", [])
     if not isinstance(bypass, list):
@@ -1714,14 +1798,49 @@ def validate_config(cfg):
 
     if not isinstance(cfg.get("rules"), list):
         return "rules 必须是数组"
+    # 跟随默认代理时，运行时会把具名/悬空的代理出口解析为默认代理出口，
+    # 校验不能比运行更严格，否则删除旧节点或导入旧配置会被无故拒绝。
+    follow = cfg.get("follow_default_proxy", True) is True
     for r in cfg.get("rules", []):
         outbound = r.get("outbound")
         ob_name = str(outbound or "").strip()
         if ob_name.upper() not in (PROXY_ALIAS, DIRECT_ALIAS) and ob_name not in names:
-            return f"规则 {r.get('value') or r.get('type')} 指向了不存在的节点"
+            if not follow:
+                return f"规则 {r.get('value') or r.get('type')} 指向了不存在的节点"
         if r.get("type") != "final" and not (r.get("value") or "").strip():
             return "规则匹配值不能为空"
     return None
+
+
+def stamp_node_updates(new_cfg, old_cfg):
+    """按节点内容是否变化维护 updated_at；DIRECT 也记录，前端自行决定是否展示。"""
+    now = time.time()
+    old_nodes = {}
+    for ob in (old_cfg or {}).get("outbounds") or []:
+        if not isinstance(ob, dict):
+            continue
+        name = str(ob.get("name") or "").strip()
+        if name:
+            old_nodes[name] = ob
+    for ob in new_cfg.get("outbounds") or []:
+        if not isinstance(ob, dict):
+            continue
+        name = str(ob.get("name") or "").strip()
+        if not name:
+            continue
+        prev = old_nodes.get(name)
+        if prev is None:
+            ob["updated_at"] = now
+            continue
+        # updated_at 本身不参与比较，避免前端每次保存都刷新所有节点的时间。
+        a = {k: v for k, v in ob.items() if k != "updated_at"}
+        b = {k: v for k, v in prev.items() if k != "updated_at"}
+        if a != b:
+            ob["updated_at"] = now
+        elif _valid_node_timestamp(prev.get("updated_at")):
+            ob["updated_at"] = prev["updated_at"]
+        else:
+            ob["updated_at"] = now
 
 
 def _hysteria_last_error(name):
@@ -2359,7 +2478,9 @@ async def _pick_failover_candidate(candidates, target):
 
 
 def _switch_default_proxy(failed_name, cand, target):
-    """把默认出口切到 cand；如果用户期间手动改过默认出口则放弃。"""
+    """把默认出口切到 cand；如果用户期间手动改过默认出口或关闭了自动切换则放弃。"""
+    if not C.get("auto_failover", True):
+        return False
     if C.get("final_outbound") != failed_name:
         return False
     C["final_outbound"] = cand
@@ -2383,6 +2504,8 @@ FAILOVER_STATE = {"at_mono": 0.0, "at": 0.0, "ok": False, "from": "", "to": ""}
 def schedule_default_proxy_failover(proxy, host, port, error):
     """默认代理连接失败时，在后台按历史速度寻找可替代节点并切换。"""
     global FAILOVER_TASK
+    if not C.get("auto_failover", True):
+        return
     name = (proxy or {}).get("name")
     if not name or name != C.get("final_outbound"):
         return
@@ -2408,6 +2531,8 @@ async def _failover_default_proxy(failed_name, host=None, port=0, reason=""):
     global FAILOVER_TASK
     try:
         async with FAILOVER_LOCK:
+            if not C.get("auto_failover", True):
+                return
             if C.get("final_outbound") != failed_name:
                 return
             old = find_outbound(failed_name)
@@ -3001,6 +3126,8 @@ async def main():
           f"直连成功记直连规则，失败改走代理）", flush=True)
     print(f"  代理规则跟随默认出口 "
           f"{'开启' if C.get('follow_default_proxy', True) else '关闭'}", flush=True)
+    print(f"  默认代理故障自动切换 "
+          f"{'开启' if C.get('auto_failover', True) else '关闭'}", flush=True)
     print(f"  自动规则 代理 {auto_rule_count('proxy')} 条 / "
           f"直连 {auto_rule_count('direct')} 条", flush=True)
     print(f"  配置版本 rev={CONFIG_REV}", flush=True)
