@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""共享分流规则接口的回归测试（完全离线，不访问真实网络）。
+
+覆盖：
+- 只返回 direct / proxy 两部分，绕过列表归入 direct；
+- 停用规则不共享，同一匹配项不会同时出现在两部分；
+- 密码可以从 query / Bearer / X-Share-Token 传入；
+- 带密码的接口不受控制台 Basic 认证影响；
+- If-None-Match 命中时返回 304。
+"""
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_TMP = tempfile.TemporaryDirectory(prefix="proxy-console-share-test-")
+os.environ["DATA_DIR"] = _TMP.name
+sys.path.insert(0, REPO)
+
+import main  # noqa: E402  （必须先设置 DATA_DIR，再导入）
+
+# 与其他测试模块共用 main.DATA_DIR，避免各用一份临时目录。
+CONFIG_PATH = os.path.join(main.DATA_DIR, "config.json")
+
+TOKEN = "share-secret-0123456789"
+
+BASE_CONFIG = {
+    "proxy_listen": ":19080",
+    "web_listen": ":19081",
+    "final_outbound": "px",
+    "auto_learn": True,
+    "follow_default_proxy": True,
+    "auto_failover": True,
+    "rule_share_enabled": True,
+    "rule_share_token": TOKEN,
+    "outbounds": [
+        {"name": "DIRECT", "type": "direct", "server": "", "port": 0},
+        {"name": "px", "type": "http", "server": "127.0.0.1", "port": 1},
+    ],
+    "rules": [
+        {"id": "r1", "type": "domain-suffix", "value": "example.com",
+         "outbound": "PROXY", "enabled": True},
+        {"id": "r2", "type": "domain", "value": "direct.test",
+         "outbound": "DIRECT", "enabled": True},
+        {"id": "r3", "type": "ip-cidr", "value": "8.8.8.0/24",
+         "outbound": "PROXY", "enabled": True},
+        {"id": "r4", "type": "domain-keyword", "value": "ads",
+         "outbound": "DIRECT", "enabled": True},
+        {"id": "r5", "type": "domain-suffix", "value": "disabled.test",
+         "outbound": "PROXY", "enabled": False},
+    ],
+    # example.com 同时出现在绕过列表与代理规则里，直连优先且只保留一条。
+    "bypass_domains": ["localhost", "127.0.0.1", "10.0.0.0/8", "example.com"],
+    "test_target": "1.1.1.1:443",
+    "web_username": "",
+    "web_password": "",
+}
+
+
+class FakeReader:
+    def __init__(self, data):
+        self.data = data
+
+    async def readuntil(self, separator):
+        idx = self.data.index(separator) + len(separator)
+        chunk, self.data = self.data[:idx], self.data[idx:]
+        return chunk
+
+    async def readexactly(self, n):
+        chunk, self.data = self.data[:n], self.data[n:]
+        return chunk
+
+
+class FakeWriter:
+    def __init__(self, peer="127.0.0.1"):
+        self.data = b""
+        self.closed = False
+        self.peer = peer
+
+    def write(self, data):
+        self.data += data
+
+    async def drain(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+    def get_extra_info(self, name):
+        if name == "peername":
+            return (self.peer, 12345)
+        return None
+
+
+def http_request(path, method="GET", headers=None):
+    lines = [f"{method} {path} HTTP/1.1", "Host: 127.0.0.1"]
+    for key, value in (headers or {}).items():
+        lines.append(f"{key}: {value}")
+    return ("\r\n".join(lines) + "\r\n\r\n").encode()
+
+
+def parse_response(raw):
+    head, _, body = raw.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    status = int(lines[0].split(" ")[1])
+    headers = {}
+    for line in lines[1:]:
+        if ":" in line:
+            key, value = line.split(":", 1)
+            headers[key.strip().lower()] = value.strip()
+    return status, headers, body
+
+
+class RuleShareTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(BASE_CONFIG, f)
+        main.C = main.load_config()
+        main.CONFIG_REV = 7
+        main.SHARE_FAILS.clear()
+
+    async def request(self, path, method="GET", headers=None, peer="127.0.0.1"):
+        writer = FakeWriter(peer=peer)
+        reader = FakeReader(http_request(path, method, headers))
+        await main.handle_web(reader, writer)
+        return parse_response(writer.data)
+
+    def test_payload_has_only_direct_and_proxy(self):
+        payload = main.build_rule_share_payload()
+        self.assertEqual(set(payload), {"direct", "proxy"})
+
+        direct = {(i["type"], i["value"]) for i in payload["direct"]}
+        proxy = {(i["type"], i["value"]) for i in payload["proxy"]}
+        self.assertIn(("domain-suffix", "localhost"), direct)
+        self.assertIn(("ip-cidr", "127.0.0.1/32"), direct)
+        self.assertIn(("ip-cidr", "10.0.0.0/8"), direct)
+        self.assertIn(("domain", "direct.test"), direct)
+        self.assertIn(("domain-keyword", "ads"), direct)
+        # 绕过列表优先：example.com 不再出现在代理部分
+        self.assertIn(("domain-suffix", "example.com"), direct)
+        self.assertNotIn(("domain-suffix", "example.com"), proxy)
+        self.assertIn(("ip-cidr", "8.8.8.0/24"), proxy)
+        # 停用的规则不共享；规则的顺序保持不变
+        self.assertNotIn(("domain-suffix", "disabled.test"), direct | proxy)
+        self.assertEqual([i["value"] for i in payload["direct"]][-2:],
+                         ["direct.test", "ads"])
+
+    def test_payload_deduplicates_identical_matchers(self):
+        main.C["rules"].append({"id": "dup", "type": "domain", "value": "direct.test",
+                                 "outbound": "PROXY", "enabled": True})
+        payload = main.build_rule_share_payload()
+        values = [i["value"] for i in payload["direct"] + payload["proxy"]]
+        self.assertEqual(values.count("direct.test"), 1)
+        self.assertIn({"type": "domain", "value": "direct.test"}, payload["direct"])
+
+    async def test_query_password_returns_rules(self):
+        status, headers, body = await self.request(
+            f"/api/rule-share?password={TOKEN}")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["access-control-allow-origin"], "*")
+        self.assertIn("etag", headers)
+        data = json.loads(body)
+        self.assertEqual(set(data), {"direct", "proxy"})
+        self.assertTrue(data["direct"])
+        self.assertTrue(data["proxy"])
+
+    async def test_bearer_and_header_passwords(self):
+        status, _, _ = await self.request(
+            "/api/rule-share", headers={"Authorization": f"Bearer {TOKEN}"})
+        self.assertEqual(status, 200)
+        status, _, _ = await self.request(
+            "/api/rule-share", headers={"X-Share-Token": TOKEN})
+        self.assertEqual(status, 200)
+
+    async def test_wrong_or_missing_password_is_rejected(self):
+        status, _, body = await self.request("/api/rule-share?password=nope")
+        self.assertEqual(status, 401)
+        self.assertIn("密码错误", json.loads(body)["error"])
+        status, _, _ = await self.request("/api/rule-share")
+        self.assertEqual(status, 401)
+        # 失败次数按来源累计，达到上限后返回 429
+        for _ in range(main.SHARE_FAIL_LIMIT):
+            await self.request("/api/rule-share?password=nope", peer="10.0.0.9")
+        status, _, _ = await self.request("/api/rule-share?password=nope",
+                                          peer="10.0.0.9")
+        self.assertEqual(status, 429)
+        main.SHARE_FAILS.clear()
+
+    async def test_disabled_sharing_is_forbidden(self):
+        main.C["rule_share_enabled"] = False
+        status, _, body = await self.request(f"/api/rule-share?password={TOKEN}")
+        self.assertEqual(status, 403)
+        self.assertIn("未开启", json.loads(body)["error"])
+
+    async def test_share_endpoint_bypasses_console_basic_auth(self):
+        main.C["web_username"] = "admin"
+        main.C["web_password"] = "console-pass"
+        # 普通接口仍然需要 Basic 认证
+        status, _, _ = await self.request("/api/status")
+        self.assertEqual(status, 401)
+        # 共享接口只认自己的密码
+        status, _, _ = await self.request(f"/api/rule-share?password={TOKEN}")
+        self.assertEqual(status, 200)
+
+    async def test_etag_returns_not_modified(self):
+        status, headers, _ = await self.request(f"/api/rule-share?password={TOKEN}")
+        self.assertEqual(status, 200)
+        etag = headers["etag"]
+        status, headers2, body = await self.request(
+            f"/api/rule-share?password={TOKEN}",
+            headers={"If-None-Match": etag})
+        self.assertEqual(status, 304)
+        self.assertEqual(headers2["etag"], etag)
+        self.assertEqual(body, b"")
+
+    async def test_options_cors_preflight_does_not_need_auth(self):
+        status, headers, _ = await self.request(
+            "/api/rule-share", method="OPTIONS")
+        self.assertEqual(status, 204)
+        self.assertEqual(headers["access-control-allow-origin"], "*")
+
+    def test_old_config_without_share_fields_defaults_to_disabled(self):
+        cfg = dict(BASE_CONFIG)
+        cfg.pop("rule_share_enabled")
+        cfg.pop("rule_share_token")
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+        loaded = main.load_config()
+        self.assertIs(loaded["rule_share_enabled"], False)
+        self.assertEqual(loaded["rule_share_token"], "")
+
+    def test_validate_share_fields(self):
+        cfg = json.loads(json.dumps(main.DEFAULT_CONFIG))
+        cfg["rule_share_enabled"] = True
+        cfg["rule_share_token"] = ""
+        self.assertIn("共享密码", main.validate_config(cfg))
+        cfg["rule_share_token"] = "x" * (main.MAX_SHARE_TOKEN_LEN + 1)
+        self.assertIn("最多", main.validate_config(cfg))
+        cfg["rule_share_token"] = TOKEN
+        self.assertIsNone(main.validate_config(cfg))
+
+
+if __name__ == "__main__":
+    unittest.main()

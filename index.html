@@ -148,7 +148,107 @@ main{padding:clamp(22px, 1.8vw, 38px) clamp(16px, 1.6vw, 34px) 80px;max-width:va
 .speed-line{display:flex;align-items:center;gap:.6em;margin-top:.4em;font-size:var(--fs-sm);flex-wrap:wrap}
 .speed-line .tag{text-transform:none;letter-spacing:0;font-size:var(--fs-xs);padding:.16em .66em}
 .speed-line .muted{color:var(--muted);font-size:var(--fs-xs)}
+/* 延迟结果：默认只显示第一个测试目标，右侧箭头悬停/点击展开全部目标 */
+.lat-drop{position:relative;display:inline-flex;align-items:center;gap:.35em}
+.lat-toggle{
+  display:inline-flex;align-items:center;justify-content:center;
+  background:#0d1015;border:1px solid #2b3340;color:var(--muted);
+  border-radius:.5em;padding:.14em .48em;font-size:var(--fs-xs);line-height:1.25;
+  cursor:pointer;font-family:inherit;
+}
+.lat-toggle:hover,.lat-drop.open .lat-toggle{border-color:#3d5a86;color:#9dbeff}
+.lat-toggle.warn{color:#ffb27a;border-color:#5a3a24}
+.lat-toggle.warn:hover,.lat-drop.open .lat-toggle.warn{color:#ffc79a;border-color:#7a4d2c}
+.lat-caret{display:block;transition:transform .15s}
+.lat-drop.open .lat-caret{transform:rotate(180deg)}
+.lat-menu{
+  position:absolute;top:100%;left:0;padding-top:.4em;display:none;
+  z-index:70;min-width:16em;max-width:min(34em,80vw);
+}
+.lat-drop:hover .lat-menu,.lat-drop:focus-within .lat-menu,.lat-drop.open .lat-menu{display:block}
+.lat-panel{
+  background:#141a22;border:1px solid #2b3340;border-radius:.7em;
+  padding:.55em .72em;box-shadow:0 12px 32px rgba(0,0,0,.5);
+  display:flex;flex-direction:column;gap:.42em;
+}
+.lat-panel-head{
+  color:var(--muted);font-size:var(--fs-2xs);line-height:1.4;
+  padding:.05em 0 .3em;border-bottom:1px solid #232a35;
+}
+.lat-item{display:flex;align-items:center;gap:.9em;justify-content:space-between;white-space:nowrap}
+.lat-target{color:var(--text);font-size:var(--fs-xs);overflow:hidden;text-overflow:ellipsis;max-width:21em}
+.lat-item .tag{font-size:var(--fs-2xs);padding:.16em .55em;text-transform:none;letter-spacing:0;flex-shrink:0}
 .speed-summary{margin:0 0 clamp(10px, .8vw, 16px);color:var(--muted);font-size:var(--fs-sm);display:flex;gap:.85em;align-items:center;flex-wrap:wrap}
+/* 出站节点流量统计：代理 / 直连分离 + 常驻 2 天折线图 */
+.traffic-summary{
+  display:flex;align-items:stretch;gap:clamp(10px, 1vw, 20px);flex-wrap:wrap;
+  margin:0 0 clamp(10px, .8vw, 16px);padding:.62em .9em;
+  background:var(--panel);border:1px solid #232a35;border-radius:clamp(8px, .65vw, 12px);
+  color:var(--muted);font-size:var(--fs-sm);
+}
+.traffic-summary[hidden]{display:none}
+.traffic-block{display:flex;flex-direction:column;gap:.28em;min-width:0;flex:1 1 280px}
+.traffic-block-title{font-size:var(--fs-2xs);letter-spacing:.4px;color:var(--muted-2)}
+.traffic-block.proxy .traffic-block-title{color:#7fb0ff}
+.traffic-block.direct .traffic-block-title{color:#3ddc97}
+.traffic-item{display:inline-flex;align-items:center;gap:.42em;white-space:nowrap;flex-wrap:wrap}
+.traffic-item b{color:var(--text);font-weight:600}
+.traffic-item .traffic-sub{color:var(--muted-2);font-size:var(--fs-2xs)}
+.traffic-item b.down{color:#7fb0ff}
+.traffic-item b.up{color:var(--orange)}
+.traffic-divider{width:1px;background:#262c37;align-self:stretch;margin:.1em 0}
+/* 默认常驻的折线图卡片 */
+.traffic-card{
+  position:relative;margin:0 0 clamp(14px, 1.1vw, 22px);padding:clamp(12px, 1vw, 18px);
+  background:var(--panel);border:1px solid #232a35;border-radius:clamp(10px, .8vw, 15px);
+}
+.traffic-card-head{display:flex;align-items:flex-start;gap:clamp(10px, .9vw, 18px);flex-wrap:wrap;margin-bottom:.55em}
+.traffic-card-head > div:first-child{flex:1;min-width:220px}
+.traffic-card-head h3{margin:0;font-size:var(--fs-md);font-weight:600;color:var(--text)}
+.traffic-card-head .hint{margin:.22em 0 0;color:var(--muted);font-size:var(--fs-xs);line-height:1.6}
+.traffic-card-actions{display:flex;gap:.5em;flex-wrap:wrap;margin-left:auto;align-items:flex-start}
+.traffic-card.collapsed .traffic-chart-scroll,.traffic-card.collapsed .traffic-legend{display:none}
+.traffic-card.collapsed .hint{display:none}
+.traffic-legend{display:flex;gap:.9em;flex-wrap:wrap;align-items:center;color:var(--muted);font-size:var(--fs-2xs);margin:0 0 .55em}
+.traffic-legend[hidden],.traffic-legend span[hidden]{display:none}
+.traffic-legend span{display:inline-flex;align-items:center;gap:.42em;white-space:nowrap}
+.traffic-legend i.line{display:inline-block;width:1.5em;height:0;border-top:2px solid currentColor;border-radius:2px}
+.traffic-legend i.line.pd{color:#4f8cff}
+.traffic-legend i.line.pu{color:#ffb454}
+.traffic-legend i.line.dd{color:#3ddc97;border-top-style:dashed}
+.traffic-legend i.line.du{color:#c084fc;border-top-style:dashed}
+.traffic-chart-scroll{overflow-x:auto;overflow-y:hidden}
+.traffic-chart-svg{display:block;width:100%;height:auto}
+.traffic-chart-empty{padding:clamp(26px, 2.4vw, 48px) .4em;text-align:center;color:var(--muted);font-size:var(--fs-sm)}
+.traffic-tooltip{
+  position:absolute;z-index:30;min-width:190px;max-width:min(300px, 82vw);
+  padding:.55em .7em;background:rgba(13,16,21,.96);border:1px solid #2b3340;border-radius:.6em;
+  box-shadow:0 10px 30px rgba(0,0,0,.5);pointer-events:none;
+  display:flex;flex-direction:column;gap:.3em;font-size:var(--fs-xs);color:var(--text);
+}
+.traffic-tooltip[hidden]{display:none}
+.traffic-tooltip-time{
+  color:var(--muted);font-size:var(--fs-2xs);line-height:1.4;
+  padding-bottom:.28em;margin-bottom:.08em;border-bottom:1px solid #232a35;
+}
+.traffic-tooltip-row{display:flex;align-items:center;gap:.5em;white-space:nowrap;line-height:1.5}
+.traffic-tooltip-row i{width:.62em;height:.62em;border-radius:.15em;background:currentColor;flex-shrink:0}
+.traffic-tooltip-row span{color:var(--muted)}
+.traffic-tooltip-row b{margin-left:auto;font-weight:500;color:var(--text);padding-left:1em}
+.traffic-crosshair{stroke:#8b95a8;stroke-width:1;stroke-dasharray:3 4;vector-effect:non-scaling-stroke;pointer-events:none}
+.traffic-hover-points circle{pointer-events:none;vector-effect:non-scaling-stroke}
+/* 节点卡片内的流量行 */
+.traffic-line{display:flex;align-items:center;gap:.55em;margin-top:.4em;font-size:var(--fs-sm);flex-wrap:wrap}
+.traffic-line:empty{display:none}
+.traffic-chip{
+  color:var(--muted);font-size:var(--fs-xs);line-height:1.5;
+  background:#11151c;border:1px solid #232a35;border-radius:.5em;padding:.16em .6em;
+}
+.traffic-chip b{color:var(--text);font-weight:500}
+.traffic-chip b.down{color:#7fb0ff}
+.traffic-chip b.up{color:var(--orange)}
+.traffic-chip.warn{border-color:#4a3a22;color:#e7c08a}
+.traffic-chip.muted{color:var(--muted-2)}
 .qr-wrap{display:flex;justify-content:center;padding:clamp(12px, 1vw, 20px);background:#fff;border-radius:clamp(10px, .8vw, 15px);margin-bottom:clamp(10px, .8vw, 16px)}
 .qr-wrap canvas{display:block;max-width:100%;height:auto}
 .speed-summary b{font-weight:500}
@@ -348,6 +448,9 @@ select{cursor:pointer;appearance:none;
   .card-actions{justify-content:flex-end}
   .row{flex-direction:column;gap:0}
   .w120{width:100%}
+  .traffic-summary{gap:8px}
+  .traffic-divider{display:none}
+  .traffic-chart-svg{min-width:760px}
 }
 </style>
 </head>
@@ -376,13 +479,50 @@ select{cursor:pointer;appearance:none;
       </div>
       <div class="head-actions">
         <label class="pick-all" title="全选 / 取消全选"><input type="checkbox" id="pickAll">全选</label>
-        <button class="btn" id="speedAllBtn" title="只测勾选的节点，逐个串行测试首字节延迟，结果保留在本页">测试延迟</button>
+        <button class="btn" id="speedAllBtn" title="只测勾选的节点，逐个串行测试全部连通性目标的延迟；卡片只显示第一个目标，点箭头看全部">测试延迟</button>
         <button class="btn" id="videoTestBtn" title="用真实 YouTube 视频流测速：能带动多高画质、实际下载多快、首字节延迟多少">视频测速</button>
         <button class="btn danger" id="batchDelBtn" disabled title="删除勾选的代理节点；DIRECT 请用卡片上的删除按钮">批量删除</button>
         <button class="btn" id="restoreNodesBtn" title="从自动备份里找回以前删掉或改坏的节点">节点恢复</button>
         <button class="btn" id="importNodesBtn" title="粘贴分享链接、扫二维码图片，或从订阅地址批量导入">节点导入</button>
         <button class="btn" id="addNodeBtn">+ 新建节点</button>
       </div>
+    </div>
+    <div class="traffic-summary" id="trafficSummary" hidden>
+      <div class="traffic-block proxy">
+        <div class="traffic-block-title">代理流量</div>
+        <span class="traffic-item" id="trafficProxyTotal">总代理流量 <b>—</b></span>
+        <span class="traffic-item" id="trafficProxyRecent">近期均速 <b class="down">↓ —</b> <b class="up">↑ —</b></span>
+      </div>
+      <span class="traffic-divider"></span>
+      <div class="traffic-block direct">
+        <div class="traffic-block-title">直连流量</div>
+        <span class="traffic-item" id="trafficDirectTotal">总直连流量 <b>—</b></span>
+        <span class="traffic-item" id="trafficDirectRecent">近期均速 <b class="down">↓ —</b> <b class="up">↑ —</b></span>
+      </div>
+    </div>
+    <div class="traffic-card" id="trafficCard">
+      <div class="traffic-card-head">
+        <div>
+          <h3>最近 2 天流量速度</h3>
+          <p class="hint" id="trafficHint">每分钟统计一次；代理下载 / 上传、直连下载 / 上传分成四条独立折线，每条都有自己的竖轴和透明面积阴影，量级差很大也不会互相压扁。</p>
+        </div>
+        <div class="traffic-card-actions">
+          <button class="btn sm ghost" id="trafficMergeBtn" title="合并显示：代理共用左轴，直连共用右轴">合并显示</button>
+          <button class="btn sm ghost" id="trafficCollapseBtn" aria-expanded="true" title="收起流量图">收起</button>
+        </div>
+      </div>
+      <div class="traffic-legend" id="trafficLegend" hidden>
+        <span data-series="pd"><i class="line pd"></i>代理下载</span>
+        <span data-series="pu"><i class="line pu"></i>代理上传</span>
+        <span data-series="dd"><i class="line dd"></i>直连下载</span>
+        <span data-series="du"><i class="line du"></i>直连上传</span>
+      </div>
+      <div class="traffic-chart-scroll" id="trafficChartWrap">
+        <div id="trafficChartBody">
+          <div class="traffic-chart-empty">正在加载流量统计…</div>
+        </div>
+      </div>
+      <div class="traffic-tooltip" id="trafficTooltip" hidden></div>
     </div>
     <div class="speed-summary" id="speedSummary"></div>
     <div class="list" id="nodeList"></div>
@@ -3796,6 +3936,12 @@ Object.keys(videoResults).forEach(k => {
 const videoRunning = new Set();
 let videoProgress = null;   // {done, total}，视频测速进度
 
+/* 出站节点流量统计：后端每 5 秒采样一次，页面每 10 秒刷新一次 */
+let trafficStats = null;
+let trafficChartSig = '';
+let trafficLoading = false;
+let trafficChartMeta = null;
+
 function saveSpeedResults() {
   try { localStorage.setItem(SPEED_KEY, JSON.stringify(speedResults)); } catch {}
 }
@@ -3903,6 +4049,8 @@ function updateBatchDeleteButton() {
 
 function fmtBytes(n) {
   n = Number(n) || 0;
+  if (n >= 1099511627776) return (n / 1099511627776).toFixed(2) + ' TB';
+  if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GB';
   if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
   if (n >= 1024) return Math.round(n / 1024) + ' KB';
   return n + ' B';
@@ -3910,13 +4058,447 @@ function fmtBytes(n) {
 
 function fmtSpeed(kbps) {
   kbps = Number(kbps) || 0;
+  if (kbps >= 1048576) return (kbps / 1048576).toFixed(2) + ' GB/s';
   return kbps >= 1024 ? (kbps / 1024).toFixed(1) + ' MB/s' : Math.round(kbps) + ' KB/s';
+}
+
+/* 流量接口里的速度单位是字节/秒 */
+function fmtBps(bps) {
+  bps = Number(bps) || 0;
+  if (bps >= 1048576) return (bps / 1048576).toFixed(2) + ' MB/s';
+  if (bps >= 1024) return (bps / 1024).toFixed(1) + ' KB/s';
+  return Math.round(bps) + ' B/s';
 }
 
 function fmtTime(ts) {
   return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false });
 }
 
+/* ============================================================
+ *  出站节点流量统计
+ * ============================================================ */
+function fmtChartTime(ts) {
+  const d = new Date(Number(ts) * 1000);
+  const p = n => String(n).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function fmtNodeTime(ts) {
+  if (!ts) return '—';
+  const d = new Date(Number(ts) * 1000);
+  const p = n => String(n).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/* 取最近 2 天内已经走完的分钟点，并在没有流量的分钟补 0。
+ * 返回 [{t, pd, pu, dd, du}]，单位都是字节/秒。 */
+function trafficChartPoints(stats) {
+  const raw = Array.isArray(stats.series) ? stats.series : [];
+  const bucket = Math.max(1, Number(stats.bucket_seconds) || 60);
+  const now = Number(stats.now) || Date.now() / 1000;
+  const last = Math.floor(now / bucket) * bucket - bucket;
+  const span = Number(stats.chart_seconds) || 2 * 86400;
+  const maxPoints = Math.max(2, Math.round(span / bucket));
+  const defaultStart = last - (maxPoints - 1) * bucket;
+  const map = new Map();
+  let earliest = Infinity;
+  for (const point of raw) {
+    if (!Array.isArray(point) || point.length < 5) continue;
+    const t = Number(point[0]);
+    if (!Number.isFinite(t) || t > last || t < defaultStart - 1) continue;
+    const key = Math.floor(t / bucket) * bucket;
+    map.set(key, {
+      pd: Number(point[1]) || 0,
+      pu: Number(point[2]) || 0,
+      dd: Number(point[3]) || 0,
+      du: Number(point[4]) || 0
+    });
+    earliest = Math.min(earliest, key);
+  }
+  if (!Number.isFinite(earliest)) return [];
+  const start = Math.max(defaultStart, earliest);
+  const points = [];
+  for (let t = start; t <= last; t += bucket) {
+    const value = map.get(t) || { pd: 0, pu: 0, dd: 0, du: 0 };
+    points.push({ t, ...value });
+  }
+  if (points.length === 1) {
+    points.unshift({ t: points[0].t - bucket, pd: 0, pu: 0, dd: 0, du: 0 });
+  }
+  return points;
+}
+
+/* ============================================================
+ *  流量图 UI 状态（收起 / 合并显示）
+ * ============================================================ */
+const TRAFFIC_UI_KEY = 'proxyConsole.trafficUI.v1';
+let trafficUI = (() => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(TRAFFIC_UI_KEY) || '{}') || {};
+    return { collapsed: !!raw.collapsed, merged: !!raw.merged };
+  } catch {
+    return { collapsed: false, merged: false };
+  }
+})();
+
+function saveTrafficUI() {
+  try { localStorage.setItem(TRAFFIC_UI_KEY, JSON.stringify(trafficUI)); } catch {}
+}
+
+function applyTrafficUI() {
+  const card = $('#trafficCard');
+  const collapseBtn = $('#trafficCollapseBtn');
+  const mergeBtn = $('#trafficMergeBtn');
+  const hint = $('#trafficHint');
+  if (card) card.classList.toggle('collapsed', trafficUI.collapsed);
+  if (collapseBtn) {
+    collapseBtn.textContent = trafficUI.collapsed ? '展开' : '收起';
+    collapseBtn.setAttribute('aria-expanded', trafficUI.collapsed ? 'false' : 'true');
+    collapseBtn.title = trafficUI.collapsed ? '展开流量图' : '收起流量图';
+  }
+  if (mergeBtn) {
+    mergeBtn.textContent = trafficUI.merged ? '分开显示' : '合并显示';
+    mergeBtn.title = trafficUI.merged
+      ? '恢复四个类别各自独立竖轴'
+      : '合并显示：代理共用左轴，直连共用右轴';
+  }
+  if (hint) {
+    hint.textContent = trafficUI.merged
+      ? '每分钟统计一次；合并显示时代理下载 / 上传共用左轴，直连下载 / 上传共用右轴，避免直连量级过大压扁代理曲线。鼠标移到图上可查看具体时间和速度。'
+      : '每分钟统计一次；没有数据的类别会自动隐藏，保留的类别各自使用独立竖轴和透明面积阴影。鼠标移到图上可查看具体时间和速度。';
+  }
+  const legend = $('#trafficLegend');
+  if (legend) legend.hidden = !trafficUI.merged || !trafficStats;
+  hideTrafficHover();
+}
+
+function updateTrafficLegend(active) {
+  const legend = $('#trafficLegend');
+  if (!legend) return;
+  const any = Object.values(active).some(Boolean);
+  legend.hidden = !trafficUI.merged || !any;
+  legend.querySelectorAll('[data-series]').forEach(el => {
+    el.hidden = !active[el.dataset.series];
+  });
+}
+
+function trafficActiveSeries(points) {
+  return {
+    pd: points.some(p => p.pd > 0),
+    pu: points.some(p => p.pu > 0),
+    dd: points.some(p => p.dd > 0),
+    du: points.some(p => p.du > 0)
+  };
+}
+
+function trafficGradients() {
+  return [
+    ['tfPD', '#4f8cff'], ['tfPU', '#ffb454'], ['tfDD', '#3ddc97'], ['tfDU', '#c084fc']
+  ].map(([id, color]) => `<linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="${color}" stop-opacity=".28"></stop>
+      <stop offset="100%" stop-color="${color}" stop-opacity="0"></stop>
+    </linearGradient>`).join('');
+}
+
+/* 分开显示：只画有数据的类别，每个类别一条独立折线、一根独立竖轴。 */
+function buildSeparateTrafficChart(points, active) {
+  const W = 1200, L = 88, R = 28, T = 36, B = 30;
+  const laneH = 72, gap = 30;
+  const iw = W - L - R;
+  const n = points.length;
+  const xAt = i => n <= 1 ? L + iw / 2 : L + (i / (n - 1)) * iw;
+  const lanes = [
+    { key: 'pd', title: '代理下载', color: '#4f8cff', grad: 'tfPD', dash: '' },
+    { key: 'pu', title: '代理上传', color: '#ffb454', grad: 'tfPU', dash: '' },
+    { key: 'dd', title: '直连下载', color: '#3ddc97', grad: 'tfDD', dash: '5 4' },
+    { key: 'du', title: '直连上传', color: '#c084fc', grad: 'tfDU', dash: '5 4' }
+  ].filter(s => active[s.key]);
+  if (!lanes.length) return '';
+  const totalH = T + lanes.length * laneH + Math.max(0, lanes.length - 1) * gap + B;
+  const laneInfo = lanes.map((s, index) => {
+    const top = T + index * (laneH + gap);
+    const bottom = top + laneH;
+    const max = Math.max(1, ...points.map(p => p[s.key]));
+    return { ...s, top, bottom, max, y: v => bottom - (v / max) * laneH };
+  });
+  trafficChartMeta = {
+    mode: 'separate',
+    points, n, L, iw,
+    crossTop: T,
+    crossBottom: laneInfo[laneInfo.length - 1].bottom,
+    series: laneInfo.map(s => ({ key: s.key, label: s.title, color: s.color, y: s.y }))
+  };
+
+  const laneSvg = laneInfo.map((s, index) => {
+    const { top, bottom, max } = s;
+    const mid = top + laneH / 2;
+    const yAt = s.y;
+    const line = points.map((p, i) =>
+      `${i ? 'L' : 'M'}${xAt(i).toFixed(1)} ${yAt(p[s.key]).toFixed(1)}`).join(' ');
+    const area = `${line} L${xAt(n - 1).toFixed(1)} ${bottom.toFixed(1)} L${xAt(0).toFixed(1)} ${bottom.toFixed(1)} Z`;
+    return `<g>
+      <rect x="${L}" y="${top}" width="${iw}" height="${laneH}" fill="#11151c" opacity=".46" rx="2"></rect>
+      <line x1="${L}" y1="${mid.toFixed(1)}" x2="${W - R}" y2="${mid.toFixed(1)}" stroke="#252b35" stroke-dasharray="3 5"></line>
+      <line x1="${L}" y1="${bottom}" x2="${W - R}" y2="${bottom}" stroke="#2b3340"></line>
+      <text x="${L}" y="${top - 9}" fill="${s.color}" font-size="10" font-weight="600">${s.title}</text>
+      <text x="${W - R}" y="${top - 9}" text-anchor="end" fill="#7f8a9e" font-size="9">峰值 ${esc(fmtBps(max))}</text>
+      <text x="${L - 8}" y="${top + 9}" text-anchor="end" fill="${s.color}" fill-opacity=".72" font-size="9">${esc(fmtBps(max))}</text>
+      <text x="${L - 8}" y="${(mid + 3).toFixed(1)}" text-anchor="end" fill="#7f8a9e" font-size="9">${esc(fmtBps(max / 2))}</text>
+      <text x="${L - 8}" y="${bottom + 3}" text-anchor="end" fill="#7f8a9e" font-size="9">0</text>
+      <path d="${area}" fill="url(#${s.grad})" stroke="none"></path>
+      <path d="${line}" fill="none" stroke="${s.color}" stroke-width="1.8"${
+        s.dash ? ` stroke-dasharray="${s.dash}"` : ''
+      } stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"></path>
+    </g>`;
+  }).join('');
+
+  const xLabels = [
+    { t: points[0].t, x: L, anchor: 'start' },
+    { t: points[Math.floor(n / 2)].t, x: L + iw / 2, anchor: 'middle' },
+    { t: points[n - 1].t, x: W - R, anchor: 'end' }
+  ].map(a => `<text x="${a.x.toFixed(1)}" y="${totalH - 9}" text-anchor="${a.anchor}" fill="#7f8a9e" font-size="10">${esc(fmtChartTime(a.t))}</text>`).join('');
+
+  return `<svg class="traffic-chart-svg" viewBox="0 0 ${W} ${totalH}" role="img" aria-label="最近 2 天流量速度折线图">
+    <defs>${trafficGradients()}</defs>
+    ${laneSvg}${xLabels}
+    <line class="traffic-crosshair" x1="${L}" y1="${T}" x2="${L}" y2="${laneInfo[laneInfo.length - 1].bottom}" visibility="hidden"></line>
+    <g class="traffic-hover-points"></g>
+  </svg>`;
+}
+
+/* 合并显示：代理下载 / 上传共用左轴，直连下载 / 上传共用右轴。
+ * 这样即使直连速度远大于代理，代理曲线也不会被压成一条平线。 */
+function buildMergedTrafficChart(points, active) {
+  const W = 1200, L = 88, R = 88, T = 38, B = 34, plotH = 260;
+  const iw = W - L - R;
+  const n = points.length;
+  const xAt = i => n <= 1 ? L + iw / 2 : L + (i / (n - 1)) * iw;
+  const H = T + plotH + B;
+  const base = T + plotH;
+  const proxyActive = active.pd || active.pu;
+  const directActive = active.dd || active.du;
+  const proxyMax = Math.max(1, ...points.map(p =>
+    Math.max(active.pd ? p.pd : 0, active.pu ? p.pu : 0)));
+  const directMax = Math.max(1, ...points.map(p =>
+    Math.max(active.dd ? p.dd : 0, active.du ? p.du : 0)));
+  const yProxy = v => base - (v / proxyMax) * plotH;
+  const yDirect = v => base - (v / directMax) * plotH;
+
+  const grid = [0.25, 0.5, 0.75, 1].map(f => {
+    const y = base - plotH * f;
+    const left = proxyActive
+      ? `<text x="${L - 8}" y="${(y + 3).toFixed(1)}" text-anchor="end" fill="#7fb0ff" fill-opacity=".78" font-size="10">${esc(fmtBps(proxyMax * f))}</text>`
+      : '';
+    const right = directActive
+      ? `<text x="${W - R + 8}" y="${(y + 3).toFixed(1)}" text-anchor="start" fill="#3ddc97" fill-opacity=".78" font-size="10">${esc(fmtBps(directMax * f))}</text>`
+      : '';
+    return `<line x1="${L}" y1="${y.toFixed(1)}" x2="${W - R}" y2="${y.toFixed(1)}" stroke="#262c37" stroke-dasharray="3 5"></line>` +
+      left + right;
+  }).join('');
+  const vGrid = [0.25, 0.5, 0.75].map(f =>
+    `<line x1="${(L + iw * f).toFixed(1)}" y1="${T}" x2="${(L + iw * f).toFixed(1)}" y2="${base}" stroke="#1e242e"></line>`
+  ).join('');
+
+  const series = [
+    { key: 'pd', label: '代理下载', color: '#4f8cff', dash: '', grad: 'tfPD', y: yProxy, on: active.pd },
+    { key: 'pu', label: '代理上传', color: '#ffb454', dash: '', grad: 'tfPU', y: yProxy, on: active.pu },
+    { key: 'dd', label: '直连下载', color: '#3ddc97', dash: '5 4', grad: 'tfDD', y: yDirect, on: active.dd },
+    { key: 'du', label: '直连上传', color: '#c084fc', dash: '5 4', grad: 'tfDU', y: yDirect, on: active.du }
+  ].filter(s => s.on);
+  trafficChartMeta = {
+    mode: 'merged',
+    points, n, L, iw,
+    crossTop: T, crossBottom: base,
+    series: series.map(s => ({ key: s.key, label: s.label, color: s.color, y: s.y }))
+  };
+  const marks = series.map(s => {
+    const line = points.map((p, i) =>
+      `${i ? 'L' : 'M'}${xAt(i).toFixed(1)} ${s.y(p[s.key]).toFixed(1)}`).join(' ');
+    const area = `${line} L${xAt(n - 1).toFixed(1)} ${base.toFixed(1)} L${xAt(0).toFixed(1)} ${base.toFixed(1)} Z`;
+    return `<path d="${area}" fill="url(#${s.grad})" stroke="none"></path>
+      <path d="${line}" fill="none" stroke="${s.color}" stroke-width="1.8"${
+        s.dash ? ` stroke-dasharray="${s.dash}"` : ''
+      } stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"></path>`;
+  }).join('');
+
+  const axisTitles =
+    (proxyActive ? `<text x="${L}" y="16" fill="#7fb0ff" font-size="10">代理（左轴）</text>` : '') +
+    (directActive ? `<text x="${W - R}" y="16" text-anchor="end" fill="#3ddc97" font-size="10">直连（右轴）</text>` : '');
+  const xLabels = [
+    { t: points[0].t, x: L, anchor: 'start' },
+    { t: points[Math.floor(n / 2)].t, x: L + iw / 2, anchor: 'middle' },
+    { t: points[n - 1].t, x: W - R, anchor: 'end' }
+  ].map(a => `<text x="${a.x.toFixed(1)}" y="${H - 9}" text-anchor="${a.anchor}" fill="#7f8a9e" font-size="10">${esc(fmtChartTime(a.t))}</text>`).join('');
+
+  return `<svg class="traffic-chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="最近 2 天流量速度折线图（合并显示）">
+    <defs>${trafficGradients()}</defs>
+    <line x1="${L}" y1="${base}" x2="${W - R}" y2="${base}" stroke="#2b3340"></line>
+    ${vGrid}${grid}${marks}${axisTitles}${xLabels}
+    <line class="traffic-crosshair" x1="${L}" y1="${T}" x2="${L}" y2="${base}" visibility="hidden"></line>
+    <g class="traffic-hover-points"></g>
+  </svg>`;
+}
+
+function renderTrafficChart(stats) {
+  const body = $('#trafficChartBody');
+  if (!body) return;
+  const points = trafficChartPoints(stats);
+  const active = trafficActiveSeries(points);
+  const hasData = Object.values(active).some(Boolean);
+  const mode = trafficUI.merged ? 'm' : 's';
+  const sig = points.length
+    ? `${mode}|${points.length}|${points[0].t}|${points[points.length - 1].t}|${
+      active.pd ? 1 : 0}${active.pu ? 1 : 0}${active.dd ? 1 : 0}${active.du ? 1 : 0}`
+    : `empty|${mode}`;
+  if (sig === trafficChartSig) return;
+  trafficChartSig = sig;
+  hideTrafficHover();
+  trafficChartMeta = null;
+  updateTrafficLegend(active);
+  if (!hasData) {
+    body.innerHTML = '<div class="traffic-chart-empty">最近 2 天暂无流量数据</div>';
+    return;
+  }
+  body.innerHTML = trafficUI.merged
+    ? buildMergedTrafficChart(points, active)
+    : buildSeparateTrafficChart(points, active);
+}
+
+function hideTrafficHover() {
+  const tooltip = $('#trafficTooltip');
+  if (tooltip) tooltip.hidden = true;
+  const body = $('#trafficChartBody');
+  const svg = body && body.querySelector('svg');
+  if (!svg) return;
+  const cross = svg.querySelector('.traffic-crosshair');
+  if (cross) cross.setAttribute('visibility', 'hidden');
+  const dots = svg.querySelector('.traffic-hover-points');
+  if (dots) dots.innerHTML = '';
+}
+
+/* 鼠标在图上移动时，显示该时间点的时间和各曲线速度。 */
+function showTrafficHover(event) {
+  const meta = trafficChartMeta;
+  const body = $('#trafficChartBody');
+  const tooltip = $('#trafficTooltip');
+  const card = $('#trafficCard');
+  if (!meta || !body || !tooltip || !card) return;
+  const svg = body.querySelector('svg');
+  if (!svg) return;
+  const rect = svg.getBoundingClientRect();
+  const vb = svg.viewBox.baseVal;
+  if (!rect.width || !vb || !vb.width) return;
+  const xSvg = (event.clientX - rect.left) / rect.width * vb.width;
+  if (xSvg < meta.L - 4 || xSvg > meta.L + meta.iw + 4) {
+    hideTrafficHover();
+    return;
+  }
+  const n = meta.n;
+  const i = n <= 1 ? 0 : Math.max(0, Math.min(n - 1,
+    Math.round((xSvg - meta.L) / meta.iw * (n - 1))));
+  const x = n <= 1 ? meta.L + meta.iw / 2 : meta.L + (i / (n - 1)) * meta.iw;
+
+  const cross = svg.querySelector('.traffic-crosshair');
+  if (cross) {
+    cross.setAttribute('x1', x.toFixed(1));
+    cross.setAttribute('x2', x.toFixed(1));
+    cross.setAttribute('visibility', 'visible');
+  }
+  const dotGroup = svg.querySelector('.traffic-hover-points');
+  if (dotGroup) {
+    dotGroup.innerHTML = meta.series.map(s => {
+      const value = meta.points[i][s.key] || 0;
+      const y = s.y(value);
+      return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.2" fill="${s.color}" stroke="#0e1014" stroke-width="1"></circle>`;
+    }).join('');
+  }
+
+  const rows = meta.series.map(s => {
+    const value = meta.points[i][s.key] || 0;
+    return `<div class="traffic-tooltip-row"><i style="background:${s.color}"></i><span>${esc(s.label)}</span><b>${esc(fmtBps(value))}</b></div>`;
+  }).join('');
+  tooltip.innerHTML = `<div class="traffic-tooltip-time">${esc(fmtChartTime(meta.points[i].t))}</div>${rows}`;
+  tooltip.hidden = false;
+
+  tooltip.style.left = '0px';
+  tooltip.style.top = '0px';
+  const cardRect = card.getBoundingClientRect();
+  const tw = tooltip.offsetWidth;
+  const th = tooltip.offsetHeight;
+  let left = event.clientX - cardRect.left + 16;
+  let top = event.clientY - cardRect.top + 16;
+  left = Math.min(Math.max(8, left), Math.max(8, cardRect.width - tw - 8));
+  top = Math.min(Math.max(8, top), Math.max(8, cardRect.height - th - 8));
+  tooltip.style.left = left + 'px';
+  tooltip.style.top = top + 'px';
+}
+
+function trafficLineHtml(name, node) {
+  if (!trafficStats) return '';
+  const isDirect = !!(node && node.direct);
+  const kindLabel = isDirect ? '直连' : '代理';
+  const recentMinutes = Math.max(1, Math.round((Number(trafficStats.recent_seconds) || 300) / 60));
+  if (!node || !node.has_data) {
+    return '<span class="traffic-chip muted">暂无流量数据</span>';
+  }
+  const totalRx = Number(node.total_rx) || 0;
+  const totalTx = Number(node.total_tx) || 0;
+  const title = `${kindLabel}累计下载 ${fmtBytes(totalRx)} · 上传 ${fmtBytes(totalTx)}` +
+    (node.last_at ? ` · 最近活动 ${fmtNodeTime(node.last_at)}` : '');
+  const recentBytes = (Number(node.recent_rx_bytes) || 0) + (Number(node.recent_tx_bytes) || 0);
+  if (recentBytes > 0) {
+    return `<span class="traffic-chip" title="${esc(title)}">近${recentMinutes}分钟${kindLabel}均速 <b class="down">↓ ${fmtBps(node.recent_rx_bps)}</b> <b class="up">↑ ${fmtBps(node.recent_tx_bps)}</b></span>`;
+  }
+  return `<span class="traffic-chip warn" title="${esc(title)}">近${recentMinutes}分钟无${kindLabel}流量${node.last_at ? ` · 最近活动 ${esc(fmtNodeTime(node.last_at))}` : ''}</span>`;
+}
+
+function updateNodeTrafficLines() {
+  if (!trafficStats) return;
+  $$('[data-traffic-node]').forEach(el => {
+    const name = el.dataset.trafficNode;
+    el.innerHTML = trafficLineHtml(name, (trafficStats.nodes || {})[name]);
+  });
+}
+
+function renderTrafficSummary() {
+  const summary = $('#trafficSummary');
+  if (!summary || !trafficStats) return;
+  summary.hidden = false;
+  const minutes = Math.max(1, Math.round((Number(trafficStats.recent_seconds) || 300) / 60));
+  const setBlock = (prefix, data, label) => {
+    const total = Number(data.total) || 0;
+    const totalRx = Number(data.total_rx) || 0;
+    const totalTx = Number(data.total_tx) || 0;
+    const totalEl = $(`#traffic${prefix}Total`);
+    totalEl.innerHTML = `总${label}流量 <b>${fmtBytes(total)}</b>` +
+      `<span class="traffic-sub">（↓ ${fmtBytes(totalRx)} · ↑ ${fmtBytes(totalTx)}）</span>`;
+    totalEl.title = `${label}累计流量\n下载 ${fmtBytes(totalRx)} · 上传 ${fmtBytes(totalTx)}`;
+    const recentEl = $(`#traffic${prefix}Recent`);
+    recentEl.innerHTML = `近 ${minutes} 分钟均速 <b class="down">↓ ${fmtBps(data.recent_rx_bps)}</b> <b class="up">↑ ${fmtBps(data.recent_tx_bps)}</b>`;
+    recentEl.title = `最近 ${minutes} 分钟的${label}实际平均速度（空闲时间也计入）`;
+  };
+  setBlock('Proxy', trafficStats.proxy || {}, '代理');
+  setBlock('Direct', trafficStats.direct || {}, '直连');
+  renderTrafficChart(trafficStats);
+}
+
+async function loadTrafficStats() {
+  if (trafficLoading || document.visibilityState === 'hidden') return;
+  trafficLoading = true;
+  try {
+    trafficStats = await api('/api/traffic-stats');
+    renderTrafficSummary();
+    updateNodeTrafficLines();
+  } catch {
+    /* 后端较旧或暂时断线时保留上一次数据 */
+    if (!trafficStats) {
+      const body = $('#trafficChartBody');
+      if (body) body.innerHTML = '<div class="traffic-chart-empty">流量统计暂时不可用（请确认后端已重启）</div>';
+    }
+  } finally {
+    trafficLoading = false;
+  }
+}
 function fmtNodeDate(ts) {
   if (!ts) return '';
   const d = new Date(ts * 1000);
@@ -3924,17 +4506,63 @@ function fmtNodeDate(ts) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
+/* 单个测试目标的结果文案：HTTP(S) 目标显示状态码，纯 TCP 目标显示 TCP */
+function probeMetaText(t) {
+  if (!t) return '—';
+  if (t.status != null) return `HTTP ${t.status}`;
+  return t.scheme ? 'HTTP' : 'TCP';
+}
+
+function latencyTag(t) {
+  if (!t || !t.ok) {
+    const err = (t && t.error) || '失败';
+    return `<span class="tag fail" title="${esc(err)}">✕ ${esc(err.replace(/\s+/g, ' ').slice(0, 70))}</span>`;
+  }
+  return `<span class="tag ok">延迟 ${esc(String(t.latency_ms ?? '—'))} ms · ${esc(probeMetaText(t))}</span>`;
+}
+
 function speedLine(name) {
   if (speedRunning.has(name)) return '<div class="speed-line"><span class="tag">延迟测试中…</span></div>';
   const r = speedResults[name];
   if (!r) return '';
   const time = r.at ? `<span class="muted">${fmtTime(r.at)}</span>` : '';
-  if (!r.ok) {
-    return `<div class="speed-line"><span class="tag fail" title="${esc(r.error || '')}">✕ ${esc((r.error || '失败').slice(0, 70))}</span>${time}</div>`;
+  const targets = Array.isArray(r.targets) ? r.targets : [];
+
+  // 旧版记录只有一个目标参数，保持原来的展示
+  if (!targets.length) {
+    if (!r.ok) {
+      return `<div class="speed-line"><span class="tag fail" title="${esc(r.error || '')}">✕ ${esc((r.error || '失败').slice(0, 70))}</span>${time}</div>`;
+    }
+    return `<div class="speed-line">
+        <span class="tag ok">延迟 ${r.latency_ms} ms · HTTP ${esc(String(r.status || 200))}</span>${time}
+      </div>`;
   }
-  return `<div class="speed-line">
-      <span class="tag ok">延迟 ${r.latency_ms} ms · HTTP ${esc(String(r.status || 200))}</span>${time}
-    </div>`;
+
+  const first = targets[0];
+  const okCount = targets.filter(t => t.ok).length;
+  const someFailed = okCount < targets.length;
+  let drop = latencyTag(first);
+  if (targets.length > 1) {
+    const items = targets.map(t => `
+        <div class="lat-item">
+          <span class="lat-target" title="${esc(t.target || '')}">${esc(t.target || '—')}</span>
+          ${latencyTag(t)}
+        </div>`).join('');
+    drop = `<span class="lat-drop">
+        ${latencyTag(first)}
+        <button type="button" class="lat-toggle${someFailed ? ' warn' : ''}" aria-expanded="false"
+          title="查看全部 ${targets.length} 个连通性测试地址延迟（${okCount}/${targets.length} 可用）">
+          <span class="lat-caret">▾</span>
+        </button>
+        <div class="lat-menu" role="tooltip">
+          <div class="lat-panel">
+            <div class="lat-panel-head">连通性测试地址 · ${okCount}/${targets.length} 可用</div>
+            ${items}
+          </div>
+        </div>
+      </span>`;
+  }
+  return `<div class="speed-line">${drop}${time}</div>`;
 }
 
 function videoLine(name) {
@@ -4027,11 +4655,22 @@ async function runSpeedTest(names, btn) {
         speedResults[name] = { ok: false, error: err.message, at: Date.now() };
       } finally {
         const rec = speedResults[name];
+        const ts = rec && Array.isArray(rec.targets) ? rec.targets : [];
         if (rec && rec.ok) {
-          logTest(name, true, `延迟 ${rec.latency_ms ?? '—'} ms · HTTP ${rec.status || 200}` +
-            (rec.kbps > 0 ? ` · ↓ ${fmtSpeed(rec.kbps)}` : ''));
+          const brief = ts.length > 1
+            ? ` · ${ts.slice(0, 6).map(t => `${t.target} ${t.latency_ms} ms`).join(' · ')}` +
+              (ts.length > 6 ? ` 等 ${ts.length} 个目标` : '')
+            : '';
+          logTest(name, true, `延迟 ${rec.latency_ms ?? '—'} ms · ${probeMetaText(rec)}` +
+            (rec.kbps > 0 ? ` · ↓ ${fmtSpeed(rec.kbps)}` : '') + brief);
         } else {
-          logTest(name, false, (rec && rec.error) || '延迟测试失败');
+          const failed = ts.filter(t => !t.ok);
+          const brief = failed.length && ts.length > 1
+            ? `（${ts.length - failed.length}/${ts.length} 个目标可用：` +
+              failed.slice(0, 3).map(t => `${t.target} ${t.error || '失败'}`).join('；') +
+              (failed.length > 3 ? ` 等 ${failed.length} 个失败` : '') + '）'
+            : '';
+          logTest(name, false, ((rec && rec.error) || '延迟测试失败') + brief);
         }
         speedRunning.delete(name);
         done++;
@@ -4276,13 +4915,14 @@ function renderNodes() {
             ${isFinal ? '<span class="tag final">默认代理</span>' : ''}
           </div>
           <div class="card-sub" title="${sub}">${sub}</div>
+          <div class="traffic-line" data-traffic-node="${esc(ob.name)}">${trafficLineHtml(ob.name, trafficStats && trafficStats.nodes ? trafficStats.nodes[ob.name] : null)}</div>
           ${isDirect ? '' : speedLine(ob.name)}
           ${isDirect ? '' : videoLine(ob.name)}
         </div>
         <div class="card-actions node-actions">
           ${isFinal ? '' : '<button class="btn sm default" data-act="default" title="点击后代理流量（含跟随默认出口的规则）都从这个节点发出">设为默认</button>'}
           ${isDirect ? '' : `<div class="act-group" title="两种测速都只测试这一个节点">
-            <button class="btn sm" data-act="speed" title="测试首字节延迟与下载速度">测试延迟</button>
+            <button class="btn sm" data-act="speed" title="测试全部连通性目标的延迟与下载速度；卡片只显示第一个目标，点箭头看全部">测试延迟</button>
             <button class="btn sm" data-act="video" title="用真实 YouTube 视频流测速，看看能流畅播多高画质">视频测速</button>
           </div>`}
           <button class="btn sm" data-act="edit">编辑</button>
@@ -4295,6 +4935,7 @@ function renderNodes() {
   updatePickAll();
   updateSpeedButton();
   updateBatchDeleteButton();
+  updateNodeTrafficLines();
 }
 
 $('#nodeList').addEventListener('change', e => {
@@ -4304,6 +4945,27 @@ $('#nodeList').addEventListener('change', e => {
   updatePickAll();
   updateSpeedButton();
   updateBatchDeleteButton();
+});
+
+/* 延迟结果右侧的下拉箭头：点击展开/收起全部连通性测试地址（悬停也会展开） */
+$('#nodeList').addEventListener('click', e => {
+  const toggle = e.target.closest('.lat-toggle');
+  if (!toggle) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const drop = toggle.closest('.lat-drop');
+  if (!drop) return;
+  const open = drop.classList.toggle('open');
+  toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+});
+
+document.addEventListener('click', e => {
+  if (e.target.closest('.lat-drop')) return;
+  document.querySelectorAll('.lat-drop.open').forEach(drop => {
+    drop.classList.remove('open');
+    const toggle = drop.querySelector('.lat-toggle');
+    if (toggle) toggle.setAttribute('aria-expanded', 'false');
+  });
 });
 
 $('#nodeList').addEventListener('click', async e => {
@@ -4668,10 +5330,25 @@ $('#clearAutoRulesBtn').addEventListener('click', () => {
 /* ============================================================
  *  渲染 —— 设置
  * ============================================================ */
+// 共享密码用 24 字节随机数（48 位十六进制），足够防止枚举。
+function genShareToken() {
+  const bytes = new Uint8Array(24);
+  if (window.crypto && window.crypto.getRandomValues) {
+    window.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+
 function renderSettings() {
   const outOpts = (cfg.outbounds || [])
     .map(o => `<option value="${esc(o.name)}" ${o.name === cfg.final_outbound ? 'selected' : ''}>${esc(o.name)}</option>`)
     .join('');
+  const shareToken = cfg.rule_share_token || '';
+  const shareUrl = shareToken
+    ? `${location.origin}/api/rule-share?password=${encodeURIComponent(shareToken)}`
+    : '';
 
   $('#settingsForm').innerHTML = `
     <div class="row">
@@ -4721,11 +5398,31 @@ function renderSettings() {
     </div>
 
     <div class="field">
+      <label>共享分流规则（Chrome 扩展）</label>
+      <label class="check-row">
+        <input type="checkbox" id="ruleShareChk" ${cfg.rule_share_enabled === true ? 'checked' : ''}>
+        <span>允许扩展通过带密码的地址拉取直连 / 代理规则</span>
+      </label>
+      <div class="bypass-add" style="margin-top:.7em">
+        <input data-key="rule_share_token" value="${esc(shareToken)}" spellcheck="false"
+               autocomplete="off" placeholder="输入密码，或点击右侧「生成」">
+        <button class="btn" id="genShareTokenBtn" type="button">生成密码</button>
+      </div>
+      <div class="bypass-add" style="margin-top:.6em">
+        <input readonly id="shareUrlInput" value="${esc(shareUrl)}"
+               placeholder="设置密码后自动生成拉取地址">
+        <button class="btn" id="copyShareUrlBtn" type="button">复制地址</button>
+      </div>
+      <span class="hint">扩展每 1 秒 GET 一次该地址即可；只有密码匹配才返回数据，且只包含 direct / proxy 两部分规则（启用的分流规则 + 绕过列表）。地址里已含密码，请勿泄露；从其他设备访问时请把主机名换成可访问的 IP。</span>
+      ${cfg.rule_share_enabled === true ? '' : '<span class="hint" style="color:var(--orange)">当前未开启共享，扩展拉取会返回 403。</span>'}
+    </div>
+
+    <div class="field">
       <label>连通性测试目标（每行一个）</label>
       <textarea data-key="test_target" rows="3" spellcheck="false"
                 placeholder="https://www.youtube.com/
 www.baidu.com:443">${esc(cfg.test_target || '')}</textarea>
-      <span class="hint">支持 host:port、host 或完整 URL；每行一个（最多 50 个）。HTTP(S) 目标会实际发起请求校验，不只是建立 TCP 连接</span>
+      <span class="hint">支持 host:port、host 或完整 URL；每行一个（最多 50 个）。HTTP(S) 目标会实际发起请求校验，不只是建立 TCP 连接；节点卡片只显示第一个目标的延迟，点右侧箭头（或鼠标移上去）可查看全部目标的延迟</span>
     </div>
 
     <div class="row">
@@ -4775,12 +5472,45 @@ www.baidu.com:443">${esc(cfg.test_target || '')}</textarea>
     markDirty(150);
     renderRules();
   });
+
+  $('#ruleShareChk').addEventListener('change', e => {
+    cfg.rule_share_enabled = e.target.checked;
+    if (cfg.rule_share_enabled && !(cfg.rule_share_token || '').trim()) {
+      cfg.rule_share_token = genShareToken();
+    }
+    markDirty(150);
+    renderSettings();
+  });
+
+  $('#genShareTokenBtn').addEventListener('click', () => {
+    cfg.rule_share_token = genShareToken();
+    cfg.rule_share_enabled = true;
+    markDirty(150);
+    renderSettings();
+    toast('已生成新的共享密码并开启规则共享', 'ok');
+  });
+
+  $('#copyShareUrlBtn').addEventListener('click', () => {
+    const value = $('#shareUrlInput').value;
+    if (!value) { toast('请先设置或生成共享密码', 'error'); return; }
+    copyText(value, $('#copyShareUrlBtn'));
+  });
 }
 
 $('#settingsForm').addEventListener('input', e => {
   const k = e.target.dataset.key;
   if (!k) return;
   cfg[k] = e.target.value;
+  if (k === 'rule_share_token') {
+    // 后端保存时会去掉首尾空白，这里同步归一化，保证复制出的地址和实际密码一致。
+    cfg.rule_share_token = e.target.value.trim();
+    // 输入密码时实时刷新拉取地址，但不重绘表单（避免输入框失焦）。
+    const url = cfg.rule_share_token
+      ? `${location.origin}/api/rule-share?password=${encodeURIComponent(cfg.rule_share_token)}`
+      : '';
+    const urlInput = $('#shareUrlInput');
+    if (urlInput) urlInput.value = url;
+  }
   if (AUTH_KEYS.has(k)) markAuthDirty();
   else markDirty();
 });
@@ -5282,8 +6012,10 @@ async function init() {
   syncApiAuth(savedAuth);
   renderAll();
   syncSpeedHistory();
+  loadTrafficStats();
   pollStatus();
   setInterval(pollStatus, 5000);
+  setInterval(loadTrafficStats, 10000);
 }
 
 $('#addNodeBtn').addEventListener('click', () => nodeModal(-1));
@@ -5319,6 +6051,25 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden' && dirty) autoSave();
 });
 
+$('#trafficCollapseBtn').addEventListener('click', () => {
+  trafficUI.collapsed = !trafficUI.collapsed;
+  saveTrafficUI();
+  applyTrafficUI();
+});
+
+$('#trafficMergeBtn').addEventListener('click', () => {
+  trafficUI.merged = !trafficUI.merged;
+  saveTrafficUI();
+  applyTrafficUI();
+  trafficChartSig = '';
+  if (trafficStats) renderTrafficChart(trafficStats);
+});
+
+$('#trafficChartBody').addEventListener('pointermove', showTrafficHover);
+$('#trafficChartBody').addEventListener('pointerleave', hideTrafficHover);
+$('#trafficChartWrap').addEventListener('scroll', hideTrafficHover, { passive: true });
+
+applyTrafficUI();
 init();
 </script>
 </body>

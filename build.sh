@@ -2,11 +2,25 @@
 # ============================================================
 #  构建并启动控制台镜像
 #
-#  流程：
+#  默认流程：
 #    1. 用当前日期时间生成 IMAGE_TAG，构建 proxy-console:latest
 #       （同时额外打一个 proxy-console:YYYYMMDD-HHMMSS 日期标签）
 #    2. 停止并移除之前已启动的旧容器（如果有）
 #    3. 用刚构建的镜像启动新容器
+#
+#  可选参数（可同时使用，执行顺序：构建/启动 → 清理 → 打包）：
+#    -c, --clean          删除历史版本生成的 proxy-console 镜像
+#                         （保留 latest、本次日期标签和运行中容器所用的镜像）
+#    -p, --pack [架构]    运行 ./pack-windows.sh 生成 Windows 发行包
+#                         架构可写 amd64（默认）/ x64 / x86_64 / arm64
+#    -h, --help           显示帮助
+#
+#  示例：
+#    ./build.sh                   # 只构建并启动
+#    ./build.sh --clean           # 构建启动后再删掉旧的日期标签镜像
+#    ./build.sh --pack            # 构建启动后再打 Windows x64 包
+#    ./build.sh --pack arm64      # 打 Windows on ARM 包
+#    ./build.sh -c -p             # 清理和打包都做
 #
 #  旧镜像会保留自己的日期标签，不会变成 <none>。
 #  也可以自己指定标签：
@@ -15,24 +29,110 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+CLEAN_IMAGES=0
+PACK=0
+PACK_ARCH="${PACK_ARCH:-amd64}"
+
+usage() {
+  cat <<'USAGE'
+用法: ./build.sh [选项]
+
+  -c, --clean          删除历史版本生成的镜像
+                       （保留 proxy-console:latest、本次日期标签和运行中容器所用的镜像）
+  -p, --pack [架构]    运行 ./pack-windows.sh 生成 Windows 发行包
+                       架构：amd64（默认，也可写 x64 / x86_64）或 arm64
+  -h, --help           显示本帮助
+
+不带任何选项时只做：构建镜像 → 停旧容器 → 启动新容器。
+带选项时，会在启动新容器之后按 --clean、--pack 的顺序继续执行。
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -c|--clean)
+      CLEAN_IMAGES=1
+      shift
+      ;;
+    -p|--pack)
+      PACK=1
+      shift
+      if [[ $# -gt 0 ]]; then
+        case "$1" in
+          amd64|x64|x86_64|arm64) PACK_ARCH="$1"; shift ;;
+        esac
+      fi
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "未知参数：$1" >&2
+      echo >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
 IMAGE_TAG="${IMAGE_TAG:-$(date +%Y%m%d-%H%M%S)}"
 export IMAGE_TAG
 
-echo "==> 1/3 构建镜像 proxy-console:latest（日期标签：${IMAGE_TAG}）"
+TOTAL=$((3 + CLEAN_IMAGES + PACK))
+STEP=0
+step() { STEP=$((STEP + 1)); echo "==> ${STEP}/${TOTAL} $*"; }
+
+step "构建镜像 proxy-console:latest（日期标签：${IMAGE_TAG}）"
 docker compose build
 
 # docker compose down 会停止并移除当前 compose 项目里的旧容器；
 # 如果还存在同名但不在当前项目里的容器（例如旧 compose 项目或手动启动的），
 # 再按固定容器名兜底停止并删除，避免 up 时端口/名称冲突。
-echo "==> 2/3 停止并移除旧容器"
+step "停止并移除旧容器"
 docker compose down --remove-orphans || true
 if docker container inspect proxy-console >/dev/null 2>&1; then
   docker stop proxy-console >/dev/null 2>&1 || true
   docker rm -f proxy-console >/dev/null 2>&1 || true
 fi
 
-echo "==> 3/3 启动新容器"
+step "启动新容器"
 docker compose up -d --no-build
+
+if [[ "$CLEAN_IMAGES" == "1" ]]; then
+  # 历史镜像都带日期标签，不会变成 <none>；这里只删 proxy-console 仓库下的旧标签，
+  # 保留 latest、本次日期标签和正在运行容器所用的镜像，避免删掉正在使用的镜像。
+  step "删除历史版本镜像（保留 latest 与 ${IMAGE_TAG}）"
+
+  keep="$(docker images --format '{{.ID}}' proxy-console:latest 2>/dev/null || true)"
+  keep+=$'\n'"$(docker images --format '{{.ID}}' "proxy-console:${IMAGE_TAG}" 2>/dev/null || true)"
+  cid="$(docker container inspect proxy-console --format '{{.Image}}' 2>/dev/null || true)"
+  if [[ -n "$cid" ]]; then
+    keep+=$'\n'"$(printf '%s\n' "${cid#sha256:}" | cut -c1-12)"
+  fi
+
+  removed=0
+  while read -r repo tag id; do
+    [[ -n "$id" ]] || continue
+    if [[ $'\n'"$keep"$'\n' == *$'\n'"$id"$'\n'* ]]; then
+      echo "    保留 ${repo}:${tag} (${id})"
+      continue
+    fi
+    echo "    删除 ${repo}:${tag} (${id})"
+    if docker rmi "$id" >/dev/null 2>&1; then
+      removed=$((removed + 1))
+    else
+      echo "    [warn] 删除失败（镜像可能仍被其他容器占用）：${repo}:${tag}" >&2
+    fi
+  done < <(docker images --format '{{.Repository}} {{.Tag}} {{.ID}}' proxy-console 2>/dev/null || true)
+
+  echo "    已删除 ${removed} 个历史镜像；如需回收未使用层可再执行 docker image prune"
+fi
+
+if [[ "$PACK" == "1" ]]; then
+  step "生成 Windows 发行包（./pack-windows.sh ${PACK_ARCH}）"
+  ./pack-windows.sh "$PACK_ARCH"
+fi
 
 echo
 echo "==> 容器状态："

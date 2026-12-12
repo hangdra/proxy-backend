@@ -7,8 +7,9 @@ Proxy Console 后端
   · 配置持久化到 DATA_DIR/config.json
 仅依赖 Python 3.9+ 标准库。
 """
-import asyncio, base64, hashlib, ipaddress, json, os, re, secrets, shutil, signal, socket, ssl, struct, subprocess, sys, time
+import asyncio, base64, datetime, hashlib, ipaddress, json, os, re, secrets, shutil, signal, socket, ssl, struct, subprocess, sys, time
 import urllib.request
+from collections import deque
 from urllib.parse import urlparse, quote, unquote, parse_qs
 from singbox_support import parse_node_config, build_config as build_singbox_config, to_share_link
 
@@ -19,6 +20,8 @@ BASE_DIR    = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR    = os.environ.get("DATA_DIR") or os.path.join(BASE_DIR, "data")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 NODE_STATS_PATH = os.path.join(DATA_DIR, "node_stats.json")
+# 出站节点流量统计：代理 / 直连累计、节点近期均速、最近 2 天 1 分钟速度序列都在这个文件里。
+TRAFFIC_STATS_PATH = os.path.join(DATA_DIR, "traffic_stats.json")
 # 节点恢复用的配置备份。每次节点列表发生变化前，先把旧配置原样存一份；
 # 文件名带时间戳，最多保留 MAX_NODE_BACKUPS 份，旧的自动清理。
 BACKUP_DIR = os.path.join(DATA_DIR, "backups")
@@ -70,6 +73,13 @@ FAILOVER_RETRY_INTERVAL = 60.0     # 所有候选都失败后，多久再试（�
 PROXY_ALIAS = "PROXY"
 # 分流规则里的直连保留名：始终解析为当前配置的直连节点。
 DIRECT_ALIAS = "DIRECT"
+# 规则共享：给浏览器扩展提供一个带密码的只读接口，只返回直连 / 代理两部分规则。
+RULE_SHARE_PATH = "/api/rule-share"
+MAX_SHARE_TOKEN_LEN = 128
+# 密码错误限速：同一来源在窗口期内失败太多次就暂时返回 429，避免被暴力枚举。
+SHARE_FAIL_WINDOW = 60.0
+SHARE_FAIL_LIMIT = 30
+SHARE_FAILS = {}                        # ip -> [失败次数, 窗口开始时间(monotonic)]
 
 DEFAULT_CONFIG = {
     "proxy_listen": ":1080",
@@ -89,6 +99,9 @@ DEFAULT_CONFIG = {
     "auto_failover": True,
     "web_username": "",
     "web_password": "",
+    # 分流规则共享：扩展用 http://<host>:<port>/api/rule-share?password=... 拉取。
+    "rule_share_enabled": False,
+    "rule_share_token": "",
     "test_target": DEFAULT_TEST_TARGET,
 }
 
@@ -257,6 +270,11 @@ def load_config():
                 cfg["follow_default_proxy"] = True
             if not isinstance(cfg.get("auto_failover"), bool):
                 cfg["auto_failover"] = True
+            if not isinstance(cfg.get("rule_share_enabled"), bool):
+                cfg["rule_share_enabled"] = False
+            if not isinstance(cfg.get("rule_share_token"), str):
+                cfg["rule_share_token"] = ""
+            cfg["rule_share_token"] = cfg["rule_share_token"].strip()
             ensure_node_timestamps(cfg, cfg_mtime)
             for r in cfg.get("rules") or []:
                 if not isinstance(r, dict) or not r.get("auto"):
@@ -1010,6 +1028,68 @@ def select_outbound(host):
     return find_direct_outbound(), {"reason": "fallback"}
 
 
+def _bypass_share_matcher(entry):
+    """把绕过列表条目转成扩展可理解的分流匹配项。"""
+    e = normalize_host(str(entry or "")).lstrip("*").lstrip(".")
+    if not e:
+        return None
+    if "/" in e:
+        try:
+            net = ipaddress.ip_network(e, strict=False)
+        except ValueError:
+            return None
+        return {"type": "ip-cidr", "value": str(net)}
+    try:
+        ip = ipaddress.ip_address(e)
+    except ValueError:
+        # 绕过列表的域名条目按后缀匹配（localhost 也包含 *.localhost）。
+        return {"type": "domain-suffix", "value": e}
+    return {"type": "ip-cidr", "value": f"{ip}/{32 if ip.version == 4 else 128}"}
+
+
+def build_rule_share_payload():
+    """构造共享给扩展的规则数据：只有 direct / proxy 两部分。
+
+    - 绕过列表中的条目始终直连，归入 direct；
+    - 启用的分流规则按实际生效出口归类（直连节点 -> direct，其余 -> proxy）；
+    - 同一匹配项在直连、代理中最多出现一次，先出现的（优先级更高）为准。
+    """
+    direct, proxy, seen = [], [], set()
+
+    def add(bucket, item):
+        key = (item["type"], item["value"].lower())
+        if key in seen:
+            return
+        seen.add(key)
+        bucket.append(item)
+
+    for entry in C.get("bypass_domains") or []:
+        item = _bypass_share_matcher(entry)
+        if item:
+            add(direct, item)
+
+    for r in C.get("rules") or []:
+        if not isinstance(r, dict) or not r.get("enabled", True):
+            continue
+        rtype = str(r.get("type") or "").lower()
+        if rtype not in ("domain", "domain-suffix", "domain-keyword", "ip-cidr"):
+            continue
+        value = str(r.get("value") or "").strip()
+        if not value:
+            continue
+        if rtype == "ip-cidr":
+            try:
+                ipaddress.ip_network(value, strict=False)
+            except ValueError:
+                continue
+        ob = resolve_rule_outbound(r.get("outbound"))
+        if ob is None:
+            continue
+        add(direct if is_direct_node(ob) else proxy, {"type": rtype, "value": value})
+
+    return {"direct": direct, "proxy": proxy}
+
+
 def bump_config_rev():
     global CONFIG_REV
     CONFIG_REV += 1
@@ -1442,7 +1522,7 @@ async def open_tunnel(host, port):
         return None, None, ob, f"{type(e).__name__}: {e}"
 
 
-async def pipe(src, dst):
+async def pipe(src, dst, on_bytes=None):
     try:
         while True:
             data = await src.read(65536)
@@ -1450,6 +1530,11 @@ async def pipe(src, dst):
                 break
             dst.write(data)
             await dst.drain()
+            if on_bytes:
+                try:
+                    on_bytes(len(data))
+                except Exception:
+                    pass
     except Exception:
         pass
     finally:
@@ -1510,7 +1595,11 @@ async def handle_socks5(reader, writer, first):
         writer.write(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
         await writer.drain()
         print(f"[socks5] {host}:{port} -> {ob['name']}", flush=True)
-        await asyncio.gather(pipe(reader, up_w), pipe(up_r, writer))
+        node_name = ob["name"]
+        node_kind = "direct" if (ob.get("type") or "direct") == "direct" else "proxy"
+        await asyncio.gather(
+            pipe(reader, up_w, lambda n: add_traffic(node_name, "tx", n, node_kind)),
+            pipe(up_r, writer, lambda n: add_traffic(node_name, "rx", n, node_kind)))
     finally:
         STATS["active"] -= 1
         try:
@@ -1601,18 +1690,25 @@ async def handle_http(reader, writer, first):
             writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await writer.drain()
             print(f"[http] CONNECT {host}:{port} -> {ob['name']}", flush=True)
-            await asyncio.gather(pipe(reader, up_w), pipe(up_r, writer))
+            node_name = ob["name"]
+            node_kind = "direct" if (ob.get("type") or "direct") == "direct" else "proxy"
+            await asyncio.gather(
+                pipe(reader, up_w, lambda n: add_traffic(node_name, "tx", n, node_kind)),
+                pipe(up_r, writer, lambda n: add_traffic(node_name, "rx", n, node_kind)))
             return
 
         # 普通 HTTP：经隧道后用 origin-form 转发
         print(f"[http] {method} {host}:{port}{path} -> {ob['name']}", flush=True)
+        node_name = ob["name"]
+        node_kind = "direct" if (ob.get("type") or "direct") == "direct" else "proxy"
         drop = {"proxy-connection", "proxy-authorization", "connection"}
         out = [f"{method} {path} HTTP/1.1"]
         for k, v in headers.items():
             if k.lower() not in drop:
                 out.append(f"{k}: {v}")
         out.append("Connection: close")
-        up_w.write(("\r\n".join(out) + "\r\n\r\n").encode("latin-1"))
+        head_out = ("\r\n".join(out) + "\r\n\r\n").encode("latin-1")
+        up_w.write(head_out)
 
         body = rest
         cl = headers.get("content-length")
@@ -1626,6 +1722,7 @@ async def handle_http(reader, writer, first):
                 need -= len(chunk)
         up_w.write(body)
         await up_w.drain()
+        add_traffic(node_name, "tx", len(head_out) + len(body), node_kind)
 
         while True:
             data = await up_r.read(65536)
@@ -1633,6 +1730,7 @@ async def handle_http(reader, writer, first):
                 break
             writer.write(data)
             await writer.drain()
+            add_traffic(node_name, "rx", len(data), node_kind)
     except Exception as e:
         print(f"[http] 转发异常: {e}", flush=True)
     finally:
@@ -1682,14 +1780,19 @@ def check_auth(headers):
     return secrets.compare_digest(raw.encode("utf-8"), f"{u}:{p}".encode("utf-8"))
 
 
-async def send_json(writer, obj, status=200):
+async def send_json(writer, obj, status=200, extra=""):
     body = json.dumps(obj, ensure_ascii=False).encode()
+    reason = {
+        200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
+        404: "Not Found", 405: "Method Not Allowed", 413: "Payload Too Large",
+        429: "Too Many Requests", 500: "Internal Server Error",
+    }.get(int(status), "OK")
     writer.write(
-        f"HTTP/1.1 {status} OK\r\n"
+        f"HTTP/1.1 {status} {reason}\r\n"
         f"Content-Type: application/json; charset=utf-8\r\n"
         f"Content-Length: {len(body)}\r\n"
         f"Cache-Control: no-store\r\n"
-        f"Connection: close\r\n\r\n".encode() + body
+        f"{extra}Connection: close\r\n\r\n".encode() + body
     )
     await writer.drain()
 
@@ -1716,6 +1819,102 @@ def fmt_uptime(sec):
     return f"{s}s"
 
 
+def _share_token_from(path, headers):
+    """从查询参数 / 请求头里取共享密码；查询参数优先，方便扩展只配一个地址。"""
+    raw = path.split("?", 1)[1] if "?" in path else ""
+    if raw:
+        qs = parse_qs(raw, keep_blank_values=True)
+        for key in ("password", "token", "key"):
+            values = qs.get(key)
+            if values:
+                return values[0]
+    for key in ("x-share-token", "x-share-password"):
+        value = headers.get(key)
+        if value:
+            return value
+    auth = headers.get("authorization") or ""
+    if auth[:7].lower() == "bearer ":
+        return auth[7:].strip()
+    return ""
+
+
+def _share_peer_key(writer):
+    peer = writer.get_extra_info("peername")
+    if isinstance(peer, (tuple, list)) and peer:
+        return str(peer[0])
+    return str(peer or "")
+
+
+def _share_throttled(peer):
+    item = SHARE_FAILS.get(peer)
+    if not item:
+        return False
+    if time.monotonic() - item[1] > SHARE_FAIL_WINDOW:
+        SHARE_FAILS.pop(peer, None)
+        return False
+    return item[0] >= SHARE_FAIL_LIMIT
+
+
+def _share_note_failure(peer):
+    now = time.monotonic()
+    item = SHARE_FAILS.get(peer)
+    if item is None or now - item[1] > SHARE_FAIL_WINDOW:
+        if len(SHARE_FAILS) > 1024:
+            SHARE_FAILS.clear()
+        SHARE_FAILS[peer] = [1, now]
+    else:
+        item[0] += 1
+
+
+async def serve_rule_share(writer, method, path, headers):
+    """只读规则共享接口：密码匹配时返回 direct / proxy 两部分规则。
+
+    这个接口故意不要求控制台 Basic 认证，因为扩展只会配置一个带密码的地址；
+    密码本身就是凭据。支持 query（?password=）、Bearer 和 X-Share-Token。
+    """
+    cors = ("Access-Control-Allow-Origin: *\r\n"
+            "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
+            "Access-Control-Allow-Headers: Authorization, X-Share-Token, If-None-Match\r\n"
+            "Access-Control-Expose-Headers: ETag\r\n"
+            "Access-Control-Allow-Private-Network: true\r\n"
+            "Access-Control-Max-Age: 86400\r\n")
+    if method == "OPTIONS":
+        await send_raw(writer, "204 No Content", "text/plain; charset=utf-8", b"", cors)
+        return
+    if method != "GET":
+        await send_json(writer, {"error": "只支持 GET"}, 405, cors)
+        return
+
+    expected = str(C.get("rule_share_token") or "")
+    if not C.get("rule_share_enabled") or not expected:
+        await send_json(writer, {"error": "规则共享未开启"}, 403, cors)
+        return
+
+    peer = _share_peer_key(writer)
+    if _share_throttled(peer):
+        await send_json(writer, {"error": "密码错误次数过多，请稍后再试"}, 429, cors)
+        return
+
+    provided = _share_token_from(path, headers)
+    if not provided or not secrets.compare_digest(provided.encode("utf-8"),
+                                                  expected.encode("utf-8")):
+        _share_note_failure(peer)
+        await send_json(writer, {"error": "密码错误"}, 401, cors)
+        return
+    SHARE_FAILS.pop(peer, None)
+
+    payload = build_rule_share_payload()
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+    extra = cors + f'ETag: {etag}\r\nCache-Control: no-cache\r\n'
+    if headers.get("if-none-match") == etag:
+        # 扩展每秒轮询时带上 If-None-Match 就能拿到 304，省掉重复传输。
+        await send_raw(writer, "304 Not Modified", "application/json; charset=utf-8",
+                       b"", extra)
+        return
+    await send_raw(writer, "200 OK", "application/json; charset=utf-8", body, extra)
+
+
 async def handle_web(reader, writer):
     global C
     try:
@@ -1739,13 +1938,18 @@ async def handle_web(reader, writer):
         if cl:
             body = await reader.readexactly(cl)
 
+        route = path.split("?", 1)[0]
+
+        # 规则共享接口用独立密码鉴权，不走控制台 Basic 认证。
+        if route == RULE_SHARE_PATH:
+            await serve_rule_share(writer, method, path, headers)
+            return
+
         if not check_auth(headers):
             await send_raw(writer, "401 Unauthorized", "text/plain; charset=utf-8",
                            "需要认证".encode(),
                            'WWW-Authenticate: Basic realm="Proxy Console"\r\n')
             return
-
-        route = path.split("?", 1)[0]
 
         # ---- 静态页面 ----
         if route in ("/", "/index.html"):
@@ -1778,6 +1982,11 @@ async def handle_web(reader, writer):
             new.setdefault("auto_learn", True)
             new.setdefault("follow_default_proxy", True)
             new.setdefault("auto_failover", True)
+            # 旧前端不认识规则共享字段时，保留当前值而不是清空密码。
+            new.setdefault("rule_share_enabled", C.get("rule_share_enabled", False))
+            new.setdefault("rule_share_token", C.get("rule_share_token", ""))
+            if isinstance(new.get("rule_share_token"), str):
+                new["rule_share_token"] = new["rule_share_token"].strip()
 
             # 旧前端 / 旧脚本可能仍把规则的代理出口写成具体节点名，
             # 跟着默认代理的模式下统一归一化为 PROXY 别名再校验和保存。
@@ -1834,6 +2043,11 @@ async def handle_web(reader, writer):
                 "auto_proxy_rules": auto_rule_count("proxy"),
                 "auto_direct_rules": auto_rule_count("direct"),
             })
+            return
+
+        # ---- 出站节点流量统计（代理/直连分开，累计 + 近期均速 + 最近 2 天 1 分钟序列）----
+        if route == "/api/traffic-stats" and method == "GET":
+            await send_json(writer, traffic_snapshot())
             return
 
         # ---- 连通性测试 ----
@@ -1992,6 +2206,17 @@ def validate_config(cfg):
         return "follow_default_proxy 必须是布尔值"
     if not isinstance(cfg.get("auto_failover", True), bool):
         return "auto_failover 必须是布尔值"
+    if not isinstance(cfg.get("rule_share_enabled", False), bool):
+        return "rule_share_enabled 必须是布尔值"
+    share_token = cfg.get("rule_share_token", "")
+    if not isinstance(share_token, str):
+        return "rule_share_token 必须是字符串"
+    if len(share_token) > MAX_SHARE_TOKEN_LEN:
+        return f"共享密码最多 {MAX_SHARE_TOKEN_LEN} 个字符"
+    if any(ord(c) < 32 or ord(c) == 127 for c in share_token):
+        return "共享密码不能包含控制字符"
+    if cfg.get("rule_share_enabled") and not share_token.strip():
+        return "开启规则共享前请先设置共享密码"
 
     bypass = cfg.get("bypass_domains", [])
     if not isinstance(bypass, list):
@@ -2550,30 +2775,110 @@ async def _speed_probe(ob, target, max_bytes=SPEED_MAX_BYTES, budget=SPEED_BUDGE
 
 
 async def run_speed_test(names):
-    target = speed_test_target()
+    raw = C.get("test_target") or os.environ.get("TEST_TARGET") or DEFAULT_TEST_TARGET
+    lines = test_target_lines(raw) or [DEFAULT_TEST_TARGET]
+    if len(lines) > MAX_TEST_TARGETS:
+        return {"ok": False, "error": f"测试目标最多 {MAX_TEST_TARGETS} 个", "results": []}
+
+    # 所有连通性目标都要测；只有第一个 HTTP(S) 目标做真实下载测速（算速度），
+    # 其余目标只做轻量连通性探测，避免为了测速把每个地址都下载一遍。
+    targets_parsed = []
+    speed_index = None
+    for i, line in enumerate(lines):
+        target = parse_target(line)
+        if target and speed_index is None and target.get("scheme"):
+            speed_index = i
+        if target:
+            target["target"] = line
+        targets_parsed.append((line, target))
+    # 没有任何 HTTP(S) 目标时，沿用内置默认地址测下载速度（与旧版一致）
+    fallback_speed_target = None if speed_index is not None else speed_test_target()
+
     sem = asyncio.Semaphore(SPEED_CONCURRENCY)
+
+    async def probe_one(ob, managed, i, line, target):
+        if target is None:
+            return {
+                "target": line,
+                "scheme": None,
+                "ok": False,
+                "latency_ms": 0,
+                "status": None,
+                "error": "测试目标格式不合法（示例：www.youtube.com:443 或 https://www.youtube.com/）",
+            }
+        if i == speed_index:
+            r = await _speed_probe(ob, target)
+            return {
+                "target": line,
+                "scheme": target.get("scheme"),
+                "ok": bool(r.get("ok")),
+                "latency_ms": int(r.get("latency_ms") or 0),
+                "status": r.get("status"),
+                "error": r.get("error") or "",
+                "bytes": int(r.get("bytes") or 0),
+                "seconds": float(r.get("seconds") or 0),
+                "kbps": float(r.get("kbps") or 0),
+            }
+        r = await _test_one_target(ob, target, managed)
+        return {
+            "target": line,
+            "scheme": target.get("scheme"),
+            "ok": bool(r.get("ok")),
+            "latency_ms": int(r.get("latency_ms") or 0),
+            "status": r.get("http_status"),
+            "error": r.get("error") or "",
+        }
 
     async def one(name):
         ob = find_outbound(name)
         if not ob:
-            return {"name": name, "ok": False, "error": "节点不存在"}
+            return {"name": name, "ok": False, "error": "节点不存在", "targets": []}
         kind = ob.get("type", "direct")
+        managed = kind in ("hysteria", "singbox")
         try:
             if kind == "hysteria":
                 ensure_hysteria_running(name)
             elif kind == "singbox":
                 ensure_singbox_running(name)
             async with sem:
-                res = await _speed_probe(ob, target)
+                targets = await asyncio.gather(
+                    *[probe_one(ob, managed, i, line, target)
+                      for i, (line, target) in enumerate(targets_parsed)])
+                if fallback_speed_target is not None:
+                    speed_res = await _speed_probe(ob, fallback_speed_target)
+                elif speed_index is not None:
+                    speed_res = targets[speed_index]
+                else:  # pragma: no cover - lines 非空时必有一个分支
+                    speed_res = {}
         except Exception as e:
-            res = {"ok": False, "error": describe_test_error(ob, e)}
-        return {"name": name, **res}
+            return {"name": name, "ok": False,
+                    "error": describe_test_error(ob, e), "targets": []}
+
+        # 第一个目标就是卡片上直接显示的那条；ok 表示全部目标都通过
+        primary = targets[0] if targets else {}
+        fail_err = next((t.get("error") for t in targets
+                         if not t.get("ok") and t.get("error")), "")
+        all_ok = bool(targets) and all(t.get("ok") for t in targets)
+        return {
+            "name": name,
+            "ok": all_ok,
+            "latency_ms": int(primary.get("latency_ms") or 0),
+            "status": primary.get("status"),
+            "scheme": primary.get("scheme"),
+            "error": "" if all_ok else (fail_err or "连通性测试失败"),
+            "kbps": speed_res.get("kbps") or 0,
+            "bytes": speed_res.get("bytes") or 0,
+            "seconds": speed_res.get("seconds") or 0,
+            "targets": targets,
+        }
 
     results = await asyncio.gather(*[one(n) for n in names])
     record_speed_results(results, at=time.time())
+    primary_line = targets_parsed[0][0] if targets_parsed else ""
     return {
         "ok": True,
-        "target": f"{target.get('scheme') or 'http'}://{target['host']}{target.get('path') or '/'}",
+        "target": primary_line,
+        "targets": lines,
         "results": results,
     }
 
@@ -2870,6 +3175,398 @@ async def _failover_default_proxy(failed_name, host=None, port=0, reason=""):
         print(f"[failover] 自动切换异常: {type(e).__name__}: {e}", flush=True)
     finally:
         FAILOVER_TASK = None
+
+
+# ------------------------------------------------------------------
+# 出站节点流量统计
+#   · 每条经过本机代理的连接按实际使用的出站节点累计上传 / 下载字节；
+#   · 代理（非 DIRECT）和直连分开累计，页面分别展示；
+#   · 全局按 1 分钟一个桶记录最近 2 天的流量速度，供折线图使用；
+#   · 节点只保留生命周期累计和最近 5 分钟的采样，用于卡片均速。
+# 统计的是代理进程真实转发的字节数，测速连接不经过这里，不会污染统计。
+# ------------------------------------------------------------------
+TRAFFIC_BUCKET_SECONDS = 60           # 时间序列粒度：1 分钟
+TRAFFIC_CHART_SECONDS = 2 * 86400     # 图表最多显示最近 2 天
+TRAFFIC_RECENT_SECONDS = 300          # 节点「近期均速」窗口：5 分钟
+TRAFFIC_SAMPLE_SECONDS = 5            # 近期均速采样间隔
+TRAFFIC_SAVE_INTERVAL = 30            # 有变化时最多 30 秒落盘一次
+TRAFFIC_NODE_KEEP_DAYS = 31           # 已删除节点的累计记录保留天数
+TRAFFIC_KINDS = ("proxy", "direct")
+
+
+def _traffic_new_series():
+    """全局 1 分钟时间序列：proxy / direct 各一份。"""
+    return {
+        "rx": 0, "tx": 0,                 # 生命周期累计，用于页面总流量
+        "cur_start": 0, "cur_rx": 0, "cur_tx": 0,
+        "buckets": [],                    # [[minute_start, rx, tx], ...]
+    }
+
+
+TRAFFIC = {}                          # node name -> 累计 + 最近采样
+TRAFFIC_SERIES = {kind: _traffic_new_series() for kind in TRAFFIC_KINDS}
+TRAFFIC_DIRTY = False
+TRAFFIC_LAST_SAVE = 0.0
+TRAFFIC_SINCE = time.time()           # 本次进程开始采样的时间
+
+
+def _traffic_new_record(now=None):
+    now = time.time() if now is None else now
+    return {
+        "rx": 0, "tx": 0,                 # 生命周期累计下载 / 上传字节
+        "kind": "proxy",                  # proxy / direct，节点被删除后仍可归类
+        "first_at": 0.0, "last_at": 0.0,  # 第一次 / 最近一次有流量的时间
+        "sample_at": now, "sample_rx": 0, "sample_tx": 0,  # 近期均速采样基线
+        "samples": deque(),               # [(sample_at, dt, rx, tx), ...]
+    }
+
+
+def _traffic_kind_for(name):
+    """按当前配置判断节点类型；找不到的节点按代理处理。"""
+    try:
+        ob = find_outbound(name)
+    except Exception:
+        ob = None
+    return "direct" if ob and (ob.get("type") or "direct") == "direct" else "proxy"
+
+
+def _traffic_trim_series(rec, now):
+    """只保留最近 2 天的分钟桶。"""
+    cutoff = int(now - TRAFFIC_CHART_SECONDS)
+    if rec["buckets"]:
+        rec["buckets"] = [b for b in rec["buckets"] if b[0] >= cutoff]
+
+
+def load_traffic_stats():
+    """读取 data/traffic_stats.json；兼容只有节点累计的旧版文件。"""
+    global TRAFFIC, TRAFFIC_SERIES, TRAFFIC_DIRTY, TRAFFIC_SINCE
+    now = time.time()
+    TRAFFIC_SINCE = now
+    stats = {}
+    series = {kind: _traffic_new_series() for kind in TRAFFIC_KINDS}
+    try:
+        with open(TRAFFIC_STATS_PATH, encoding="utf-8") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        raw = {}
+    except Exception as e:
+        print(f"[traffic] 读取流量统计失败: {e}", flush=True)
+        raw = {}
+
+    raw_series = raw.get("global") if isinstance(raw, dict) else None
+    if isinstance(raw_series, dict):
+        for kind in TRAFFIC_KINDS:
+            item = raw_series.get(kind)
+            if not isinstance(item, dict):
+                continue
+            rec = series[kind]
+            rec["rx"] = max(0, int(item.get("rx") or 0))
+            rec["tx"] = max(0, int(item.get("tx") or 0))
+            buckets = item.get("buckets")
+            if isinstance(buckets, list):
+                for pair in buckets:
+                    if isinstance(pair, (list, tuple)) and len(pair) >= 3:
+                        rec["buckets"].append([
+                            int(pair[0]),
+                            max(0, int(pair[1] or 0)),
+                            max(0, int(pair[2] or 0)),
+                        ])
+                rec["buckets"].sort(key=lambda b: b[0])
+            _traffic_trim_series(rec, now)
+
+    nodes = raw.get("nodes") if isinstance(raw, dict) else None
+    if isinstance(nodes, dict):
+        for name, item in nodes.items():
+            if not isinstance(name, str) or not name or not isinstance(item, dict):
+                continue
+            try:
+                rec = _traffic_new_record(now)
+                rec["rx"] = max(0, int(item.get("rx") or 0))
+                rec["tx"] = max(0, int(item.get("tx") or 0))
+                kind = item.get("kind")
+                if kind not in TRAFFIC_KINDS:
+                    kind = _traffic_kind_for(name)
+                rec["kind"] = kind
+                rec["first_at"] = max(0.0, float(item.get("first_at") or 0))
+                rec["last_at"] = max(0.0, float(item.get("last_at") or 0))
+                # 采样基线从加载时的累计值开始，重启前的瞬时速度不参与近期均速。
+                rec["sample_rx"] = rec["rx"]
+                rec["sample_tx"] = rec["tx"]
+                stats[name] = rec
+            except (TypeError, ValueError):
+                continue
+
+    # 旧版文件没有 global 段：用节点累计补出代理 / 直连总流量，图表从本次启动重新积累。
+    if not isinstance(raw_series, dict):
+        for name, rec in stats.items():
+            kind = rec["kind"] if rec.get("kind") in TRAFFIC_KINDS else _traffic_kind_for(name)
+            series[kind]["rx"] += rec["rx"]
+            series[kind]["tx"] += rec["tx"]
+
+    TRAFFIC = stats
+    TRAFFIC_SERIES = series
+    TRAFFIC_DIRTY = False
+    return TRAFFIC
+
+
+def save_traffic_stats():
+    """原子写入流量统计；当前未完成的分钟桶也一起保存，重启后继续累计。"""
+    global TRAFFIC_DIRTY, TRAFFIC_LAST_SAVE
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        payload = {"version": 2, "updated_at": time.time(), "global": {}, "nodes": {}}
+        for kind in TRAFFIC_KINDS:
+            rec = TRAFFIC_SERIES[kind]
+            buckets = [list(b) for b in rec["buckets"]]
+            if rec["cur_start"] and (rec["cur_rx"] or rec["cur_tx"]):
+                if buckets and buckets[-1][0] == rec["cur_start"]:
+                    buckets[-1][1] += rec["cur_rx"]
+                    buckets[-1][2] += rec["cur_tx"]
+                else:
+                    buckets.append([rec["cur_start"], rec["cur_rx"], rec["cur_tx"]])
+            payload["global"][kind] = {
+                "rx": rec["rx"],
+                "tx": rec["tx"],
+                "buckets": buckets,
+            }
+        for name, rec in TRAFFIC.items():
+            payload["nodes"][name] = {
+                "rx": rec["rx"],
+                "tx": rec["tx"],
+                "kind": rec.get("kind") or "proxy",
+                "first_at": rec["first_at"],
+                "last_at": rec["last_at"],
+            }
+        tmp = TRAFFIC_STATS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, TRAFFIC_STATS_PATH)
+        TRAFFIC_DIRTY = False
+        TRAFFIC_LAST_SAVE = time.time()
+    except Exception as e:
+        print(f"[traffic] 写入流量统计失败: {e}", flush=True)
+
+
+def _traffic_finalize_series(rec, now=None):
+    """把当前分钟桶并入已完成列表。"""
+    if not rec.get("cur_start"):
+        return
+    if not rec["cur_rx"] and not rec["cur_tx"]:
+        rec["cur_start"] = rec["cur_rx"] = rec["cur_tx"] = 0
+        return
+    if rec["buckets"] and rec["buckets"][-1][0] == rec["cur_start"]:
+        rec["buckets"][-1][1] += rec["cur_rx"]
+        rec["buckets"][-1][2] += rec["cur_tx"]
+    else:
+        rec["buckets"].append([rec["cur_start"], rec["cur_rx"], rec["cur_tx"]])
+    rec["cur_start"] = rec["cur_rx"] = rec["cur_tx"] = 0
+    _traffic_trim_series(rec, time.time() if now is None else now)
+
+
+def add_traffic(name, direction, count, kind=None, at=None):
+    """管道每转发一块数据调用一次；direction 为 rx（下载）或 tx（上传）。
+
+    kind 由调用方按当前出站类型传入（proxy / direct），避免每次数据块都查配置。
+    """
+    global TRAFFIC_DIRTY
+    try:
+        count = int(count)
+    except (TypeError, ValueError):
+        return
+    name = str(name or "").strip()
+    if not name or count <= 0:
+        return
+    if kind not in TRAFFIC_KINDS:
+        kind = _traffic_kind_for(name)
+    now = time.time() if at is None else at
+
+    rec = TRAFFIC.get(name)
+    if rec is None:
+        rec = _traffic_new_record(now)
+        TRAFFIC[name] = rec
+    rec["kind"] = kind
+    if not rec["first_at"]:
+        rec["first_at"] = now
+    rec["last_at"] = now
+    if direction == "tx":
+        rec["tx"] += count
+    else:
+        rec["rx"] += count
+
+    series = TRAFFIC_SERIES.setdefault(kind, _traffic_new_series())
+    if direction == "tx":
+        series["tx"] += count
+    else:
+        series["rx"] += count
+    bucket = int(now // TRAFFIC_BUCKET_SECONDS) * TRAFFIC_BUCKET_SECONDS
+    if series["cur_start"] != bucket:
+        _traffic_finalize_series(series, now)
+        series["cur_start"] = bucket
+        series["cur_rx"] = series["cur_tx"] = 0
+        # 进程重启后文件里可能已经有同一个桶，接上它继续累计，避免重复或丢量。
+        if series["buckets"] and series["buckets"][-1][0] == bucket:
+            _, series["cur_rx"], series["cur_tx"] = series["buckets"].pop()
+    if direction == "tx":
+        series["cur_tx"] += count
+    else:
+        series["cur_rx"] += count
+    TRAFFIC_DIRTY = True
+
+
+def _traffic_recent_bytes(rec, now):
+    """最近窗口内的字节数和实际覆盖时长；用于算近期平均速度。"""
+    cutoff = now - TRAFFIC_RECENT_SECONDS
+    rx = tx = cover = 0.0
+    for sample_at, dt, drx, dtx in rec.get("samples") or ():
+        if sample_at >= cutoff:
+            cover += dt
+            rx += drx
+            tx += dtx
+    live = now - float(rec.get("sample_at") or now)
+    if live > 0.2:
+        cover += live
+        rx += max(0, rec["rx"] - int(rec.get("sample_rx") or 0))
+        tx += max(0, rec["tx"] - int(rec.get("sample_tx") or 0))
+    return rx, tx, cover
+
+
+def _traffic_prune_nodes(now):
+    """清理已从配置里删除、且超过保留期的节点，避免统计文件无限增长。"""
+    if not isinstance(C.get("outbounds"), list):
+        return
+    known = {ob.get("name") for ob in C.get("outbounds", [])
+             if isinstance(ob, dict) and ob.get("name")}
+    cutoff = now - TRAFFIC_NODE_KEEP_DAYS * 86400
+    for name, rec in list(TRAFFIC.items()):
+        if name in known:
+            continue
+        last_at = float(rec.get("last_at") or 0)
+        if not last_at or last_at < cutoff:
+            del TRAFFIC[name]
+
+
+def traffic_tick(now=None):
+    """周期采样：完成分钟桶、记录节点近期速度、定期落盘。"""
+    global TRAFFIC_DIRTY
+    now = time.time() if now is None else now
+    bucket = int(now // TRAFFIC_BUCKET_SECONDS) * TRAFFIC_BUCKET_SECONDS
+    for rec in TRAFFIC_SERIES.values():
+        if rec.get("cur_start") and rec["cur_start"] != bucket:
+            _traffic_finalize_series(rec, now)
+        else:
+            _traffic_trim_series(rec, now)
+    for rec in TRAFFIC.values():
+        sample_at = float(rec.get("sample_at") or 0)
+        if sample_at > 0:
+            dt = now - sample_at
+            if dt > 0:
+                drx = max(0, rec["rx"] - int(rec.get("sample_rx") or 0))
+                dtx = max(0, rec["tx"] - int(rec.get("sample_tx") or 0))
+                rec["samples"].append((now, dt, drx, dtx))
+        rec["sample_at"] = now
+        rec["sample_rx"] = rec["rx"]
+        rec["sample_tx"] = rec["tx"]
+        cutoff = now - TRAFFIC_RECENT_SECONDS
+        while rec["samples"] and rec["samples"][0][0] < cutoff:
+            rec["samples"].popleft()
+    _traffic_prune_nodes(now)
+    if TRAFFIC_DIRTY and now - TRAFFIC_LAST_SAVE >= TRAFFIC_SAVE_INTERVAL:
+        save_traffic_stats()
+
+
+async def traffic_watchdog():
+    """每 5 秒采样一次；异常只打印，不影响代理主流程。"""
+    while True:
+        await asyncio.sleep(TRAFFIC_SAMPLE_SECONDS)
+        try:
+            traffic_tick()
+        except Exception as e:
+            print(f"[traffic] 采样失败: {type(e).__name__}: {e}", flush=True)
+
+
+def traffic_snapshot(now=None):
+    """页面 / API 使用的完整快照：代理、直连的总流量、均速和 1 分钟序列。"""
+    now = time.time() if now is None else now
+    outbounds = {ob.get("name"): ob for ob in C.get("outbounds", [])
+                 if isinstance(ob, dict) and ob.get("name")}
+    global_cover = min(float(TRAFFIC_RECENT_SECONDS),
+                       max(0.0, now - TRAFFIC_SINCE))
+    nodes = {}
+    recent = {"proxy": [0.0, 0.0], "direct": [0.0, 0.0]}
+    for name, rec in TRAFFIC.items():
+        rrx, rtx, rcover = _traffic_recent_bytes(rec, now)
+        ob = outbounds.get(name)
+        if ob is not None:
+            kind = "direct" if (ob.get("type") or "direct") == "direct" else "proxy"
+        else:
+            kind = "direct" if rec.get("kind") == "direct" else "proxy"
+        nodes[name] = {
+            "type": (ob.get("type") if ob else "") or kind,
+            "direct": kind == "direct",
+            "total_rx": rec["rx"],
+            "total_tx": rec["tx"],
+            "recent_rx_bytes": rrx,
+            "recent_tx_bytes": rtx,
+            "recent_rx_bps": (rrx / rcover) if rcover > 0 else 0.0,
+            "recent_tx_bps": (rtx / rcover) if rcover > 0 else 0.0,
+            "first_at": rec["first_at"],
+            "last_at": rec["last_at"],
+            "has_data": bool(rec["rx"] or rec["tx"]),
+        }
+        # 近期均速只统计当前配置里仍然存在的节点，避免已删除节点影响页面汇总。
+        if ob is not None:
+            recent[kind][0] += rrx
+            recent[kind][1] += rtx
+
+    charts = {}
+    cutoff = now - TRAFFIC_CHART_SECONDS
+    for kind in TRAFFIC_KINDS:
+        rec = TRAFFIC_SERIES.get(kind) or _traffic_new_series()
+        points = {}
+        for start, brx, btx in rec["buckets"]:
+            # 只返回已经走完的分钟；当前这一分钟还在累计，留给卡片「近期均速」。
+            if start < cutoff or start + TRAFFIC_BUCKET_SECONDS > now:
+                continue
+            points[start] = [brx, btx]
+        charts[kind] = points
+    times = sorted(set(charts["proxy"]) | set(charts["direct"]))
+    series = []
+    for start in times:
+        p = charts["proxy"].get(start, [0, 0])
+        d = charts["direct"].get(start, [0, 0])
+        series.append([
+            start,
+            p[0] / float(TRAFFIC_BUCKET_SECONDS),
+            p[1] / float(TRAFFIC_BUCKET_SECONDS),
+            d[0] / float(TRAFFIC_BUCKET_SECONDS),
+            d[1] / float(TRAFFIC_BUCKET_SECONDS),
+        ])
+
+    proxy = TRAFFIC_SERIES.get("proxy") or _traffic_new_series()
+    direct = TRAFFIC_SERIES.get("direct") or _traffic_new_series()
+    return {
+        "ok": True,
+        "now": now,
+        "chart_seconds": TRAFFIC_CHART_SECONDS,
+        "bucket_seconds": TRAFFIC_BUCKET_SECONDS,
+        "recent_seconds": TRAFFIC_RECENT_SECONDS,
+        "proxy": {
+            "total_rx": proxy["rx"],
+            "total_tx": proxy["tx"],
+            "total": proxy["rx"] + proxy["tx"],
+            "recent_rx_bps": (recent["proxy"][0] / global_cover) if global_cover > 0 else 0.0,
+            "recent_tx_bps": (recent["proxy"][1] / global_cover) if global_cover > 0 else 0.0,
+        },
+        "direct": {
+            "total_rx": direct["rx"],
+            "total_tx": direct["tx"],
+            "total": direct["rx"] + direct["tx"],
+            "recent_rx_bps": (recent["direct"][0] / global_cover) if global_cover > 0 else 0.0,
+            "recent_tx_bps": (recent["direct"][1] / global_cover) if global_cover > 0 else 0.0,
+        },
+        "series": series,
+        "nodes": nodes,
+    }
 
 
 # ------------------------------------------------------------------
@@ -3775,6 +4472,7 @@ def _install_windows_console_cleanup():
             try:
                 stop_hysteria()
                 stop_singbox()
+                save_traffic_stats()
             except Exception:
                 pass
             os._exit(0)
@@ -3794,6 +4492,7 @@ async def main():
     global C
     C = load_config()
     load_node_stats()
+    load_traffic_stats()
     wh, wp = parse_listen(C["web_listen"])
     ph, pp = parse_listen(C["proxy_listen"])
 
@@ -3820,6 +4519,7 @@ async def main():
     reconcile_singbox()
     watchdog = asyncio.create_task(hysteria_watchdog())
     sb_watchdog = asyncio.create_task(singbox_watchdog())
+    traffic_task = asyncio.create_task(traffic_watchdog())
     success_flusher = asyncio.create_task(success_counter_flusher())
 
     print("=" * 52, flush=True)
@@ -3836,6 +4536,9 @@ async def main():
           f"{'开启' if C.get('auto_failover', True) else '关闭'}", flush=True)
     print(f"  自动规则 代理 {auto_rule_count('proxy')} 条 / "
           f"直连 {auto_rule_count('direct')} 条", flush=True)
+    print(f"  规则共享 "
+          f"{'开启 ' + RULE_SHARE_PATH if C.get('rule_share_enabled') and C.get('rule_share_token') else '关闭'}",
+          flush=True)
     print(f"  配置版本 rev={CONFIG_REV}", flush=True)
     print(f"  配置文件 {CONFIG_PATH}", flush=True)
     if IS_WINDOWS:
@@ -3866,8 +4569,10 @@ async def main():
         print("\n[main] 正在关闭…", flush=True)
         watchdog.cancel()
         sb_watchdog.cancel()
+        traffic_task.cancel()
         stop_hysteria()
         stop_singbox()
+        save_traffic_stats()
         web_srv.close()
         proxy_srv.close()
         await web_srv.wait_closed()

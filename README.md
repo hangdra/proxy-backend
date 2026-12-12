@@ -19,8 +19,10 @@
 - **默认代理自动切换**：默认代理连接失败时，按历史测速速度从快到慢测试其他节点，第一个能连通的自动设为新默认出口，并写回配置；可在「全局设置 → 节点故障自动切换」里关闭
 - **自动规则统计**：直连规则累计连接失败次数，按失败次数、添加时间排序；控制台把自动规则分成「代理规则」与「直连规则」两栏
 - **绕过代理**：独立于规则的直连白名单（`localhost`、`127.0.0.1`、内网网段等），命中后始终直连，也不会触发自动学习
+- **规则共享**：在「全局设置」里一键生成共享密码，浏览器扩展用带密码的地址每秒拉取一次直连 / 代理规则，密码不匹配不返回数据
 - **Web 控制台**：可视化编辑节点、规则、绕过列表与全局设置，改动自动保存，一键延迟 / 视频测速
 - **节点测速**：勾选要测的节点后逐个串行测速，真实下载一段内容，得到首字节延迟与下载速度；结果按节点展示并保存在浏览器本地
+- **流量统计**：代理和直连流量分开累计；节点卡片显示该节点近 5 分钟的实际平均上传 / 下载速度；页面顶部常驻一张最近 2 天的流量速度折线图，每分钟一个点：默认每个类别独立竖轴，没有数据的类别自动隐藏；可一键收起，也可切换「合并显示」——代理下载 / 上传共用左轴，直连下载 / 上传共用右轴，避免直连量级过大压扁代理曲线；鼠标移到图上会显示该时刻的时间和各曲线速度，折线下方带透明面积阴影
 - **视频测速**：用真实 YouTube 视频流（googlevideo）测速，给出实际可流畅播放的最高画质；免费节点能不能看视频一眼就能判断
 - **节点导入**：支持单条链接、每行一条批量粘贴、整段 base64 订阅、订阅 URL、二维码图片（选择 / 拖拽 / Ctrl+V 粘贴）和 `.txt` / `.json` 文件；兼容 VLESS / VMess / Trojan / Hysteria2 / SS / HTTP / SOCKS5 / Hysteria v1
 - **节点备份与恢复**：每次节点列表变化前自动备份旧配置（保留最近 30 份）；「节点恢复」里可以按名称/服务器搜索历史节点，勾选后追加回当前列表，同名节点自动改名，不覆盖现有节点
@@ -40,6 +42,15 @@
 `build.sh` 会先用当前日期时间生成一个额外镜像标签（例如 `proxy-console:20261212-054812`），然后依次：构建新镜像 → 停止并移除旧容器 → 用新镜像启动容器。服务本身仍使用 `proxy-console:latest`，日期标签用于保留每次构建的历史镜像：旧镜像不会变成 `<none>`。
 
 > `docker images` 里看到 `latest` 和日期标签两行是正常的：它们通常指向同一个 IMAGE ID，只是同一个镜像的两个标签，不会重复占用磁盘空间。用 `docker images --format '{{.ID}}\t{{.Repository}}:{{.Tag}}'` 可以确认。
+
+历史镜像累积后可以顺带清理，也可以构建完直接打 Windows 包：
+
+```bash
+./build.sh --clean            # 构建启动后删除旧日期标签镜像（保留 latest 与本次标签）
+./build.sh --pack             # 构建启动后运行 pack-windows.sh 打 Windows x64 包
+./build.sh --pack arm64       # 打 Windows on ARM 包
+./build.sh -c -p              # 两个都做，顺序：清理 → 打包
+```
 
 也可以直接执行：
 
@@ -134,6 +145,8 @@ Windows 上不需要 Docker，也不需要安装 Python：用 `pack-windows.sh` 
   "auto_learn": true,
   "follow_default_proxy": true,
   "auto_failover": true,
+  "rule_share_enabled": false,
+  "rule_share_token": "",
   "web_username": "",
   "web_password": "",
   "test_target": "1.1.1.1:443"
@@ -146,6 +159,7 @@ Windows 上不需要 Docker，也不需要安装 Python：用 `pack-windows.sh` 
 - `auto_learn`：是否开启自动学习，默认 `true`。开启后，直连成功（443 端口需通过真实 TLS 握手）会追加直连规则；直连不可用会尝试默认代理并追加代理规则
 - `follow_default_proxy`：规则中的代理出口是否统一跟随默认代理出口，默认 `true`。开启后，所有指向代理节点的规则都改走 `final_outbound`，换默认代理时无需逐条修改；关闭后每条规则按自己的 `outbound` 选择节点。`PROXY` / `DIRECT` 是保留出口值，任何模式下分别表示默认代理出口和直连，`PROXY` 不能用作节点名。开启跟随时，加载或保存配置会把规则里指向具体代理节点的 `outbound` 归一化为 `PROXY`（指向直连节点的规则保持不变），保证存储值与实际生效出口一致；删除被规则引用的节点时，这些规则会自动改走默认代理出口，直连节点则改为 `DIRECT`
 - `auto_failover`：默认代理出口连不上时是否自动切换到其他节点，默认 `true`。控制台对应「全局设置 → 节点故障自动切换」复选框；关闭后连接失败只返回错误，不会改写 `final_outbound`。已经开始的探测也会在切换前重新检查该开关
+- `rule_share_enabled` / `rule_share_token`：是否开启规则共享，以及扩展拉取规则时使用的密码。开启后，扩展用 `http://<host>:8080/api/rule-share?password=<token>` 拉取直连 / 代理规则（见下文「共享分流规则」）。密码在 `config.json` 中是明文，请和节点凭据一样妥善保管；控制台里可以一键生成 48 位十六进制随机密码
 - `web_username` / `web_password`：都为空表示关闭控制台认证
 - `test_target`：连通性测试目标，支持 `host:port`、`host` 或完整 URL（如 `https://www.youtube.com/`）；**每行一个，最多 50 个**。HTTP(S) 目标会实际发起请求并返回状态码（TLS 探测不校验证书），其他端口只测 TCP
 
@@ -335,7 +349,7 @@ python3 tools/hunt/hunt.py scan --cidr 202.50.253.0/24 --port 19999 \
 
 | 变量 | 默认值 | 说明 |
 | ---- | ---- | ---- |
-| `DATA_DIR` | 程序目录下的 `data`（镜像内为 `/data`） | 数据目录（config.json、node_stats.json、hysteria / sing-box 日志） |
+| `DATA_DIR` | 程序目录下的 `data`（镜像内为 `/data`） | 数据目录（config.json、node_stats.json、traffic_stats.json、hysteria / sing-box 日志） |
 | `HYSTERIA_BIN` | 自动查找：`<程序目录>/bin/hysteria[.exe]` → `<程序目录>/hysteria[.exe]` → `PATH` 里的 `hysteria` | hysteria 客户端二进制路径 |
 | `SINGBOX_BIN` | 自动查找：`<程序目录>/bin/sing-box[.exe]` → `<程序目录>/sing-box[.exe]` → `PATH` 里的 `sing-box` | sing-box 客户端二进制路径 |
 | `TEST_TARGET` | 取配置 | 覆盖连通性测试目标；多个目标用换行分隔 |
@@ -348,9 +362,11 @@ python3 tools/hunt/hunt.py scan --cidr 202.50.253.0/24 --port 19999 \
 | `GET` | `/api/config` | 读取当前配置 |
 | `PUT` | `/api/config` | 保存并应用配置 |
 | `GET` | `/api/status` | 运行状态（含 `config_rev` 配置版本，`auto_rules` / `auto_proxy_rules` / `auto_direct_rules` 自动规则数） |
+| `GET` | `/api/traffic-stats` | 出站节点流量统计：`proxy` / `direct` 分别为代理、直连的总流量与最近均速，`series` 为最近 2 天的 1 分钟速度点（代理下载 / 上传、直连下载 / 上传），`nodes` 为各节点累计与最近速度 |
 | `POST` | `/api/test` | 连通性测试，body `{"outbound":"节点名"}` |
-| `POST` | `/api/speedtest` | 批量测速（连通性 + 下载速度），body `{"outbounds":["节点名"]}`；结果自动写入速度历史 |
+| `POST` | `/api/speedtest` | 批量测速（测试 `test_target` 的全部目标），body `{"outbounds":["节点名"]}`；结果自动写入速度历史 |
 | `POST` | `/api/speed-history` | 同步浏览器里的历史测速结果，供默认代理故障切换排序，body `{"results":{"节点名":{"ok":true,"kbps":123,"at":1700000000000}}}` |
+| `GET` | `/api/rule-share?password=…` | 给浏览器扩展拉取分流规则；独立密码鉴权，不要求控制台 Basic 认证，只返回 `direct` / `proxy` 两部分 |
 
 `POST /api/test` 会逐个测试 `test_target` 中的所有目标，并返回每个目标的结果：
 
@@ -366,6 +382,44 @@ python3 tools/hunt/hunt.py scan --cidr 202.50.253.0/24 --port 19999 \
 ```
 
 `ok` 表示是否所有目标都成功；每个目标的详情在 `results` 中。单目标时仍会额外返回 `http_status` 或 `error` 以兼容旧调用方。
+
+`POST /api/speedtest` 也会测试 `test_target` 的全部目标：每个节点的结果里 `targets` 是逐个目标的结果（`target` / `ok` / `latency_ms` / `status` / `error`），顶层的 `latency_ms`、`status` 对应第一个目标，`kbps` 来自第一个 HTTP(S) 目标的真实下载测速，`ok` 表示所有目标都通过。控制台的节点卡片只显示第一个目标的延迟，点右侧箭头（或鼠标悬停）可以查看全部目标的延迟。
+
+## 共享分流规则
+
+「全局设置 → 共享分流规则（Chrome 扩展）」里可以打开共享、生成密码，并直接复制扩展要配置的地址。扩展每秒 GET 一次即可：
+
+```text
+http://192.168.1.10:8080/api/rule-share?password=<共享密码>
+```
+
+- 只有 `rule_share_enabled=true` 且密码与 `rule_share_token` 完全一致时才返回数据；密码错误返回 `401`，未开启返回 `403`，同一来源一分钟内错误达到 30 次后返回 `429`
+- 该接口**不要求控制台 Basic 认证**，密码就是唯一凭据；控制台账号密码仍然只保护管理页面
+- 也支持 `Authorization: Bearer <密码>` 或请求头 `X-Share-Token: <密码>`，避免把密码放在 URL 里
+- 支持 CORS，扩展在 content script 里也能直接 `fetch`
+
+返回示例（只有 `direct` / `proxy` 两部分）：
+
+```json
+{
+  "direct": [
+    { "type": "domain-suffix", "value": "localhost" },
+    { "type": "ip-cidr", "value": "127.0.0.1/32" },
+    { "type": "domain", "value": "direct.test" }
+  ],
+  "proxy": [
+    { "type": "domain-suffix", "value": "example.com" },
+    { "type": "ip-cidr", "value": "8.8.8.0/24" }
+  ]
+}
+```
+
+- `type` 与分流规则一致：`domain`（精确域名）、`domain-suffix`（域名后缀）、`domain-keyword`（包含关键字）、`ip-cidr`
+- `direct` 包含**绕过代理列表**（始终直连）与出口解析为直连节点的启用规则；`proxy` 包含其余启用规则。停用规则不会下发
+- 同一匹配项只出现一次；绕过列表和直连规则优先，若与代理规则重复会保留在 `direct`
+- 建议扩展先匹配 `direct` 再匹配 `proxy`；两部分之间不要出现重叠的匹配项，否则实际效果取决于扩展的匹配顺序
+- 没有命中任何匹配项时，后端兜底直连，扩展也应默认直连
+- 扩展带上 `If-None-Match`（值为上次响应的 `ETag`）时，规则未变化会得到 `304 Not Modified`，每秒轮询也不会重复传输规则体
 
 ## 故障排查
 
@@ -416,12 +470,13 @@ extra_hosts:
 ├── README-Windows.md  # Windows 包内的使用说明
 ├── hysteria-bin       # 容器用 hysteria v1.3.5 客户端（Linux，已 gitignore）
 ├── singbox-bin        # 容器用 sing-box v1.14.4 客户端（Linux，已 gitignore）
-└── data/              # 运行时数据（config.json、node_stats.json、backups/、hysteria / sing-box 日志）
+└── data/              # 运行时数据（config.json、node_stats.json、traffic_stats.json、backups/、hysteria / sing-box 日志）
 ```
 
 ## 说明
 
 - `data/hysteria/*.json` 与 `*.log` 由程序自动生成，请勿手工修改；旧版本遗留的 `*.yaml` 不会被使用，可安全删除。
 - `data/singbox/*.json` 与 `*.log` 由程序根据节点配置自动生成，修改节点后会自动重建。
+- `data/traffic_stats.json` 保存代理 / 直连的累计流量、最近 2 天的 1 分钟速度桶和各节点累计；进程运行期间每 30 秒落盘一次，退出时也会保存。删除该文件只会清空流量统计，不影响节点和规则。页面顶部的代理、直连总流量与折线图互不混合，节点卡片显示的是实际经过该节点的近 5 分钟平均速度。
 - `data/backups/config-*.json` 是节点变更前的自动备份，`config-*-manual.json` 是「节点恢复」里手动点的备份；它们和 `config.json` 一样含明文凭据，请一并妥善保管。程序只自动清理自己生成的备份，保留最近 30 份。
-- 代理入口无鉴权，请勿直接暴露到公网；控制台认证只保护管理界面，不保护代理端口。
+- 代理入口无鉴权，请勿直接暴露到公网；控制台认证只保护管理界面，不保护代理端口。规则共享接口用独立密码鉴权，地址里的密码等同于读取规则的凭据，泄露后请立即在控制台重新生成。
