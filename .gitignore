@@ -5,3 +5,5 @@ hysteria-bin
 singbox-bin
 dist/
 .DS_Store
+bin/
+runtime/
