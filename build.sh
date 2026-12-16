@@ -9,7 +9,7 @@
 #    3. 用刚构建的镜像启动新容器
 #
 #  可选参数（可同时使用，执行顺序：构建/启动 → 清理 → 打包）：
-#    -c, --clean          删除历史版本生成的 proxy-console 镜像
+#    -c, --clean          删除历史版本生成的 proxy-console 标签
 #                         （保留 latest、本次日期标签和运行中容器所用的镜像）
 #    -p, --pack [架构]    运行 ./pack-windows.sh 生成 Windows 发行包
 #                         架构可写 amd64（默认）/ x64 / x86_64 / arm64
@@ -37,7 +37,7 @@ usage() {
   cat <<'USAGE'
 用法: ./build.sh [选项]
 
-  -c, --clean          删除历史版本生成的镜像
+  -c, --clean          删除历史版本生成的镜像标签
                        （保留 proxy-console:latest、本次日期标签和运行中容器所用的镜像）
   -p, --pack [架构]    运行 ./pack-windows.sh 生成 Windows 发行包
                        架构：amd64（默认，也可写 x64 / x86_64）或 arm64
@@ -100,33 +100,48 @@ step "启动新容器"
 docker compose up -d --no-build
 
 if [[ "$CLEAN_IMAGES" == "1" ]]; then
-  # 历史镜像都带日期标签，不会变成 <none>；这里只删 proxy-console 仓库下的旧标签，
-  # 保留 latest、本次日期标签和正在运行容器所用的镜像，避免删掉正在使用的镜像。
-  step "删除历史版本镜像（保留 latest 与 ${IMAGE_TAG}）"
+  # 历史标签可能和 latest/本次标签指向同一个 IMAGE ID（例如构建缓存命中，或旧标签
+  # 曾被重新打到同一镜像上）。因此必须按“标签”删除，不能按 IMAGE ID 判断，否则旧标签
+  # 会因为 ID 相同而被误保留。
+  step "删除历史版本标签（保留 latest 与 ${IMAGE_TAG}）"
 
-  keep="$(docker images --format '{{.ID}}' proxy-console:latest 2>/dev/null || true)"
-  keep+=$'\n'"$(docker images --format '{{.ID}}' "proxy-console:${IMAGE_TAG}" 2>/dev/null || true)"
+  keep_tags=$'\n'"proxy-console:latest"$'\n'"proxy-console:${IMAGE_TAG}"$'\n'
+  keep_ids=""
+  for ref in proxy-console:latest "proxy-console:${IMAGE_TAG}"; do
+    id="$(docker images --format '{{.ID}}' "$ref" 2>/dev/null || true)"
+    [[ -n "$id" ]] && keep_ids+=$'\n'"$id"
+  done
+
+  # 正常情况下容器就是用 latest 启动的；如果容器仍在用别的旧镜像，至少保留它的标签，
+  # 避免正在使用的镜像变成 <none>。若该镜像 ID 已被 latest/本次标签覆盖，则不额外保留。
+  container_id=""
   cid="$(docker container inspect proxy-console --format '{{.Image}}' 2>/dev/null || true)"
   if [[ -n "$cid" ]]; then
-    keep+=$'\n'"$(printf '%s\n' "${cid#sha256:}" | cut -c1-12)"
+    cid="${cid#sha256:}"
+    cid="${cid:0:12}"
+    if [[ $'\n'"$keep_ids"$'\n' != *$'\n'"$cid"$'\n'* ]]; then
+      container_id="$cid"
+    fi
   fi
 
   removed=0
   while read -r repo tag id; do
     [[ -n "$id" ]] || continue
-    if [[ $'\n'"$keep"$'\n' == *$'\n'"$id"$'\n'* ]]; then
-      echo "    保留 ${repo}:${tag} (${id})"
+    ref="${repo}:${tag}"
+    if [[ $keep_tags == *$'\n'"$ref"$'\n'* ]] \
+       || { [[ -n "$container_id" ]] && [[ "$id" == "$container_id" ]]; }; then
+      echo "    保留 ${ref} (${id})"
       continue
     fi
-    echo "    删除 ${repo}:${tag} (${id})"
-    if docker rmi "$id" >/dev/null 2>&1; then
+    echo "    删除 ${ref} (${id})"
+    if docker rmi "$ref" >/dev/null 2>&1; then
       removed=$((removed + 1))
     else
-      echo "    [warn] 删除失败（镜像可能仍被其他容器占用）：${repo}:${tag}" >&2
+      echo "    [warn] 删除失败（镜像可能仍被其他容器占用）：${ref}" >&2
     fi
   done < <(docker images --format '{{.Repository}} {{.Tag}} {{.ID}}' proxy-console 2>/dev/null || true)
 
-  echo "    已删除 ${removed} 个历史镜像；如需回收未使用层可再执行 docker image prune"
+  echo "    已删除 ${removed} 个历史标签；如需回收未使用层可再执行 docker image prune"
 fi
 
 if [[ "$PACK" == "1" ]]; then

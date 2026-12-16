@@ -21,6 +21,8 @@ services:
     environment:
       # 节点里填 127.0.0.1/localhost 时，容器内改连宿主机
       HOST_ALIAS: host.docker.internal
+      # 每日/每周/每月流量上限和统计按这个时区切周期；默认北京时间
+      TZ: ${TZ:-Asia/Shanghai}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

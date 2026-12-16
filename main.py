@@ -7,10 +7,11 @@ Proxy Console 后端
   · 配置持久化到 DATA_DIR/config.json
 仅依赖 Python 3.9+ 标准库。
 """
-import asyncio, base64, datetime, hashlib, ipaddress, json, os, re, secrets, shutil, signal, socket, ssl, struct, subprocess, sys, time
+import asyncio, base64, datetime, hashlib, ipaddress, json, os, re, secrets, shutil, signal, smtplib, socket, ssl, struct, subprocess, sys, time
 import urllib.request
+from email.message import EmailMessage
 from collections import deque
-from urllib.parse import urlparse, quote, unquote, parse_qs
+from urllib.parse import urlparse, urljoin, quote, unquote, parse_qs
 from singbox_support import parse_node_config, build_config as build_singbox_config, to_share_link
 
 IS_WINDOWS  = os.name == "nt"
@@ -22,6 +23,8 @@ CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 NODE_STATS_PATH = os.path.join(DATA_DIR, "node_stats.json")
 # 出站节点流量统计：代理 / 直连累计、节点近期均速、最近 2 天 1 分钟速度序列都在这个文件里。
 TRAFFIC_STATS_PATH = os.path.join(DATA_DIR, "traffic_stats.json")
+# 页面通知 / 告警（自定义节点不可用、流量上限等）。
+NOTIFICATIONS_PATH = os.path.join(DATA_DIR, "notifications.json")
 # 节点恢复用的配置备份。每次节点列表发生变化前，先把旧配置原样存一份；
 # 文件名带时间戳，最多保留 MAX_NODE_BACKUPS 份，旧的自动清理。
 BACKUP_DIR = os.path.join(DATA_DIR, "backups")
@@ -61,6 +64,53 @@ DEMOTE_AFTER_TLS_FAILURES = 1
 # 避免每条连接都多开一次握手；TTL 过期后会重新探测，防止线路后来被墙仍一直走直连。
 AUTO_DIRECT_VERIFY_TTL = 300
 AUTO_DIRECT_VERIFIED = {}
+# 扩展在拉取共享规则时会带上它当前「直连失败、正在走代理」的域名。
+# 浏览器侧已经确认直连失败，后端一次直连探测成功不能推翻这个结论，
+# 否则会把域名重新学成直连并强制浏览器直连，页面只能加载出框架。
+# 记录只在内存里保留一段时间，扩展每分钟会重新上报。
+CLIENT_DIRECT_FAILURES = {}             # host -> 过期时间(monotonic)
+CLIENT_DIRECT_FAILURE_TTL = 900.0
+CLIENT_PROXY_HOSTS_HEADER = "x-client-proxy-hosts"
+MAX_CLIENT_REPORTED_HOSTS = 200
+# 已经多次直连成功的自动直连规则，不因为浏览器一次直连失败报告就降级。
+# 真正被墙时后端使用前的 TLS 复核仍会把它降级，不会被这条保护卡死。
+DIRECT_CLIENT_PIN_SUCCESSES = 3
+DIRECT_CLIENT_PIN_SUCCESS_RATIO = 0.8
+# 本机断网验证：直连探测 baidu，只有确认本机还能上网时才把站点失败当成
+# “站点直连不可用”，避免网络抖动/断网时把大量域名误学成代理。
+CONNECTIVITY_PROBE_HOST = "www.baidu.com"
+CONNECTIVITY_PROBE_PORTS = (443, 80)
+CONNECTIVITY_PROBE_TIMEOUT = 2.5
+CONNECTIVITY_CACHE_TTL = 5.0
+CONNECTIVITY_FAILURE_CHECK_MAX_AGE = 1.0
+CONNECTIVITY_MIN_PROBE_INTERVAL = 1.0
+DIRECT_CONNECTIVITY = {"checked": False, "ok": False, "at": -1e9, "down_since": 0.0}
+DIRECT_CONNECTIVITY_LOCK = asyncio.Lock()
+# 自动规则自检：恢复被“浏览器直连失败”误降级、但直连其实可用的规则。
+AUTO_SELF_CHECK_REMARK = "自检恢复：直连复测成功，已改回直连分流"
+# 手动「自动检测」：按真实 TLS 探测结果校正自动规则的直连 / 代理归属。
+AUTO_DETECT_REMARK_DIRECT = "自动检测：直连复测通过，已改为直连分流"
+AUTO_DETECT_REMARK_PROXY = "自动检测：直连不可用，已改为代理分流"
+AUTO_DETECT_TIMEOUT = 4.0
+AUTO_DETECT_CONCURRENCY = 8
+# 直连要连续通过多次完整 HTTPS 请求才算可用（防止“偶尔能连上”的假阳性）；
+# 代理只需一次成功即可作为可用出口，但同样要求拿到完整 HTTP 响应。
+AUTO_DETECT_DIRECT_ATTEMPTS = 3
+AUTO_DETECT_PROXY_ATTEMPTS = 2
+AUTO_DETECT_ATTEMPT_DELAY = 0.25
+AUTO_DETECT_LIST_LIMIT = 8
+AUTO_DETECT_MESSAGE_LIMIT = 1950
+AUTO_DETECT_RUNNING = False
+AUTO_DETECT_SUMMARY = None
+AUTO_DETECT_TASK = None
+# 通知撤回：记录自动检测改过的规则字段，撤回时只恢复这些字段。
+AUTO_RULE_UNDO_FIELDS = (
+    "outbound", "kind", "remark", "fail_count", "demoted_at",
+    "self_check_at", "last_check_result", "last_check_from",
+    "last_check_at", "manual",
+)
+# 判断规则是否仍是“那次检测之后”的状态，避免撤回覆盖用户后来的修改。
+AUTO_RULE_UNDO_MATCH_FIELDS = ("outbound", "kind", "manual")
 # 默认代理故障切换：默认出口连不上时，按历史测速速度从快到慢挑候选节点，
 # 逐个做一次真实 HTTP(S) 探测，第一个能通的直接设为新的默认代理。
 FAILOVER_TEST_TARGET = "https://www.gstatic.com/generate_204"
@@ -102,6 +152,15 @@ DEFAULT_CONFIG = {
     # 分流规则共享：扩展用 http://<host>:<port>/api/rule-share?password=... 拉取。
     "rule_share_enabled": False,
     "rule_share_token": "",
+    # 邮件通知（SMTP）：默认关闭；开启后警告会同时写入页面通知和邮箱。
+    "notify_email_enabled": False,
+    "smtp_host": "",
+    "smtp_port": 587,
+    "smtp_tls": True,
+    "smtp_user": "",
+    "smtp_password": "",
+    "notify_email_from": "",
+    "notify_email_to": "",
     "test_target": DEFAULT_TEST_TARGET,
 }
 
@@ -200,37 +259,35 @@ def is_direct_node(ob):
     return (ob.get("type") or "direct") == "direct"
 
 
+QUOTA_PERIODS = ("day", "week", "month", "forever")
+DEFAULT_QUOTA_PERIOD = "month"
+
+
+def normalize_node_quota(ob):
+    """补齐节点的流量上限设置，容忍旧配置缺字段。"""
+    try:
+        limit = float(ob.get("quota_mb", -1))
+    except (TypeError, ValueError):
+        limit = -1
+    if limit < 0:
+        limit = -1
+    ob["quota_mb"] = limit
+    if ob.get("quota_period") not in QUOTA_PERIODS:
+        ob["quota_period"] = DEFAULT_QUOTA_PERIOD
+    ob["quota_up"] = bool(ob.get("quota_up", True))
+    ob["quota_down"] = bool(ob.get("quota_down", True))
+    ob["auto_switch"] = bool(ob.get("auto_switch", True))
+    return ob
+
+
 def normalize_rule_outbounds(cfg):
-    """把 follow_default_proxy=true 时冗余的具名代理出口归一化为 PROXY。
+    """保留规则里的具名出口，不再强制改写成 PROXY。
 
-    旧版本会把规则的 outbound 写成当时默认代理的具体节点名；开启跟随后这些
-    名字在运行时会被 resolve_rule_outbound 统一解析为默认代理出口，只有
-    PROXY 别名才是唯一表示。返回被改写的规则数量。
-
-    - PROXY / DIRECT 保留值原样保留；
-    - 指向直连节点的规则保持直连，避免把「指定某个直连节点」改成代理；
-    - 指向不存在节点的悬空出口也归一化为 PROXY：跟随模式下解析结果本来就是
-      默认代理出口，这样配置校验和运行行为才一致。
+    现在规则支持「默认代理出口（PROXY）」和任意自定义节点；旧版本曾把具名
+    代理节点归一化成 PROXY，会让用户无法固定到某个节点。这里只做兼容占位，
+    返回 0 表示不再改写任何规则。
     """
-    if cfg.get("follow_default_proxy", True) is not True:
-        return 0
-    direct_names = set()
-    for ob in cfg.get("outbounds") or []:
-        if isinstance(ob, dict) and is_direct_node(ob):
-            name = str(ob.get("name") or "").strip()
-            if name:
-                direct_names.add(name)
-    changed = 0
-    for r in cfg.get("rules") or []:
-        if not isinstance(r, dict):
-            continue
-        name = str(r.get("outbound") or "").strip()
-        if name.upper() in (PROXY_ALIAS, DIRECT_ALIAS) or name in direct_names:
-            continue
-        if r.get("outbound") != PROXY_ALIAS:
-            r["outbound"] = PROXY_ALIAS
-            changed += 1
-    return changed
+    return 0
 
 
 def _valid_node_timestamp(value):
@@ -275,6 +332,9 @@ def load_config():
             if not isinstance(cfg.get("rule_share_token"), str):
                 cfg["rule_share_token"] = ""
             cfg["rule_share_token"] = cfg["rule_share_token"].strip()
+            for ob in cfg.get("outbounds") or []:
+                if isinstance(ob, dict):
+                    normalize_node_quota(ob)
             ensure_node_timestamps(cfg, cfg_mtime)
             for r in cfg.get("rules") or []:
                 if not isinstance(r, dict) or not r.get("auto"):
@@ -288,17 +348,25 @@ def load_config():
                 if not isinstance(r.get("created_at"), (int, float)):
                     r["created_at"] = 0
             changed = normalize_rule_outbounds(cfg)
-            if changed:
+            metadata_fixed = normalize_auto_rule_metadata(cfg)
+            if changed or metadata_fixed:
                 try:
                     save_config(cfg)
-                    print(f"[config] 已把 {changed} 条规则的出口归一化为 "
-                          f"{PROXY_ALIAS}（follow_default_proxy=true）", flush=True)
+                    if changed:
+                        print(f"[config] 已把 {changed} 条规则的出口归一化为 "
+                              f"{PROXY_ALIAS}（follow_default_proxy=true）", flush=True)
+                    if metadata_fixed:
+                        print(f"[config] 自检修正 {metadata_fixed} 条自动规则的 kind，"
+                              f"使其与实际出口一致", flush=True)
                 except Exception as e:
                     print(f"[config] 规则出口归一化后写入配置失败: {e}", flush=True)
             return cfg
         except Exception as e:
             print(f"[warn] 配置损坏，回退默认值: {e}", flush=True)
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    for ob in cfg.get("outbounds") or []:
+        if isinstance(ob, dict):
+            normalize_node_quota(ob)
     ensure_node_timestamps(cfg, time.time())
     return cfg
 
@@ -986,28 +1054,20 @@ def resolve_rule_outbound(value):
 
     - `PROXY` 是保留值，始终解析为当前的默认代理出口；
     - `DIRECT` 是保留值，始终解析为当前配置的直连节点；
-    - 开启 follow_default_proxy 时，规则里指向任意代理节点的出口也统一
-      解析为默认代理出口，这样换默认代理时所有代理规则一起生效；
-    - 规则明确指向直连节点时保持直连。
-
-    默认代理出口缺失或为 DIRECT 时回退到直连。
+    - 其他名称一律按自定义节点处理，固定使用该节点，不再受
+      follow_default_proxy 影响；节点已被删除时返回 None。
     """
     name = str(value or "").strip()
     if name.upper() == PROXY_ALIAS:
         return default_proxy_outbound() or find_direct_outbound()
     if name.upper() == DIRECT_ALIAS:
         return find_direct_outbound()
-    ob = find_outbound(name)
-    if ob is None:
-        # 跟随模式下，规则里指向的节点被删除/改名时，不要让规则失效，
-        # 直接改走当前的默认代理出口。
-        if C.get("follow_default_proxy", True):
-            return default_proxy_outbound() or find_direct_outbound()
-        return None
-    if (ob.get("type") or "direct") != "direct" \
-            and C.get("follow_default_proxy", True):
-        return default_proxy_outbound() or find_direct_outbound()
-    return ob
+    return find_outbound(name)
+
+
+def is_default_proxy_rule(rule):
+    """规则的出口是否为「默认代理出口」（PROXY 别名）。"""
+    return str((rule or {}).get("outbound") or "").strip().upper() == PROXY_ALIAS
 
 
 def select_outbound(host):
@@ -1023,8 +1083,9 @@ def select_outbound(host):
             continue
         if rule_match(r, host):
             ob = resolve_rule_outbound(r.get("outbound"))
-            if ob:
-                return ob, {"reason": "rule", "rule": r}
+            return ob, {"reason": "rule", "rule": r,
+                        "follow_default": is_default_proxy_rule(r),
+                        "requested": str(r.get("outbound") or "").strip()}
     return find_direct_outbound(), {"reason": "fallback"}
 
 
@@ -1084,6 +1145,14 @@ def build_rule_share_payload():
                 continue
         ob = resolve_rule_outbound(r.get("outbound"))
         if ob is None:
+            continue
+        if r.get("auto") and is_direct_node(ob) and not _auto_direct_is_protected(r):
+            # 自动学到的直连规则只作为后端自己的直连缓存，不下发给客户端。
+            # 扩展拿到 direct 后会停用自己的「直连失败自动代理」，而后端的一次
+            # TLS 探测成功不代表浏览器实际网络（DNS / IPv6 / 线路抖动）也能直连；
+            # 下发这种规则会让浏览器被永久强制直连，页面图片/正文全部失败。
+            # 例外：已经多次直连成功、用户手动改回直连或自检恢复的规则，
+            # 有足够证据下发为 direct，让扩展同步清理自己学到的代理列表。
             continue
         add(direct if is_direct_node(ob) else proxy, {"type": rtype, "value": value})
 
@@ -1149,6 +1218,13 @@ async def learn_route(host, outbound=PROXY_ALIAS, kind="proxy"):
     h = normalize_host(host)
     if not h or match_bypass(h):
         return False
+    reported_direct_failure = False
+    if kind == "direct" and client_reports_direct_failure(h):
+        # 浏览器已经报告这个域名直连失败并改走代理。即使后端探测能直连，
+        # 也不能再学成直连，否则共享给扩展后又会强制浏览器直连。
+        reported_direct_failure = True
+        kind = "proxy"
+        outbound = PROXY_ALIAS
     async with LEARN_LOCK:
         # 并发的同域名请求可能已经加过规则
         for r in C.get("rules", []):
@@ -1170,31 +1246,117 @@ async def learn_route(host, outbound=PROXY_ALIAS, kind="proxy"):
         if kind == "direct":
             print(f"[learn] {h} 直连成功，已添加直连规则 {rule['type']} {rule['value']}",
                   flush=True)
+        elif reported_direct_failure:
+            print(f"[learn] {h} 浏览器已报告直连失败，已添加代理规则 "
+                  f"{rule['type']} {rule['value']} -> 默认代理出口", flush=True)
         else:
             print(f"[learn] {h} 直连不可用，已添加规则 {rule['type']} {rule['value']} "
                   f"-> 默认代理出口 {outbound}", flush=True)
         return rule
 
 
-async def _direct_tls_ok(ob, target, timeout=5.0):
-    """用一次真实 TLS 握手验证「直连」这条路是否真的可用。
+def _http_response_signature(head, body, host):
+    """把一次 HTTPS GET 响应转成可用于比较的摘要；格式异常返回 None。"""
+    try:
+        lines = head.split(b"\r\n")
+        m = re.match(rb"HTTP/\d(?:\.\d)?\s+(\d{3})\b", lines[0].strip())
+        if not m:
+            return None
+        status = int(m.group(1))
+        headers = {}
+        for line in lines[1:]:
+            if b":" not in line:
+                continue
+            k, v = line.split(b":", 1)
+            headers[k.strip().lower().decode("latin-1", "replace")] = (
+                v.strip().decode("latin-1", "replace"))
+        location = headers.get("location", "")
+        if location:
+            try:
+                u = urlparse(location)
+                if not u.scheme:
+                    u = urlparse(urljoin(f"https://{host}/", location))
+                location = (f"{u.scheme.lower()}://{(u.hostname or '').lower()}"
+                            f"{u.path or '/'}")
+            except Exception:
+                pass
+        ctype = (headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        return {
+            "status": status,
+            "location": location,
+            "content_type": ctype,
+            "body_len": len(body),
+        }
+    except Exception:
+        return None
 
-    很多被墙域名 TCP 能连上（SYN 放行），但带 SNI 的 ClientHello 会被直接重置。
-    只凭 TCP 连接成功就学习「直连规则」，会把这类域名永久记成直连，
-    浏览器随后在 TLS 阶段被重置，页面图片/接口全部失败。
+
+def _response_signature_matches(a, b, check_body=True):
+    """两次 HTTPS 响应是否看起来来自同一个站点（用于和代理结果对照）。"""
+    if not a or not b:
+        return False
+    if a.get("status") != b.get("status"):
+        return False
+    if (a.get("location") or "") != (b.get("location") or ""):
+        return False
+    if (a.get("content_type") or "") != (b.get("content_type") or ""):
+        return False
+    if check_body:
+        la = int(a.get("body_len") or 0)
+        lb = int(b.get("body_len") or 0)
+        # 一边返回很小的拦截/门户页，另一边是正常大页面，说明直连不可用。
+        if max(la, lb) >= 4096 and min(la, lb) < max(la, lb) * 0.25:
+            return False
+    return True
+
+
+def _probe_response_usable(sig):
+    return bool(sig) and int(sig.get("status") or 0) < 500
+
+
+async def _https_fetch_signature(ob, host, timeout=5.0, label="检测"):
+    """通过指定出口做一次完整的 HTTPS GET（校验证书），返回响应摘要。
+
+    只做 TLS 握手不够：有的线路握手能成功，但后续 HTTP 请求会被重置；
+    还有的会被导向拦截页 / 地区门户页。这里读取真实 HTTP 响应，供后续
+    与代理出口的响应做对照。
     """
-    if not ob or (ob.get("type") or "direct") != "direct":
-        return True
     conn = None
     try:
-        conn = await _open_https_tunnel(ob, target, 443, timeout)
-        return True
+        conn = await _open_https_tunnel(ob, host, 443, timeout, verify=True)
+        host_header = f"[{host}]" if ":" in host and _is_ip(host) else host
+        req = (
+            "GET / HTTP/1.1\r\n"
+            f"Host: {host_header}\r\n"
+            "User-Agent: Mozilla/5.0 (compatible; ProxyConsole-Detect/1.0)\r\n"
+            "Accept: */*\r\n"
+            "Connection: close\r\n\r\n"
+        )
+        await conn.write(req.encode("ascii"))
+        head, body = await conn.read_headers(limit=65536)
+        sig = _http_response_signature(head, body, host)
+        if sig is None:
+            raise ConnectionError("HTTP 响应格式异常")
+        return sig
     except Exception as e:
-        print(f"[learn] {target}:443 直连 TLS 探测失败: {type(e).__name__}: {e}", flush=True)
-        return False
+        print(f"[detect] {label} {host}:443 HTTPS 请求失败: "
+              f"{type(e).__name__}: {e}", flush=True)
+        return None
     finally:
         if conn is not None:
             await conn.close()
+
+
+async def _direct_tls_ok(ob, target, timeout=5.0):
+    """验证「直连」这条路是否真的可用。
+
+    先用带 SNI、校验证书的 TLS 握手排除 TCP 能连但 TLS 被重置 / 证书被劫持；
+    再真正发送一次 HTTPS GET 并读回 HTTP 响应，排除握手后请求被拦截的情况。
+    """
+    if not ob or (ob.get("type") or "direct") != "direct":
+        return True
+    sig = await _https_fetch_signature(ob, target, timeout, label="直连")
+    return _probe_response_usable(sig)
 
 
 def is_auto_direct_rule(rule):
@@ -1224,6 +1386,729 @@ def mark_auto_direct_verified(rule):
 
 def forget_auto_direct_verified(rule):
     AUTO_DIRECT_VERIFIED.pop(_auto_direct_key(rule), None)
+
+
+def rule_outbound_is_direct(cfg, rule):
+    """按配置里的出口判断一条规则最终是否直连（不依赖运行中的全局 C）。"""
+    name = str((rule or {}).get("outbound") or "").strip()
+    if name.upper() == DIRECT_ALIAS:
+        return True
+    if name.upper() == PROXY_ALIAS:
+        return False
+    for ob in (cfg or {}).get("outbounds") or []:
+        if isinstance(ob, dict) and ob.get("name") == name:
+            return is_direct_node(ob)
+    return False
+
+
+def normalize_auto_rule_metadata(cfg):
+    """自检自动规则的基础字段，保证 kind 与 outbound 始终一致。
+
+    用户在控制台把自动规则的出口改成直连/代理后，旧版本只更新 outbound，
+    可能出现 kind 与实际出口不一致。这里统一按出口推导 kind，返回修正数量。
+    """
+    fixed = 0
+    for r in (cfg or {}).get("rules") or []:
+        if not isinstance(r, dict) or not r.get("auto"):
+            continue
+        expected = "direct" if rule_outbound_is_direct(cfg, r) else "proxy"
+        if r.get("kind") != expected:
+            r["kind"] = expected
+            fixed += 1
+        if not isinstance(r.get("fail_count"), int):
+            r["fail_count"] = 0
+        if not isinstance(r.get("success_count"), int):
+            r["success_count"] = 0
+        if not isinstance(r.get("created_at"), (int, float)):
+            r["created_at"] = 0
+    return fixed
+
+
+def _auto_direct_is_stable(rule):
+    """这条自动直连规则是否有足够多的成功记录，不应被单次浏览器报告推翻。"""
+    success = int((rule or {}).get("success_count") or 0)
+    fail = int((rule or {}).get("fail_count") or 0)
+    if success < DIRECT_CLIENT_PIN_SUCCESSES:
+        return False
+    total = success + fail
+    return total > 0 and (success / total) >= DIRECT_CLIENT_PIN_SUCCESS_RATIO
+
+
+def _auto_direct_is_protected(rule):
+    """自动直连规则是否应忽略浏览器单次直连失败报告。"""
+    if (rule or {}).get("manual"):
+        return True
+    if _auto_direct_is_stable(rule):
+        return True
+    # 用户把曾经自动降级的规则手动改回直连（控制台编辑会保留 demoted_at）
+    if (rule or {}).get("demoted_at") and (rule or {}).get("kind") == "direct":
+        return True
+    remark = str((rule or {}).get("remark") or "")
+    return (remark.startswith("自检恢复") or remark.startswith("自动检测")
+            or "手动修正" in remark)
+
+
+async def _probe_direct_connectivity(timeout=CONNECTIVITY_PROBE_TIMEOUT):
+    """绕过代理直接连接 baidu，判断本机当前是否有网。"""
+    for port in CONNECTIVITY_PROBE_PORTS:
+        writer = None
+        try:
+            _reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(CONNECTIVITY_PROBE_HOST, port),
+                timeout,
+            )
+            return True
+        except Exception:
+            continue
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+    return False
+
+
+async def direct_internet_ok(force=False, timeout=CONNECTIVITY_PROBE_TIMEOUT,
+                             max_age=CONNECTIVITY_CACHE_TTL):
+    """直连 baidu 断网验证，结果短暂缓存，避免每条失败连接都多探测一次。"""
+    now = time.monotonic()
+    if (not force and DIRECT_CONNECTIVITY.get("checked")
+            and now - DIRECT_CONNECTIVITY.get("at", -1e9) < max_age):
+        return bool(DIRECT_CONNECTIVITY.get("ok"))
+    async with DIRECT_CONNECTIVITY_LOCK:
+        now = time.monotonic()
+        was_checked = bool(DIRECT_CONNECTIVITY.get("checked"))
+        last_at = DIRECT_CONNECTIVITY.get("at", -1e9)
+        if was_checked:
+            age = now - last_at
+            # 无论是否 force，直连探测最多每秒一次，避免断网时无限重试
+            if age < CONNECTIVITY_MIN_PROBE_INTERVAL:
+                return bool(DIRECT_CONNECTIVITY.get("ok"))
+            if not force and age < max_age:
+                return bool(DIRECT_CONNECTIVITY.get("ok"))
+        previous = DIRECT_CONNECTIVITY.get("ok")
+        ok = await _probe_direct_connectivity(timeout=timeout)
+        DIRECT_CONNECTIVITY.update({"checked": True, "ok": ok, "at": time.monotonic()})
+        if not ok and (not was_checked or previous is not False):
+            if not DIRECT_CONNECTIVITY.get("down_since"):
+                DIRECT_CONNECTIVITY["down_since"] = time.time()
+            print(f"[net] 直连 {CONNECTIVITY_PROBE_HOST} 失败，判定本机当前断网，"
+                  f"暂不自动学习代理", flush=True)
+            add_notification(
+                "warning", "network_down",
+                f"本机网络中断：直连 {CONNECTIVITY_PROBE_HOST} 失败",
+                f"直连探测 {CONNECTIVITY_PROBE_HOST}（端口 "
+                f"{'/'.join(str(p) for p in CONNECTIVITY_PROBE_PORTS)}）失败，"
+                f"判定本机当前断网；代理流量已暂停转发，网络恢复后会自动继续。",
+                dedupe_key="network-down", cooldown=30,
+            )
+        elif ok and was_checked and previous is False:
+            down_since = float(DIRECT_CONNECTIVITY.get("down_since") or 0)
+            elapsed = max(0.0, time.time() - down_since) if down_since else 0.0
+            DIRECT_CONNECTIVITY["down_since"] = 0.0
+            duration = f"（断网约 {fmt_uptime(elapsed)}）" if elapsed >= 1 else ""
+            print(f"[net] 直连 {CONNECTIVITY_PROBE_HOST} 恢复，继续允许自动学习", flush=True)
+            add_notification(
+                "info", "network_up",
+                "本机网络已恢复",
+                f"直连探测 {CONNECTIVITY_PROBE_HOST} 恢复{duration}，"
+                f"代理流量自动继续转发。",
+                dedupe_key="network-up", cooldown=30,
+            )
+        return ok
+
+
+async def proxy_traffic_should_drop():
+    """本机断网期间丢弃所有代理流量；恢复前每秒最多复核一次直连状态。"""
+    if not (DIRECT_CONNECTIVITY.get("checked") and not DIRECT_CONNECTIVITY.get("ok")):
+        return False
+    return not await direct_internet_ok(max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE)
+
+
+def _parse_client_proxy_hosts(headers):
+    """解析扩展上报的「浏览器直连失败」域名（逗号分隔，去重限长）。"""
+    raw = (headers or {}).get(CLIENT_PROXY_HOSTS_HEADER) or ""
+    if not raw:
+        return []
+    hosts, seen = [], set()
+    for item in raw.split(","):
+        h = normalize_host(item)
+        if not h or h in seen or len(h) > 253:
+            continue
+        if any(ch in h for ch in " \t\r\n"):
+            continue
+        seen.add(h)
+        hosts.append(h)
+        if len(hosts) >= MAX_CLIENT_REPORTED_HOSTS:
+            break
+    return hosts
+
+
+def _prune_client_direct_failures(now=None):
+    now = time.monotonic() if now is None else now
+    for h, until in list(CLIENT_DIRECT_FAILURES.items()):
+        if until <= now:
+            CLIENT_DIRECT_FAILURES.pop(h, None)
+
+
+def client_reports_direct_failure(host):
+    """浏览器是否已报告该域名（或它的父域名）直连失败。"""
+    h = normalize_host(host)
+    if not h:
+        return False
+    _prune_client_direct_failures()
+    return any(h == reported or h.endswith("." + reported)
+               for reported in CLIENT_DIRECT_FAILURES)
+
+
+def _demote_auto_direct_rule(rule, remark):
+    if not is_auto_direct_rule(rule):
+        return False
+    rule["outbound"] = PROXY_ALIAS
+    rule["kind"] = "proxy"
+    rule["fail_count"] = 0
+    rule["demoted_at"] = time.time()
+    rule["remark"] = remark
+    forget_auto_direct_verified(rule)
+    return True
+
+
+def record_client_direct_failures(hosts):
+    """登记浏览器报告的直连失败域名，并降级已经误学成直连的自动规则。"""
+    if not hosts:
+        return []
+    now = time.monotonic()
+    for h in hosts:
+        CLIENT_DIRECT_FAILURES[h] = now + CLIENT_DIRECT_FAILURE_TTL
+    changed = []
+    for rule in C.get("rules", []):
+        if not is_auto_direct_rule(rule):
+            continue
+        if not any(rule_match(rule, h) for h in hosts):
+            continue
+        if _auto_direct_is_protected(rule):
+            # 已经成功直连很多次的规则，浏览器一次报告不足以推翻它；
+            # 如果线路真的被墙，后端使用前的 TLS 复核仍会把它降级。
+            continue
+        if _demote_auto_direct_rule(
+                rule, "自动降级：浏览器直连失败，已改走默认代理出口"):
+            changed.append(rule)
+    if changed:
+        bump_config_rev()
+        try:
+            save_config(C)
+        except Exception as e:
+            print(f"[learn] 客户端直连失败降级规则写入配置失败: {e}", flush=True)
+        for rule in changed:
+            print(f"[learn] {rule.get('value')} 浏览器直连失败，"
+                  f"已降级为代理规则", flush=True)
+    return changed
+
+
+def _auto_rule_self_check_candidate(rule):
+    """自检时值得重新探测直连的自动规则：当前是代理，但曾直连成功或被浏览器报告降级。"""
+    if not isinstance(rule, dict) or not rule.get("auto"):
+        return False
+    if (rule.get("kind") or "proxy") != "proxy":
+        return False
+    if rule.get("manual"):
+        return False
+    remark = str(rule.get("remark") or "")
+    if "手动修正" in remark:
+        return False
+    if rule.get("demoted_at"):
+        return True
+    if "浏览器直连失败" in remark or "自动降级" in remark:
+        return True
+    return int(rule.get("success_count") or 0) > 0
+
+
+async def self_check_auto_rules(probe=True):
+    """对所有自动学习的规则做一次自检。
+
+    - 基础字段：kind 必须与实际出口一致（用户手动改出口后尤其容易不一致）；
+    - 对“曾被浏览器报告直连失败而改成代理、但曾经直连成功”的规则重新做多次
+      完整 HTTPS 请求探测，并与默认代理出口的响应对照；直连稳定可用且结果
+      一致才恢复为直连规则，否则保持代理。
+    """
+    summary = {
+        "total": 0, "proxy": 0, "direct": 0,
+        "metadata_fixed": 0, "candidates": 0,
+        "repaired": 0, "kept_proxy": 0, "skipped": "",
+    }
+    async with LEARN_LOCK:
+        summary["metadata_fixed"] = normalize_auto_rule_metadata(C)
+        if summary["metadata_fixed"]:
+            bump_config_rev()
+            save_config(C)
+        auto_rules = [r for r in C.get("rules", [])
+                      if isinstance(r, dict) and r.get("auto")]
+        summary["total"] = len(auto_rules)
+        summary["direct"] = sum(1 for r in auto_rules
+                                if (r.get("kind") or "proxy") == "direct")
+        summary["proxy"] = summary["total"] - summary["direct"]
+
+    if not probe or not summary["proxy"]:
+        print(f"[selfcheck] 自动规则自检：共 {summary['total']} 条"
+              f"（代理 {summary['proxy']} / 直连 {summary['direct']}），"
+              f"元数据修正 {summary['metadata_fixed']} 条", flush=True)
+        return summary
+
+    candidates = []
+    for rule in auto_rules:
+        if not _auto_rule_self_check_candidate(rule):
+            continue
+        if str(rule.get("type") or "") not in ("domain", "domain-suffix"):
+            continue
+        host = normalize_host(rule.get("value"))
+        if host:
+            candidates.append((rule, host))
+    summary["candidates"] = len(candidates)
+    if not candidates:
+        print(f"[selfcheck] 自动规则自检：共 {summary['total']} 条"
+              f"（代理 {summary['proxy']} / 直连 {summary['direct']}），"
+              f"元数据修正 {summary['metadata_fixed']} 条，无需重新探测", flush=True)
+        return summary
+
+    if not await direct_internet_ok(force=True):
+        summary["skipped"] = "offline"
+        summary["kept_proxy"] = len(candidates)
+        print(f"[selfcheck] 本机直连 {CONNECTIVITY_PROBE_HOST} 失败，"
+              f"跳过自动规则直连复测（保留现有 {len(candidates)} 条代理规则）",
+              flush=True)
+        return summary
+
+    sem = asyncio.Semaphore(8)
+
+    async def probe_one(host):
+        async with sem:
+            return await classify_auto_rule_host(host, timeout=3.0)
+
+    results = await asyncio.gather(*[probe_one(host) for _, host in candidates],
+                                   return_exceptions=True)
+
+    repaired = 0
+    async with LEARN_LOCK:
+        for (rule, _host), result in zip(candidates, results):
+            if result != "direct":
+                continue
+            rid = rule.get("id")
+            current = next((r for r in C.get("rules", [])
+                            if (rid and r.get("id") == rid) or r is rule), None)
+            if current is None or not current.get("auto"):
+                continue
+            if (current.get("kind") or "proxy") != "proxy":
+                continue
+            current["outbound"] = DIRECT_ALIAS
+            current["kind"] = "direct"
+            current["remark"] = AUTO_SELF_CHECK_REMARK
+            current["fail_count"] = 0
+            current.pop("demoted_at", None)
+            current["self_check_at"] = time.time()
+            mark_auto_direct_verified(current)
+            repaired += 1
+        if repaired:
+            bump_config_rev()
+            save_config(C)
+    summary["repaired"] = repaired
+    summary["kept_proxy"] = len(candidates) - repaired
+    print(f"[selfcheck] 自动规则自检：共 {summary['total']} 条"
+          f"（代理 {summary['proxy']} / 直连 {summary['direct']}），"
+          f"元数据修正 {summary['metadata_fixed']} 条，"
+          f"复测 {summary['candidates']} 条：恢复直连 {repaired} 条，"
+          f"保持代理 {summary['kept_proxy']} 条", flush=True)
+    return summary
+
+
+async def classify_auto_rule_host(host, timeout=AUTO_DETECT_TIMEOUT):
+    """判断一个域名当前应该直连还是走默认代理，两者都不通则返回 invalid。
+
+    安全优先，避免把实际直连失败的域名误判成直连：
+    - 直连必须连续多次完整 HTTPS GET 都成功；
+    - 代理出口也要做完整 HTTPS GET，并和直连响应的状态码、跳转地址、
+      Content-Type、页面大小对照；直连返回拦截页/地区门户页（与代理明显
+      不一致）时仍按代理处理；
+    - 直连偶尔才通、代理稳定能通时，不会因为某一次探测成功就改成直连。
+    """
+    direct_ob = find_direct_outbound()
+    proxy_ob = default_proxy_outbound()
+
+    direct_sigs = []
+    direct_ok = True
+    for i in range(AUTO_DETECT_DIRECT_ATTEMPTS):
+        sig = await _https_fetch_signature(direct_ob, host, timeout, label="直连")
+        if not _probe_response_usable(sig):
+            direct_ok = False
+            break
+        direct_sigs.append(sig)
+        if i + 1 < AUTO_DETECT_DIRECT_ATTEMPTS:
+            await asyncio.sleep(AUTO_DETECT_ATTEMPT_DELAY)
+    if direct_ok and direct_sigs:
+        for sig in direct_sigs[1:]:
+            if not _response_signature_matches(direct_sigs[0], sig,
+                                               check_body=False):
+                direct_ok = False
+                break
+
+    proxy_sig = None
+    if proxy_ob is not None:
+        for i in range(AUTO_DETECT_PROXY_ATTEMPTS):
+            sig = await _https_fetch_signature(proxy_ob, host, timeout, label="代理")
+            if _probe_response_usable(sig):
+                proxy_sig = sig
+                break
+            if i + 1 < AUTO_DETECT_PROXY_ATTEMPTS:
+                await asyncio.sleep(AUTO_DETECT_ATTEMPT_DELAY)
+
+    if direct_ok and direct_sigs:
+        if proxy_sig is None:
+            return "direct"
+        if all(_response_signature_matches(sig, proxy_sig)
+               for sig in direct_sigs):
+            return "direct"
+        # 直连能拿到 HTTP 响应，但和代理结果不一致：多半是拦截页 / 地区门户。
+        return "proxy"
+    if proxy_sig is not None:
+        return "proxy"
+    return "invalid"
+
+
+def _auto_rule_manual_locked(rule):
+    """规则是否被用户手动修正过（检测不应覆盖用户的选择）。"""
+    if not isinstance(rule, dict):
+        return False
+    if rule.get("manual"):
+        return True
+    return "手动修正" in str(rule.get("remark") or "")
+
+
+def _auto_rule_undo_snapshot(rule):
+    return {k: rule[k] for k in AUTO_RULE_UNDO_FIELDS if k in rule}
+
+
+def _auto_rule_undo_matches(rule, snapshot):
+    snap = snapshot if isinstance(snapshot, dict) else {}
+    for key in AUTO_RULE_UNDO_MATCH_FIELDS:
+        if key == "manual":
+            if bool(rule.get("manual")) != bool(snap.get("manual")):
+                return False
+        elif key in snap:
+            if key not in rule or rule.get(key) != snap.get(key):
+                return False
+        elif key in rule:
+            return False
+    return True
+
+
+def _auto_rule_detect_host(rule):
+    """返回可做 TLS 检测的主机名；无法检测的规则返回空字符串。"""
+    if not isinstance(rule, dict):
+        return ""
+    if str(rule.get("type") or "").lower() not in ("domain", "domain-suffix"):
+        return ""
+    host = normalize_host(rule.get("value")).lstrip(".")
+    if not host or any(ch in host for ch in "*/ \t\r\n"):
+        return ""
+    return host
+
+
+def _auto_detect_list_line(items, label, fmt):
+    lines = []
+    for item in items[:AUTO_DETECT_LIST_LIMIT]:
+        lines.append(fmt(item))
+    if len(items) > AUTO_DETECT_LIST_LIMIT:
+        lines.append(f"……{label}另有 {len(items) - AUTO_DETECT_LIST_LIMIT} 条未列出")
+    return lines
+
+
+def _auto_detect_notification_message(summary):
+    d2p = summary.get("direct_to_proxy") or []
+    p2d = summary.get("proxy_to_direct") or []
+    invalid_rules = summary.get("invalid_rules") or []
+    lines = []
+    if summary.get("offline"):
+        lines.append(
+            f"本机直连网络不可用，已跳过本次检测（自动规则 {summary.get('total', 0)} 条）。"
+            "恢复联网后请重新检测。")
+    else:
+        lines.append(
+            f"共检测 {summary.get('checked', 0)} 条自动规则："
+            f"有效 {summary.get('valid', 0)} 条，无效 {summary.get('invalid', 0)} 条，"
+            f"已切换出口 {summary.get('changed', 0)} 条，跳过 {summary.get('skipped', 0)} 条。")
+        if summary.get("checked", 0) == 0:
+            lines.append("没有可检测的自动规则（仅域名类规则可检测；已停用、手动修正或非域名规则会跳过）。")
+        # 发生直连/代理归属变化的规则优先展示。
+        if d2p or p2d:
+            lines.append("【已切换出口｜优先展示】")
+            lines.extend(_auto_detect_list_line(
+                d2p, "直连→代理",
+                lambda x: f"直连 → 代理：{x.get('value') or '—'}"
+                          f"（直连不可用或响应异常，代理可用）"))
+            lines.extend(_auto_detect_list_line(
+                p2d, "代理→直连",
+                lambda x: f"代理 → 直连：{x.get('value') or '—'}"
+                          f"（直连多次检测通过且与代理一致）"))
+        if invalid_rules:
+            lines.append("【检测无效｜直连与代理均不可用】")
+            lines.extend(_auto_detect_list_line(
+                invalid_rules, "无效规则",
+                lambda x: f"{x.get('value') or '—'}（保持{'直连' if x.get('kind') == 'direct' else '代理'}）"))
+        if not d2p and not p2d and not invalid_rules and summary.get("checked", 0) > 0:
+            lines.append("未发现需要切换出口或无效的规则。")
+        reasons = summary.get("skipped_reasons") or {}
+        parts = []
+        if reasons.get("disabled"):
+            parts.append(f"已停用 {reasons['disabled']} 条")
+        if reasons.get("manual"):
+            parts.append(f"手动修正 {reasons['manual']} 条")
+        if reasons.get("unsupported"):
+            parts.append(f"非域名规则 {reasons['unsupported']} 条")
+        if reasons.get("bypass"):
+            parts.append(f"绕过代理 {reasons['bypass']} 条")
+        if parts:
+            lines.append("跳过：" + "、".join(parts))
+    message = "\n".join(lines)
+    if len(message) > AUTO_DETECT_MESSAGE_LIMIT:
+        suffix = "\n……（内容过长已截断，完整规则请查看分流规则列表）"
+        message = message[:AUTO_DETECT_MESSAGE_LIMIT - len(suffix)].rstrip() + suffix
+    return message
+
+
+def _notify_auto_detect_result(summary, undo=None):
+    changed = int(summary.get("changed") or 0)
+    invalid = int(summary.get("invalid") or 0)
+    offline = bool(summary.get("offline"))
+    if offline:
+        title = "自动规则检测已跳过：本机网络不可用"
+    elif changed:
+        title = f"自动规则检测：{changed} 条规则已切换出口"
+    elif invalid:
+        title = f"自动规则检测：{invalid} 条规则无效"
+    else:
+        title = "自动规则检测完成"
+    add_notification(
+        "warning" if (offline or changed or invalid) else "info",
+        "auto_detect", title,
+        _auto_detect_notification_message(summary),
+        undo=undo,
+    )
+
+
+async def detect_auto_rules(probe=True, notify=True, timeout=AUTO_DETECT_TIMEOUT):
+    """手动检测所有可检测的自动学习规则是否仍然有效。
+
+    对域名规则同时验证直连与默认代理出口：
+    - 直连可用：代理规则改回直连规则；
+    - 直连不可用、代理可用：直连规则改为代理规则；
+    - 两者都不可用：保持原出口并标记为无效。
+
+    已停用、被用户手动修正、非域名类型或命中绕过列表的规则会跳过。
+    检测结果（已切换的规则优先）写入页面通知。
+    """
+    started_at = time.time()
+    summary = {
+        "total": 0, "checked": 0, "valid": 0, "invalid": 0, "changed": 0,
+        "skipped": 0, "skipped_reasons": {}, "metadata_fixed": 0,
+        "direct_to_proxy": [], "proxy_to_direct": [], "invalid_rules": [],
+        "offline": False, "duration": 0.0,
+    }
+    async with LEARN_LOCK:
+        fixed = normalize_auto_rule_metadata(C)
+        summary["metadata_fixed"] = fixed
+        if fixed:
+            bump_config_rev()
+            try:
+                save_config(C)
+            except Exception as e:
+                print(f"[detect] 自动规则元数据写入配置失败: {e}", flush=True)
+        auto_rules = [r for r in C.get("rules", [])
+                      if isinstance(r, dict) and r.get("auto")]
+    summary["total"] = len(auto_rules)
+    reasons = {k: 0 for k in ("disabled", "manual", "unsupported", "bypass")}
+    candidates = []
+    for rule in auto_rules:
+        if not rule.get("enabled", True):
+            reasons["disabled"] += 1
+            continue
+        if _auto_rule_manual_locked(rule):
+            reasons["manual"] += 1
+            continue
+        host = _auto_rule_detect_host(rule)
+        if not host:
+            reasons["unsupported"] += 1
+            continue
+        if match_bypass(host):
+            reasons["bypass"] += 1
+            continue
+        candidates.append((rule, host))
+    summary["skipped_reasons"] = reasons
+    summary["skipped"] = sum(reasons.values())
+    if not probe or not candidates:
+        summary["checked"] = 0
+        summary["skipped"] += len(candidates)
+        summary["duration"] = round(time.time() - started_at, 2)
+        if notify:
+            _notify_auto_detect_result(summary)
+        print(f"[detect] 自动规则检测：没有可检测的规则（共 {summary['total']} 条，"
+              f"跳过 {summary['skipped']} 条）", flush=True)
+        return summary
+
+    if not await direct_internet_ok(force=True):
+        summary["offline"] = True
+        summary["checked"] = 0
+        summary["skipped"] += len(candidates)
+        summary["duration"] = round(time.time() - started_at, 2)
+        if notify:
+            _notify_auto_detect_result(summary)
+        print("[detect] 本机直连网络不可用，跳过自动规则检测", flush=True)
+        return summary
+
+    sem = asyncio.Semaphore(AUTO_DETECT_CONCURRENCY)
+
+    async def classify(host):
+        async with sem:
+            return await classify_auto_rule_host(host, timeout=timeout)
+
+    results = await asyncio.gather(
+        *[classify(host) for _, host in candidates], return_exceptions=True)
+
+    now = time.time()
+    d2p, p2d, invalid_rules, undo_changes = [], [], [], []
+    valid = 0
+    changed_any = False
+    async with LEARN_LOCK:
+        for (rule, host), result in zip(candidates, results):
+            if isinstance(result, BaseException):
+                print(f"[detect] {host} 检测异常: {type(result).__name__}: {result}",
+                      flush=True)
+                result = "invalid"
+            rid = rule.get("id")
+            current = next(
+                (r for r in C.get("rules", [])
+                 if isinstance(r, dict)
+                 and ((rid and r.get("id") == rid) or r is rule)),
+                None)
+            if current is None or not current.get("auto") \
+                    or not current.get("enabled", True) \
+                    or _auto_rule_manual_locked(current) \
+                    or _auto_rule_detect_host(current) != host:
+                summary["skipped"] += 1
+                continue
+            current["last_check_at"] = now
+            kind = current.get("kind") or "proxy"
+            if result == "invalid":
+                current["last_check_result"] = "invalid"
+                invalid_rules.append({
+                    "id": current.get("id") or "",
+                    "type": current.get("type") or "",
+                    "value": current.get("value") or host,
+                    "kind": kind,
+                })
+                changed_any = True
+                continue
+            target_kind = "direct" if result == "direct" else "proxy"
+            if kind == target_kind:
+                current["last_check_result"] = "ok"
+                if target_kind == "direct":
+                    mark_auto_direct_verified(current)
+                valid += 1
+                changed_any = True
+                continue
+            before = _auto_rule_undo_snapshot(current)
+            if target_kind == "direct":
+                current["outbound"] = DIRECT_ALIAS
+                current["kind"] = "direct"
+                current["fail_count"] = 0
+                current.pop("demoted_at", None)
+                current["remark"] = AUTO_DETECT_REMARK_DIRECT
+                current["self_check_at"] = now
+                current["last_check_result"] = "proxy_to_direct"
+                current["last_check_from"] = "proxy"
+                mark_auto_direct_verified(current)
+                p2d.append({
+                    "id": current.get("id") or "",
+                    "type": current.get("type") or "",
+                    "value": current.get("value") or host,
+                })
+            else:
+                current["outbound"] = PROXY_ALIAS
+                current["kind"] = "proxy"
+                current["fail_count"] = 0
+                current["demoted_at"] = now
+                current["remark"] = AUTO_DETECT_REMARK_PROXY
+                current["last_check_result"] = "direct_to_proxy"
+                current["last_check_from"] = "direct"
+                forget_auto_direct_verified(current)
+                d2p.append({
+                    "id": current.get("id") or "",
+                    "type": current.get("type") or "",
+                    "value": current.get("value") or host,
+                })
+            undo_changes.append({
+                "id": current.get("id") or "",
+                "value": current.get("value") or host,
+                "before": before,
+                "after": _auto_rule_undo_snapshot(current),
+            })
+            valid += 1
+            changed_any = True
+        if changed_any:
+            bump_config_rev()
+            try:
+                save_config(C)
+            except Exception as e:
+                print(f"[detect] 自动规则检测结果写入配置失败: {e}", flush=True)
+    summary.update({
+        "checked": len(candidates),
+        "valid": valid,
+        "invalid": len(invalid_rules),
+        "changed": len(d2p) + len(p2d),
+        "direct_to_proxy": d2p,
+        "proxy_to_direct": p2d,
+        "invalid_rules": invalid_rules,
+        "duration": round(time.time() - started_at, 2),
+    })
+    if notify:
+        undo = ({"type": "auto_detect", "changes": undo_changes}
+                if undo_changes else None)
+        _notify_auto_detect_result(summary, undo=undo)
+    print(f"[detect] 自动规则检测：共检测 {summary['checked']} 条，"
+          f"有效 {summary['valid']} 条，无效 {summary['invalid']} 条，"
+          f"切换出口 {summary['changed']} 条"
+          f"（直连→代理 {len(d2p)} / 代理→直连 {len(p2d)}），"
+          f"跳过 {summary['skipped']} 条", flush=True)
+    return summary
+
+
+async def _run_auto_rule_detection():
+    global AUTO_DETECT_RUNNING, AUTO_DETECT_SUMMARY, AUTO_DETECT_TASK
+    try:
+        AUTO_DETECT_SUMMARY = await detect_auto_rules(probe=True, notify=True)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        print(f"[detect] 自动规则检测失败: {type(e).__name__}: {e}", flush=True)
+        AUTO_DETECT_SUMMARY = {"error": f"{type(e).__name__}: {e}"}
+        add_notification("warning", "auto_detect", "自动规则检测失败",
+                         f"检测过程中出现错误：{type(e).__name__}: {e}")
+    finally:
+        AUTO_DETECT_RUNNING = False
+        AUTO_DETECT_TASK = None
+
+
+def start_auto_rule_detection():
+    """启动后台检测任务；已在检测中时返回 False。"""
+    global AUTO_DETECT_RUNNING, AUTO_DETECT_TASK
+    if AUTO_DETECT_RUNNING:
+        return False
+    AUTO_DETECT_RUNNING = True
+    try:
+        AUTO_DETECT_TASK = asyncio.create_task(_run_auto_rule_detection())
+    except Exception:
+        AUTO_DETECT_RUNNING = False
+        raise
+    return True
 
 
 SUCCESS_DIRTY = set()
@@ -1422,18 +2307,233 @@ async def _connect(ob, host, port, timeout=15):
 
 async def _proxy_fallback(ob, target, port, err_msg, learn_proxy=False):
     """直连不可用时改走默认代理出口，返回 (reader, writer, outbound, error)。"""
+    if await proxy_traffic_should_drop():
+        return None, None, ob, f"{err_msg}；本机断网，已丢弃代理流量"
     proxy = default_proxy_outbound() if C.get("auto_learn", True) else None
     if not proxy:
         return None, None, ob, f"{err_msg}；未配置默认代理出口"
+    exceeded, quota = quota_exceeded_for(proxy)
+    if exceeded:
+        _notify_default_quota(proxy, quota, target, port, context="自动学习回退")
+        if C.get("auto_failover", True):
+            schedule_default_proxy_failover(proxy, target, port, RuntimeError("quota"))
+        return None, None, ob, f"{err_msg}；默认代理出口 {proxy.get('name')} 已达流量上限"
     try:
         r, w = await _connect(proxy, target, port)
     except Exception as proxy_err:
+        if not await direct_internet_ok(
+                max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE):
+            return None, None, ob, f"{err_msg}；本机断网，已丢弃代理流量"
         schedule_default_proxy_failover(proxy, target, port, proxy_err)
         return None, None, ob, (f"{err_msg}；默认代理出口 {proxy.get('name')} 也失败"
                                 f"（{type(proxy_err).__name__}: {proxy_err}）")
-    if learn_proxy:
+    if learn_proxy and await direct_internet_ok(
+            max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE):
         await learn_route(target, proxy["name"], "proxy")
     return r, w, proxy, None
+
+
+def _rule_label(rule):
+    if not rule:
+        return ""
+    value = rule.get("value") or ""
+    return f"{rule.get('type') or ''} {value}".strip()
+
+
+def _fallback_proxy_candidates(exclude_name, limit=3):
+    """自定义节点或默认节点不可用时的备用代理，跳过已超限节点。"""
+    candidates = []
+    seen = {exclude_name}
+    default = default_proxy_outbound()
+    if default and default.get("name") not in seen:
+        candidates.append(default)
+        seen.add(default.get("name"))
+    for ob in rank_failover_candidates(exclude=exclude_name):
+        name = ob.get("name")
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        candidates.append(ob)
+        if len(candidates) >= limit + 4:
+            break
+    usable = []
+    for ob in candidates:
+        exceeded, _ = quota_exceeded_for(ob)
+        if exceeded:
+            continue
+        usable.append(ob)
+        if len(usable) >= limit:
+            break
+    return usable
+
+
+def _notify_default_quota(ob, status, target, port, context):
+    if not status:
+        return
+    name = ob.get("name") or "默认代理"
+    period = status.get("period")
+    used_mb = status.get("used", 0) / 1048576.0
+    limit_mb = status.get("limit_mb", -1)
+    add_notification(
+        "warning", "quota",
+        f"默认代理流量已达上限：{name}",
+        f"周期 {period} 已用 {used_mb:.1f} MB / 上限 {limit_mb:.0f} MB；"
+        f"{context} {target}:{port} 被拦截。",
+        node=name,
+        dedupe_key=f"default-quota:{name}:{period}:{int(status.get('period_start') or 0)}",
+        cooldown=3600,
+    )
+
+
+def _notify_default_quota_drop(ob, target, port):
+    name = (ob or {}).get("name") or "默认代理"
+    add_notification(
+        "warning", "quota_drop",
+        f"默认代理已停止转发：{name}",
+        f"节点流量已达上限，且未开启自动切换；{target}:{port} 的连接已丢弃。",
+        node=name,
+        dedupe_key=f"default-quota-drop:{name}",
+        cooldown=600,
+    )
+
+
+async def _connect_custom_rule(ob, rule, target, port):
+    """自定义分流节点的连接：按节点自己的 auto_switch 和流量上限处理。"""
+    if await proxy_traffic_should_drop():
+        return None, None, ob, "本机断网，已丢弃代理流量"
+    rule_text = _rule_label(rule)
+    name = (ob or {}).get("name") or str((rule or {}).get("outbound") or "")
+    if ob is None:
+        add_notification(
+            "warning", "custom_missing",
+            f"自定义节点不存在：{name}",
+            f"规则 {rule_text or '—'} 指向的节点已不存在，连接已丢弃。",
+            node=name, rule=rule_text,
+            dedupe_key=f"custom-missing:{name}",
+            cooldown=300,
+        )
+        return None, None, None, "自定义节点不存在，连接已丢弃"
+
+    auto_switch = bool(ob.get("auto_switch", True))
+    exceeded, status = quota_exceeded_for(ob)
+    fail_reason = ""
+    if exceeded:
+        used_mb = status.get("used", 0) / 1048576.0
+        limit_mb = status.get("limit_mb", -1)
+        period = status.get("period")
+        if not auto_switch:
+            add_notification(
+                "warning", "quota_drop",
+                f"自定义节点已停止代理：{name}",
+                f"周期 {period} 已用 {used_mb:.1f} MB / 上限 {limit_mb:.0f} MB；"
+                f"规则 {rule_text or '—'} 的连接已丢弃。",
+                node=name, rule=rule_text,
+                dedupe_key=f"custom-quota-drop:{name}:{period}:{int(status.get('period_start') or 0)}",
+                cooldown=600,
+            )
+            return None, None, ob, "节点流量已达上限，连接已丢弃"
+        add_notification(
+            "warning", "quota",
+            f"自定义节点流量已达上限：{name}",
+            f"周期 {period} 已用 {used_mb:.1f} MB / 上限 {limit_mb:.0f} MB；"
+            f"规则 {rule_text or '—'} 将尝试切换其他可用节点。",
+            node=name, rule=rule_text,
+            dedupe_key=f"custom-quota:{name}:{period}:{int(status.get('period_start') or 0)}",
+            cooldown=3600,
+        )
+        fail_reason = "流量已达上限"
+    else:
+        try:
+            r, w = await _connect(ob, target, port)
+            return r, w, ob, None
+        except Exception as e:
+            if not await direct_internet_ok(
+                    max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE):
+                return None, None, ob, "本机断网，已丢弃代理流量"
+            fail_reason = f"{type(e).__name__}: {e}"
+            add_notification(
+                "warning", "custom_unavailable",
+                f"自定义节点不可用：{name}",
+                f"规则 {rule_text or '—'}；{fail_reason}",
+                node=name, rule=rule_text,
+                dedupe_key=f"custom-unavailable:{name}",
+                cooldown=300,
+            )
+            if not auto_switch:
+                add_notification(
+                    "warning", "custom_drop",
+                    f"自定义节点连接已丢弃：{name}",
+                    f"未开启自动切换；规则 {rule_text or '—'} 的该连接已丢弃（{fail_reason}）。",
+                    node=name, rule=rule_text,
+                    dedupe_key=f"custom-drop:{name}",
+                    cooldown=600,
+                )
+                return None, None, ob, fail_reason
+
+    candidates = _fallback_proxy_candidates(name)
+    for cand in candidates:
+        cand_name = cand.get("name")
+        if await proxy_traffic_should_drop():
+            return None, None, ob, "本机断网，已丢弃代理流量"
+        try:
+            r, w = await _connect(cand, target, port)
+            add_notification(
+                "info", "custom_switch",
+                f"自定义节点已自动切换：{name} → {cand_name}",
+                f"原因：{fail_reason}；规则 {rule_text or '—'} 本次连接改走 {cand_name}。",
+                node=cand_name, rule=rule_text,
+                dedupe_key=f"custom-switch:{name}:{cand_name}",
+                cooldown=120,
+            )
+            return r, w, cand, None
+        except Exception as e:
+            print(f"[custom] 备用节点 {cand_name} 连接失败: {e}", flush=True)
+
+    add_notification(
+        "warning", "custom_drop",
+        f"自定义节点不可用且没有备用：{name}",
+        f"原因：{fail_reason}；规则 {rule_text or '—'} 的连接已丢弃。",
+        node=name, rule=rule_text,
+        dedupe_key=f"custom-drop:{name}",
+        cooldown=300,
+    )
+    return None, None, ob, f"自定义节点不可用，连接已丢弃（{fail_reason}）"
+
+
+async def _connect_default_quota(ob, target, port, context="默认代理"):
+    """默认代理流量达到上限：按全局 auto_failover 决定是否换节点。"""
+    if await proxy_traffic_should_drop():
+        return None, None, ob, "本机断网，已丢弃代理流量"
+    name = ob.get("name") or "默认代理"
+    exceeded, status = quota_exceeded_for(ob)
+    if not exceeded:
+        return None
+    _notify_default_quota(ob, status, target, port, context)
+    if not C.get("auto_failover", True):
+        _notify_default_quota_drop(ob, target, port)
+        return None, None, ob, "默认代理流量已达上限，连接已丢弃"
+    for cand in _fallback_proxy_candidates(name):
+        cand_name = cand.get("name")
+        if await proxy_traffic_should_drop():
+            return None, None, ob, "本机断网，已丢弃代理流量"
+        try:
+            r, w = await _connect(cand, target, port)
+            if _switch_default_proxy(name, cand_name, {"host": target, "port": port}):
+                add_notification(
+                    "info", "default_switch",
+                    f"默认代理已自动切换：{name} → {cand_name}",
+                    f"原因：{name} 流量已达上限；{target}:{port} 的连接已改走 {cand_name}。",
+                    node=cand_name,
+                    dedupe_key=f"default-switch:{name}:{cand_name}",
+                    cooldown=120,
+                    undo={"type": "default_switch",
+                          "before": name, "after": cand_name},
+                )
+            return r, w, cand, None
+        except Exception as e:
+            print(f"[quota] 默认代理备用节点 {cand_name} 连接失败: {e}", flush=True)
+    schedule_default_proxy_failover(ob, target, port, RuntimeError("quota"))
+    return None, None, ob, "默认代理流量已达上限，等待自动切换"
 
 
 async def open_tunnel(host, port):
@@ -1450,24 +2550,51 @@ async def open_tunnel(host, port):
 
     if meta.get("reason") == "rule":
         rule = meta.get("rule")
+        follow_default = bool(meta.get("follow_default"))
+        if ob is None:
+            # 自定义规则指向的节点已被删除
+            return await _connect_custom_rule(None, rule, target, port)
+        is_direct = (ob.get("type") or "direct") == "direct"
+        if not is_direct and await proxy_traffic_should_drop():
+            return None, None, ob, "本机断网，已丢弃代理流量"
+        # 明确指定了某个代理节点：按节点自己的上限 / 自动切换设置处理，
+        # 不走全局「默认出口故障切换」。
+        if not follow_default and not is_direct:
+            return await _connect_custom_rule(ob, rule, target, port)
         auto_direct = is_auto_direct_rule(rule)
-        direct_ob = auto_direct and (ob.get("type") or "direct") == "direct"
+        direct_ob = auto_direct and is_direct
+        if not is_direct:
+            quota_result = await _connect_default_quota(ob, target, port, context="分流规则")
+            if quota_result is not None:
+                return quota_result
         try:
             r, w = await _connect(ob, target, port)
         except Exception as direct_err:
             if not auto_direct:
-                # 规则指向的正好是当前默认代理：同样启动故障切换
-                if (ob.get("type") or "direct") != "direct" \
-                        and ob.get("name") == C.get("final_outbound"):
+                if not await direct_internet_ok(
+                        max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE):
+                    print(f"[route] {target}:{port} 代理连接失败且 "
+                          f"{CONNECTIVITY_PROBE_HOST} 也不通，判定本机断网，"
+                          f"丢弃代理流量", flush=True)
+                    return None, None, ob, "本机断网，已丢弃代理流量"
+                # 只有「默认代理出口」规则才使用全局自动切换；自定义节点
+                # 即使名称恰好等于当前默认节点，也由节点自己的设置决定。
+                if not is_direct and follow_default:
                     schedule_default_proxy_failover(ob, target, port, direct_err)
                 return None, None, ob, f"{type(direct_err).__name__}: {direct_err}"
             # 自动学习的直连规则连 TCP 都失败：记录失败次数，并临时改走默认代理出口。
-            record_direct_rule_failure(rule)
-            print(f"[route] {target}:{port} 直连规则失败: "
-                  f"{type(direct_err).__name__}: {direct_err}，改用默认代理出口", flush=True)
-            return await _proxy_fallback(
-                ob, target, port,
-                f"直连规则失败（{type(direct_err).__name__}: {direct_err}）")
+            online = await direct_internet_ok(max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE)
+            if online:
+                record_direct_rule_failure(rule)
+                print(f"[route] {target}:{port} 直连规则失败: "
+                      f"{type(direct_err).__name__}: {direct_err}，改用默认代理出口",
+                      flush=True)
+                return await _proxy_fallback(
+                    ob, target, port,
+                    f"直连规则失败（{type(direct_err).__name__}: {direct_err}）")
+            print(f"[route] {target}:{port} 直连失败但 {CONNECTIVITY_PROBE_HOST} "
+                  f"也不通，判定本机断网，丢弃代理流量", flush=True)
+            return None, None, ob, "本机断网，已丢弃代理流量"
 
         if direct_ob:
             # 旧版本只按 TCP 成功就学直连，可能留下「TCP 通但 TLS 被重置」的规则。
@@ -1476,15 +2603,23 @@ async def open_tunnel(host, port):
                 if await _direct_tls_ok(ob, target):
                     mark_auto_direct_verified(rule)
                 else:
-                    forget_auto_direct_verified(rule)
                     try:
                         w.close()
                     except Exception:
                         pass
-                    record_direct_rule_failure(rule, reason="tls")
-                    msg = "直连 TLS 握手失败（TCP 能连上但被重置，疑似被墙）"
-                    print(f"[route] {target}:{port} {msg}，改用默认代理出口", flush=True)
-                    return await _proxy_fallback(ob, target, port, msg)
+                    if await direct_internet_ok(
+                            max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE):
+                        forget_auto_direct_verified(rule)
+                        record_direct_rule_failure(rule, reason="tls")
+                        msg = "直连 TLS 握手失败（TCP 能连上但被重置，疑似被墙）"
+                        print(f"[route] {target}:{port} {msg}，改用默认代理出口",
+                              flush=True)
+                        return await _proxy_fallback(ob, target, port, msg)
+                    else:
+                        msg = ("直连 TLS 握手失败，但 baidu 直连也不通，"
+                               "判定本机断网，丢弃代理流量")
+                        print(f"[route] {target}:{port} {msg}", flush=True)
+                        return None, None, ob, "本机断网，已丢弃代理流量"
             record_direct_rule_success(rule)
         return r, w, ob, None
 
@@ -1494,6 +2629,11 @@ async def open_tunnel(host, port):
         except Exception as direct_err:
             print(f"[route] {target}:{port} 直连失败: "
                   f"{type(direct_err).__name__}: {direct_err}", flush=True)
+            online = await direct_internet_ok(max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE)
+            if not online:
+                print(f"[route] {target}:{port} 直连失败但 {CONNECTIVITY_PROBE_HOST} "
+                      f"也不通，判定本机断网，丢弃代理流量", flush=True)
+                return None, None, ob, "本机断网，已丢弃代理流量"
             return await _proxy_fallback(
                 ob, target, port,
                 f"直连失败（{type(direct_err).__name__}: {direct_err}）",
@@ -1504,13 +2644,20 @@ async def open_tunnel(host, port):
                 w.close()
             except Exception:
                 pass
+            online = await direct_internet_ok(max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE)
+            if not online:
+                msg = ("直连 TLS 握手失败，但 baidu 直连也不通，"
+                       "判定本机断网，丢弃代理流量")
+                print(f"[route] {target}:{port} {msg}", flush=True)
+                return None, None, ob, "本机断网，已丢弃代理流量"
+            msg = "直连 TLS 握手失败（TCP 能连上但被重置，疑似被墙）"
             return await _proxy_fallback(
                 ob, target, port,
-                "直连 TLS 握手失败（TCP 能连上但被重置，疑似被墙）",
+                msg,
                 learn_proxy=True)
         learned = await learn_route(
             target, (find_direct_outbound() or {}).get("name") or DIRECT_ALIAS, "direct")
-        if learned:
+        if learned and is_auto_direct_rule(learned):
             # 刚完成 TLS 探测，后续请求在 TTL 内不必重复握手
             mark_auto_direct_verified(learned)
         return r, w, ob, None
@@ -1519,6 +2666,9 @@ async def open_tunnel(host, port):
         r, w = await _connect(ob, target, port)
         return r, w, ob, None
     except Exception as e:
+        if not await direct_internet_ok(
+                max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE):
+            return None, None, ob, f"{type(e).__name__}: {e}；本机断网"
         return None, None, ob, f"{type(e).__name__}: {e}"
 
 
@@ -1874,7 +3024,8 @@ async def serve_rule_share(writer, method, path, headers):
     """
     cors = ("Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: Authorization, X-Share-Token, If-None-Match\r\n"
+            "Access-Control-Allow-Headers: Authorization, X-Share-Token, "
+            "X-Client-Proxy-Hosts, If-None-Match\r\n"
             "Access-Control-Expose-Headers: ETag\r\n"
             "Access-Control-Allow-Private-Network: true\r\n"
             "Access-Control-Max-Age: 86400\r\n")
@@ -1902,6 +3053,13 @@ async def serve_rule_share(writer, method, path, headers):
         await send_json(writer, {"error": "密码错误"}, 401, cors)
         return
     SHARE_FAILS.pop(peer, None)
+
+    # 扩展上报的浏览器直连失败域名：立即降级对应的自动直连规则，
+    # 并在后续学习时避免再把已经失败过的域名学成直连。
+    reported = _parse_client_proxy_hosts(headers)
+    if reported:
+        async with LEARN_LOCK:
+            record_client_direct_failures(reported)
 
     payload = build_rule_share_payload()
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
@@ -1985,6 +3143,10 @@ async def handle_web(reader, writer):
             # 旧前端不认识规则共享字段时，保留当前值而不是清空密码。
             new.setdefault("rule_share_enabled", C.get("rule_share_enabled", False))
             new.setdefault("rule_share_token", C.get("rule_share_token", ""))
+            # 旧前端不认识邮件通知字段时，保留当前值。
+            for key in ("notify_email_enabled", "smtp_host", "smtp_port", "smtp_tls",
+                        "smtp_user", "smtp_password", "notify_email_from", "notify_email_to"):
+                new.setdefault(key, C.get(key, DEFAULT_CONFIG.get(key)))
             if isinstance(new.get("rule_share_token"), str):
                 new["rule_share_token"] = new["rule_share_token"].strip()
 
@@ -1999,6 +3161,9 @@ async def handle_web(reader, writer):
 
             # 节点列表有变化时，先把保存前的旧配置留一份，供「节点恢复」使用。
             # 必须在 stamp_node_updates 之前比较，否则 updated_at 变化会被误判成节点改动。
+            for ob in new.get("outbounds") or []:
+                if isinstance(ob, dict):
+                    normalize_node_quota(ob)
             outbounds_changed = (outbounds_fingerprint(new.get("outbounds")) !=
                                  outbounds_fingerprint(C.get("outbounds")))
             if outbounds_changed:
@@ -2042,7 +3207,57 @@ async def handle_web(reader, writer):
                 "auto_rules": auto_rule_count(),
                 "auto_proxy_rules": auto_rule_count("proxy"),
                 "auto_direct_rules": auto_rule_count("direct"),
+                "notif_unread": unread_notification_count(),
+                "auto_detect_running": AUTO_DETECT_RUNNING,
             })
+            return
+
+        # ---- 自动学习规则检测 ----
+        if route == "/api/auto-rules/detect":
+            if method == "POST":
+                started = start_auto_rule_detection()
+                await send_json(writer, {"ok": True, "started": started,
+                                         "running": True})
+                return
+            if method == "GET":
+                await send_json(writer, {"running": AUTO_DETECT_RUNNING,
+                                         "summary": AUTO_DETECT_SUMMARY})
+                return
+
+        # ---- 通知中心 ----
+        if route == "/api/notifications" and method == "GET":
+            try:
+                limit = int((parse_qs(urlparse(path).query).get("limit") or ["100"])[0])
+            except (TypeError, ValueError):
+                limit = 100
+            await send_json(writer, notification_payload(limit))
+            return
+        if route == "/api/notifications/read" and method == "POST":
+            try:
+                req = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                req = {}
+            ids = req.get("ids") if isinstance(req, dict) else None
+            mark_notifications_read(ids)
+            await send_json(writer, {"ok": True, "unread": unread_notification_count()})
+            return
+        if route == "/api/notifications/undo" and method == "POST":
+            try:
+                req = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                req = {}
+            nid = req.get("id") if isinstance(req, dict) else ""
+            result = await undo_notification(nid)
+            await send_json(writer, result, 200 if result.get("ok") else 400)
+            return
+        if route == "/api/notifications/clear" and method == "POST":
+            clear_notifications()
+            await send_json(writer, {"ok": True, "unread": 0})
+            return
+        if route == "/api/notify/test" and method == "POST":
+            ok, error = await send_test_email()
+            await send_json(writer, {"ok": ok, "error": error},
+                            200 if ok else 400)
             return
 
         # ---- 出站节点流量统计（代理/直连分开，累计 + 近期均速 + 最近 2 天 1 分钟序列）----
@@ -2218,6 +3433,26 @@ def validate_config(cfg):
     if cfg.get("rule_share_enabled") and not share_token.strip():
         return "开启规则共享前请先设置共享密码"
 
+    if not isinstance(cfg.get("notify_email_enabled", False), bool):
+        return "notify_email_enabled 必须是布尔值"
+    if not isinstance(cfg.get("smtp_tls", True), bool):
+        return "smtp_tls 必须是布尔值"
+    for key in ("smtp_host", "smtp_user", "smtp_password",
+                "notify_email_from", "notify_email_to"):
+        if not isinstance(cfg.get(key, ""), str):
+            return f"{key} 必须是字符串"
+    try:
+        smtp_port = int(cfg.get("smtp_port") or 587)
+    except (TypeError, ValueError):
+        return "smtp_port 必须是 1-65535 的整数"
+    if not (1 <= smtp_port <= 65535):
+        return "smtp_port 必须是 1-65535 的整数"
+    if cfg.get("notify_email_enabled"):
+        if not str(cfg.get("smtp_host") or "").strip():
+            return "开启邮件通知前请填写 SMTP 服务器"
+        if not str(cfg.get("notify_email_to") or "").strip():
+            return "开启邮件通知前请填写收件邮箱"
+
     bypass = cfg.get("bypass_domains", [])
     if not isinstance(bypass, list):
         return "绕过代理列表必须是数组"
@@ -2260,6 +3495,19 @@ def validate_config(cfg):
         t = ob.get("type", "direct")
         if t not in ("direct", "http", "socks5", "hysteria", "singbox"):
             return f"节点 {n} 的类型不合法"
+        quota_mb = ob.get("quota_mb", -1)
+        if isinstance(quota_mb, bool) or not isinstance(quota_mb, (int, float)):
+            return f"节点 {n} 的流量上限必须是数字（-1 表示无限制）"
+        if quota_mb < -1:
+            return f"节点 {n} 的流量上限不能小于 -1"
+        period = ob.get("quota_period", DEFAULT_QUOTA_PERIOD)
+        if period not in QUOTA_PERIODS:
+            return f"节点 {n} 的流量周期不合法"
+        for key in ("quota_up", "quota_down", "auto_switch"):
+            if not isinstance(ob.get(key, True), bool):
+                return f"节点 {n} 的 {key} 必须是布尔值"
+        if quota_mb >= 0 and not ob.get("quota_up", True) and not ob.get("quota_down", True):
+            return f"节点 {n} 设置了流量上限，请至少勾选上传或下载其中一项"
         if t == "singbox":
             raw = (ob.get("config") or "").strip()
             if not raw:
@@ -2300,15 +3548,11 @@ def validate_config(cfg):
 
     if not isinstance(cfg.get("rules"), list):
         return "rules 必须是数组"
-    # 跟随默认代理时，运行时会把具名/悬空的代理出口解析为默认代理出口，
-    # 校验不能比运行更严格，否则删除旧节点或导入旧配置会被无故拒绝。
-    follow = cfg.get("follow_default_proxy", True) is True
     for r in cfg.get("rules", []):
         outbound = r.get("outbound")
         ob_name = str(outbound or "").strip()
         if ob_name.upper() not in (PROXY_ALIAS, DIRECT_ALIAS) and ob_name not in names:
-            if not follow:
-                return f"规则 {r.get('value') or r.get('type')} 指向了不存在的节点"
+            return f"规则 {r.get('value') or r.get('type')} 指向了不存在的节点"
         if r.get("type") != "final" and not (r.get("value") or "").strip():
             return "规则匹配值不能为空"
     return None
@@ -2987,6 +4231,9 @@ def rank_failover_candidates(exclude=None):
         name = (ob.get("name") or "").strip()
         if not name or name == exclude or (ob.get("type") or "direct") == "direct":
             continue
+        exceeded, _ = quota_exceeded_for(ob)
+        if exceeded:
+            continue
         st = NODE_STATS.get(name) or {}
         kbps = float(st.get("last_kbps") or 0) or float(st.get("best_kbps") or 0)
         last_ok = float(st.get("last_ok_at") or 0)
@@ -3140,6 +4387,16 @@ async def _failover_default_proxy(failed_name, host=None, port=0, reason=""):
                 FAILOVER_STATE.update({"at_mono": now, "at": time.time(), "ok": False})
                 print(f"[failover] 没有其他代理节点可切换"
                       f"（默认 {failed_name} 不可用）", flush=True)
+                add_notification(
+                    "warning", "default_unavailable",
+                    f"默认代理节点不可用：{failed_name}",
+                    f"原因：{reason or '连接失败'}；探测 "
+                    f"{target['host']}:{target['port']} 确认该节点不可用，"
+                    f"且没有其他代理节点可切换。",
+                    node=failed_name,
+                    dedupe_key=f"default-unavailable:{failed_name}",
+                    cooldown=300,
+                )
                 return
 
             probe_target = target
@@ -3165,12 +4422,45 @@ async def _failover_default_proxy(failed_name, host=None, port=0, reason=""):
                     chosen = await _pick_failover_candidate(candidates, probe_target)
 
             if chosen is not None:
-                _switch_default_proxy(failed_name, chosen.get("name"), probe_target)
+                chosen_name = chosen.get("name")
+                if _switch_default_proxy(failed_name, chosen_name, probe_target):
+                    add_notification(
+                        "warning", "default_unavailable",
+                        f"默认代理节点不可用：{failed_name}",
+                        f"原因：{reason or '连接失败'}；探测 "
+                        f"{probe_target['host']}:{probe_target['port']} 确认该节点"
+                        f"不可用，已触发自动切换。",
+                        node=failed_name,
+                        dedupe_key=f"default-unavailable:{failed_name}",
+                        cooldown=300,
+                    )
+                    add_notification(
+                        "info", "default_switch",
+                        f"默认代理已自动切换：{failed_name} → {chosen_name}",
+                        f"原因：{reason or '默认节点不可用'}；探测 "
+                        f"{probe_target['host']}:{probe_target['port']} 连通，"
+                        f"本次及后续默认代理流量改走 {chosen_name}。",
+                        node=chosen_name,
+                        dedupe_key=f"default-failover-switch:{failed_name}:{chosen_name}",
+                        cooldown=120,
+                        undo={"type": "default_switch",
+                              "before": failed_name, "after": chosen_name},
+                    )
                 return
 
             FAILOVER_STATE.update({"at_mono": time.monotonic(),
                                    "at": time.time(), "ok": False})
             print(f"[failover] 所有候选均不可用，保留默认代理 {failed_name}", flush=True)
+            add_notification(
+                "warning", "default_switch_failed",
+                f"默认代理节点不可用，自动切换失败：{failed_name}",
+                f"原因：{reason or '连接失败'}；已测试 "
+                f"{min(len(candidates), FAILOVER_MAX_CANDIDATES)} 个候选节点均不可用，"
+                f"暂时保留 {failed_name}，{int(FAILOVER_RETRY_INTERVAL)} 秒后自动重试。",
+                node=failed_name,
+                dedupe_key=f"default-switch-failed:{failed_name}",
+                cooldown=60,
+            )
     except Exception as e:
         print(f"[failover] 自动切换异常: {type(e).__name__}: {e}", flush=True)
     finally:
@@ -3191,6 +4481,7 @@ TRAFFIC_RECENT_SECONDS = 300          # 节点「近期均速」窗口：5 分�
 TRAFFIC_SAMPLE_SECONDS = 5            # 近期均速采样间隔
 TRAFFIC_SAVE_INTERVAL = 30            # 有变化时最多 30 秒落盘一次
 TRAFFIC_NODE_KEEP_DAYS = 31           # 已删除节点的累计记录保留天数
+TRAFFIC_NODE_DAILY_KEEP_DAYS = 62     # 节点每日用量保留天数，覆盖月周期
 TRAFFIC_KINDS = ("proxy", "direct")
 
 
@@ -3216,9 +4507,15 @@ def _traffic_new_record(now=None):
         "rx": 0, "tx": 0,                 # 生命周期累计下载 / 上传字节
         "kind": "proxy",                  # proxy / direct，节点被删除后仍可归类
         "first_at": 0.0, "last_at": 0.0,  # 第一次 / 最近一次有流量的时间
+        "daily": {},                      # "YYYY-MM-DD" -> [rx, tx]，用于周期限额
         "sample_at": now, "sample_rx": 0, "sample_tx": 0,  # 近期均速采样基线
         "samples": deque(),               # [(sample_at, dt, rx, tx), ...]
     }
+
+
+def _traffic_day(ts):
+    """本地时区的 YYYY-MM-DD，用于每日用量和周期限额。"""
+    return datetime.date.fromtimestamp(ts).isoformat()
 
 
 def _traffic_kind_for(name):
@@ -3289,6 +4586,14 @@ def load_traffic_stats():
                 rec["kind"] = kind
                 rec["first_at"] = max(0.0, float(item.get("first_at") or 0))
                 rec["last_at"] = max(0.0, float(item.get("last_at") or 0))
+                daily = item.get("daily")
+                if isinstance(daily, dict):
+                    for day, pair in daily.items():
+                        if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                            rec["daily"][str(day)] = [
+                                max(0, int(pair[0] or 0)),
+                                max(0, int(pair[1] or 0)),
+                            ]
                 # 采样基线从加载时的累计值开始，重启前的瞬时速度不参与近期均速。
                 rec["sample_rx"] = rec["rx"]
                 rec["sample_tx"] = rec["tx"]
@@ -3336,6 +4641,7 @@ def save_traffic_stats():
                 "kind": rec.get("kind") or "proxy",
                 "first_at": rec["first_at"],
                 "last_at": rec["last_at"],
+                "daily": rec.get("daily") or {},
             }
         tmp = TRAFFIC_STATS_PATH + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -3392,6 +4698,15 @@ def add_traffic(name, direction, count, kind=None, at=None):
         rec["tx"] += count
     else:
         rec["rx"] += count
+    day = _traffic_day(now)
+    pair = rec["daily"].get(day)
+    if pair is None:
+        pair = [0, 0]
+        rec["daily"][day] = pair
+    if direction == "tx":
+        pair[1] += count
+    else:
+        pair[0] += count
 
     series = TRAFFIC_SERIES.setdefault(kind, _traffic_new_series())
     if direction == "tx":
@@ -3469,6 +4784,10 @@ def traffic_tick(now=None):
         cutoff = now - TRAFFIC_RECENT_SECONDS
         while rec["samples"] and rec["samples"][0][0] < cutoff:
             rec["samples"].popleft()
+        day_cutoff = _traffic_day(now - TRAFFIC_NODE_DAILY_KEEP_DAYS * 86400)
+        if rec.get("daily"):
+            rec["daily"] = {day: v for day, v in rec["daily"].items()
+                            if day >= day_cutoff}
     _traffic_prune_nodes(now)
     if TRAFFIC_DIRTY and now - TRAFFIC_LAST_SAVE >= TRAFFIC_SAVE_INTERVAL:
         save_traffic_stats()
@@ -3509,6 +4828,7 @@ def traffic_snapshot(now=None):
             "recent_tx_bytes": rtx,
             "recent_rx_bps": (rrx / rcover) if rcover > 0 else 0.0,
             "recent_tx_bps": (rtx / rcover) if rcover > 0 else 0.0,
+            "quota": node_quota_status(ob, now, rec) if ob is not None else None,
             "first_at": rec["first_at"],
             "last_at": rec["last_at"],
             "has_data": bool(rec["rx"] or rec["tx"]),
@@ -3517,6 +4837,27 @@ def traffic_snapshot(now=None):
         if ob is not None:
             recent[kind][0] += rrx
             recent[kind][1] += rtx
+
+    # 没有任何流量记录的节点也要出现在 API 里，卡片才能显示 0 B 和配额。
+    for name, ob in outbounds.items():
+        if name in nodes:
+            continue
+        empty = _traffic_new_record(now)
+        direct = is_direct_node(ob)
+        nodes[name] = {
+            "type": ob.get("type") or "direct",
+            "direct": direct,
+            "total_rx": 0,
+            "total_tx": 0,
+            "recent_rx_bytes": 0.0,
+            "recent_tx_bytes": 0.0,
+            "recent_rx_bps": 0.0,
+            "recent_tx_bps": 0.0,
+            "quota": node_quota_status(ob, now, empty),
+            "first_at": 0.0,
+            "last_at": 0.0,
+            "has_data": False,
+        }
 
     charts = {}
     cutoff = now - TRAFFIC_CHART_SECONDS
@@ -3567,6 +4908,459 @@ def traffic_snapshot(now=None):
         "series": series,
         "nodes": nodes,
     }
+
+
+# ------------------------------------------------------------------
+# 节点周期流量上限
+# ------------------------------------------------------------------
+def _quota_period_start(period, now):
+    today = datetime.date.fromtimestamp(now)
+    if period == "day":
+        return today
+    if period == "week":
+        return today - datetime.timedelta(days=today.weekday())
+    if period == "month":
+        return today.replace(day=1)
+    return None
+
+
+def node_quota_status(ob, now=None, rec=None):
+    """返回节点的周期用量 / 上限；直连节点或未设置上限时返回 None。"""
+    if not isinstance(ob, dict) or is_direct_node(ob):
+        return None
+    now = time.time() if now is None else now
+    try:
+        limit = float(ob.get("quota_mb", -1))
+    except (TypeError, ValueError):
+        limit = -1.0
+    if limit < 0:
+        return None
+    period = ob.get("quota_period")
+    if period not in QUOTA_PERIODS:
+        period = DEFAULT_QUOTA_PERIOD
+    up = bool(ob.get("quota_up", True))
+    down = bool(ob.get("quota_down", True))
+    if rec is None:
+        rec = TRAFFIC.get(ob.get("name")) or _traffic_new_record(now)
+    if period == "forever":
+        raw_rx, raw_tx = rec["rx"], rec["tx"]
+        period_start = 0.0
+    else:
+        start_date = _quota_period_start(period, now)
+        start_key = start_date.isoformat()
+        raw_rx = sum((pair[0] for day, pair in (rec.get("daily") or {}).items()
+                      if day >= start_key), 0)
+        raw_tx = sum((pair[1] for day, pair in (rec.get("daily") or {}).items()
+                      if day >= start_key), 0)
+        period_start = datetime.datetime.combine(start_date, datetime.time.min).timestamp()
+    used_rx = raw_rx if down else 0
+    used_tx = raw_tx if up else 0
+    used = used_rx + used_tx
+    limit_bytes = limit * 1024.0 * 1024.0
+    exceeded = used >= limit_bytes
+    percent = (used / limit_bytes * 100.0) if limit_bytes > 0 else (100.0 if exceeded else 0.0)
+    return {
+        "limit_mb": limit,
+        "period": period,
+        "quota_up": up,
+        "quota_down": down,
+        "used_rx": used_rx,
+        "used_tx": used_tx,
+        "used": used,
+        "limit_bytes": limit_bytes,
+        "percent": min(100.0, max(0.0, percent)),
+        "exceeded": exceeded,
+        "period_start": period_start,
+    }
+
+
+def quota_exceeded_for(ob, now=None):
+    status = node_quota_status(ob, now)
+    return bool(status and status.get("exceeded")), status
+
+
+# ------------------------------------------------------------------
+# 页面通知 / 可选邮件告警
+# ------------------------------------------------------------------
+MAX_NOTIFICATIONS = 300
+NOTIFICATIONS = []
+NOTIFY_DEDUPE = {}
+NOTIFICATIONS_LOADED = False
+
+
+def _normalize_notification_undo(raw):
+    """校验并裁剪通知里携带的撤回信息。"""
+    if not isinstance(raw, dict):
+        return None
+    kind = str(raw.get("type") or "")
+    if kind == "auto_detect":
+        changes = []
+        for item in raw.get("changes") or []:
+            if not isinstance(item, dict):
+                continue
+            before = item.get("before")
+            after = item.get("after")
+            if not isinstance(before, dict) or not isinstance(after, dict):
+                continue
+            changes.append({
+                "id": str(item.get("id") or "")[:80],
+                "value": str(item.get("value") or "")[:253],
+                "before": {k: before[k] for k in AUTO_RULE_UNDO_FIELDS
+                           if k in before},
+                "after": {k: after[k] for k in AUTO_RULE_UNDO_FIELDS
+                          if k in after},
+            })
+        if not changes:
+            return None
+        return {"type": "auto_detect", "changes": changes[:MAX_AUTO_RULES]}
+    if kind == "default_switch":
+        before = str(raw.get("before") or "")[:120]
+        after = str(raw.get("after") or "")[:120]
+        if not before or not after:
+            return None
+        return {"type": "default_switch", "before": before, "after": after}
+    return None
+
+
+def load_notifications():
+    global NOTIFICATIONS, NOTIFICATIONS_LOADED
+    items = []
+    try:
+        with open(NOTIFICATIONS_PATH, encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, list):
+            for item in raw[-MAX_NOTIFICATIONS:]:
+                if not isinstance(item, dict):
+                    continue
+                items.append({
+                    "id": str(item.get("id") or ""),
+                    "at": float(item.get("at") or 0),
+                    "level": "info" if item.get("level") == "info" else "warning",
+                    "category": str(item.get("category") or ""),
+                    "title": str(item.get("title") or "")[:200],
+                    "message": str(item.get("message") or "")[:2000],
+                    "node": str(item.get("node") or "")[:120],
+                    "rule": str(item.get("rule") or "")[:160],
+                    "read": bool(item.get("read")),
+                    "email_sent": bool(item.get("email_sent")),
+                    "email_error": str(item.get("email_error") or "")[:300],
+                    "undo": _normalize_notification_undo(item.get("undo")),
+                    "undone": bool(item.get("undone")),
+                    "undone_at": float(item.get("undone_at") or 0),
+                    "undo_result": str(item.get("undo_result") or "")[:500],
+                })
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print(f"[notify] 读取通知失败: {e}", flush=True)
+    NOTIFICATIONS = items
+    NOTIFICATIONS_LOADED = True
+    return NOTIFICATIONS
+
+
+def save_notifications():
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        tmp = NOTIFICATIONS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(NOTIFICATIONS[-MAX_NOTIFICATIONS:], f,
+                      ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, NOTIFICATIONS_PATH)
+    except Exception as e:
+        print(f"[notify] 写入通知失败: {e}", flush=True)
+
+
+def unread_notification_count():
+    return sum(1 for item in NOTIFICATIONS if not item.get("read"))
+
+
+def _notification_email_settings():
+    if not C.get("notify_email_enabled", False):
+        return None
+    host = str(C.get("smtp_host") or "").strip()
+    to = str(C.get("notify_email_to") or "").strip()
+    if not host or not to:
+        return None
+    try:
+        port = int(C.get("smtp_port") or 587)
+    except (TypeError, ValueError):
+        port = 587
+    return {
+        "host": host,
+        "port": port,
+        "tls": bool(C.get("smtp_tls", True)),
+        "user": str(C.get("smtp_user") or "").strip(),
+        "password": str(C.get("smtp_password") or ""),
+        "from": str(C.get("notify_email_from") or C.get("smtp_user") or "").strip(),
+        "to": [x.strip() for x in re.split(r"[,;]", to) if x.strip()],
+    }
+
+
+def _smtp_send_sync(subject, body):
+    cfg = _notification_email_settings()
+    if not cfg:
+        raise RuntimeError("邮件通知未启用或缺少 SMTP 配置")
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = cfg["from"] or "proxy-console@localhost"
+    msg["To"] = ", ".join(cfg["to"])
+    msg.set_content(body)
+    if cfg["port"] == 465:
+        smtp = smtplib.SMTP_SSL(cfg["host"], cfg["port"], timeout=15)
+    else:
+        smtp = smtplib.SMTP(cfg["host"], cfg["port"], timeout=15)
+    try:
+        smtp.ehlo()
+        if cfg["tls"] and cfg["port"] != 465:
+            smtp.starttls()
+            smtp.ehlo()
+        if cfg["user"]:
+            smtp.login(cfg["user"], cfg["password"])
+        smtp.send_message(msg)
+    finally:
+        try:
+            smtp.quit()
+        except Exception:
+            pass
+
+
+async def _send_notification_email(record):
+    try:
+        subject = f"[Proxy Console] {record.get('level') == 'warning' and '警告' or '通知'}：{record.get('title')}"
+        body = "\n".join([
+            f"时间：{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(record.get('at') or time.time()))}",
+            f"级别：{record.get('level')}",
+            f"类别：{record.get('category')}",
+            f"节点：{record.get('node') or '—'}",
+            f"规则：{record.get('rule') or '—'}",
+            "",
+            record.get("message") or "",
+        ])
+        await asyncio.to_thread(_smtp_send_sync, subject, body)
+        record["email_sent"] = True
+        record["email_error"] = ""
+    except Exception as e:
+        record["email_error"] = f"{type(e).__name__}: {e}"[:300]
+        print(f"[notify] 邮件发送失败: {e}", flush=True)
+    save_notifications()
+
+
+def add_notification(level, category, title, message, node="", rule="",
+                     dedupe_key=None, cooldown=300, undo=None):
+    """写入页面通知，并在配置了 SMTP 时异步发邮件。"""
+    global NOTIFICATIONS
+    now = time.time()
+    if dedupe_key:
+        last = NOTIFY_DEDUPE.get(dedupe_key)
+        if last is not None and now - last < cooldown:
+            return None
+        NOTIFY_DEDUPE[dedupe_key] = now
+    record = {
+        "id": f"{int(now * 1000)}-{secrets.token_hex(3)}",
+        "at": now,
+        "level": "info" if level == "info" else "warning",
+        "category": str(category or "")[:80],
+        "title": str(title or "")[:200],
+        "message": str(message or "")[:2000],
+        "node": str(node or "")[:120],
+        "rule": str(rule or "")[:160],
+        "read": False,
+        "email_sent": False,
+        "email_error": "",
+        "undo": _normalize_notification_undo(undo),
+        "undone": False,
+        "undone_at": 0.0,
+        "undo_result": "",
+    }
+    NOTIFICATIONS.append(record)
+    if len(NOTIFICATIONS) > MAX_NOTIFICATIONS:
+        NOTIFICATIONS = NOTIFICATIONS[-MAX_NOTIFICATIONS:]
+    save_notifications()
+    if _notification_email_settings():
+        try:
+            asyncio.create_task(_send_notification_email(record))
+        except RuntimeError:
+            pass
+    print(f"[notify] {title}：{message}", flush=True)
+    return record
+
+
+async def _undo_auto_detect_changes(undo):
+    """撤回一次自动检测对自动规则出口的切换。"""
+    changes = undo.get("changes") or []
+    restored, skipped = [], []
+    already = 0
+    async with LEARN_LOCK:
+        for change in changes:
+            if not isinstance(change, dict):
+                continue
+            rid = str(change.get("id") or "").strip()
+            current = next(
+                (r for r in C.get("rules", [])
+                 if isinstance(r, dict) and rid and r.get("id") == rid),
+                None)
+            if current is None:
+                skipped.append(str(change.get("value") or rid or "未知规则"))
+                continue
+            before = change.get("before")
+            after = change.get("after")
+            if not isinstance(before, dict) or not isinstance(after, dict):
+                continue
+            if _auto_rule_undo_matches(current, before):
+                already += 1
+                continue
+            if not _auto_rule_undo_matches(current, after):
+                skipped.append(str(current.get("value") or rid or "未知规则"))
+                continue
+            for key in AUTO_RULE_UNDO_FIELDS:
+                if key in before:
+                    current[key] = before[key]
+                else:
+                    current.pop(key, None)
+            if (current.get("kind") or "proxy") == "direct":
+                mark_auto_direct_verified(current)
+            else:
+                forget_auto_direct_verified(current)
+            restored.append(str(current.get("value") or rid or "未知规则"))
+        if restored:
+            bump_config_rev()
+            try:
+                save_config(C)
+            except Exception as e:
+                print(f"[notify] 撤回自动检测结果写入配置失败: {e}", flush=True)
+    return {"changed": len(restored), "skipped": skipped, "already": already}
+
+
+async def _undo_default_switch_change(undo):
+    """撤回一次默认代理自动切换。"""
+    before = str(undo.get("before") or "")
+    after = str(undo.get("after") or "")
+    if not before or not after:
+        return {"changed": 0, "skipped": ["缺少原默认出口信息"], "already": 0}
+    async with LEARN_LOCK:
+        current = str(C.get("final_outbound") or "")
+        if current == before:
+            return {"changed": 0, "skipped": [], "already": 1}
+        if current != after:
+            return {"changed": 0,
+                    "skipped": [f"默认出口已变为 {current or '空'}"],
+                    "already": 0}
+        if find_outbound(before) is None:
+            return {"changed": 0,
+                    "skipped": [f"原默认出口 {before} 已不存在"],
+                    "already": 0}
+        C["final_outbound"] = before
+        bump_config_rev()
+        try:
+            save_config(C)
+        except Exception as e:
+            print(f"[notify] 撤回默认代理切换写入配置失败: {e}", flush=True)
+    return {"changed": 1, "skipped": [], "already": 0}
+
+
+async def undo_notification(notification_id):
+    """撤回某条通知对应的变更操作。"""
+    nid = str(notification_id or "").strip()
+    if not nid:
+        return {"ok": False, "error": "缺少通知 id"}
+    notice = next((n for n in NOTIFICATIONS
+                   if str(n.get("id") or "") == nid), None)
+    if notice is None:
+        return {"ok": False, "error": "通知不存在"}
+    if notice.get("undone"):
+        return {"ok": False, "error": "该变更已经撤回"}
+    undo = notice.get("undo")
+    if not isinstance(undo, dict):
+        return {"ok": False, "error": "该通知没有可撤回的变更"}
+    kind = str(undo.get("type") or "")
+    if kind == "auto_detect":
+        result = await _undo_auto_detect_changes(undo)
+    elif kind == "default_switch":
+        result = await _undo_default_switch_change(undo)
+    else:
+        return {"ok": False, "error": "不支持的撤回类型"}
+    changed = int(result.get("changed") or 0)
+    skipped = [str(x) for x in (result.get("skipped") or [])]
+    if changed == 0 and skipped:
+        msg = "无法撤回：" + "、".join(skipped[:3])
+        if len(skipped) > 3:
+            msg += f" 等 {len(skipped)} 条"
+        notice["undo_result"] = msg[:500]
+        save_notifications()
+        return {"ok": False, "error": msg, "message": msg}
+    if changed:
+        msg = f"已撤回 {changed} 条变更"
+        if skipped:
+            msg += f"，跳过 {len(skipped)} 条（" + "、".join(skipped[:3])
+            if len(skipped) > 3:
+                msg += f" 等 {len(skipped)} 条"
+            msg += "）"
+    elif result.get("already"):
+        msg = "无需撤回：当前已是原状态"
+    else:
+        msg = "已撤回变更"
+    notice["undone"] = True
+    notice["undone_at"] = time.time()
+    notice["undo_result"] = msg[:500]
+    save_notifications()
+    print(f"[notify] 已撤回通知「{notice.get('title') or nid}」：{msg}",
+          flush=True)
+    return {"ok": True, "message": msg, "changed": changed,
+            "skipped": skipped[:20], "config_rev": CONFIG_REV}
+
+
+def _public_notification(item):
+    rec = dict(item)
+    rec.pop("undo", None)
+    rec["can_undo"] = bool(item.get("undo")) and not item.get("undone")
+    return rec
+
+
+def notification_payload(limit=100):
+    items = sorted(NOTIFICATIONS, key=lambda x: x.get("at") or 0, reverse=True)
+    return {
+        "notifications": [_public_notification(x)
+                          for x in items[:max(1, min(int(limit),
+                                                     MAX_NOTIFICATIONS))]],
+        "unread": unread_notification_count(),
+    }
+
+
+def mark_notifications_read(ids=None):
+    wanted = {str(x) for x in ids} if isinstance(ids, list) and ids else None
+    changed = False
+    for item in NOTIFICATIONS:
+        if item.get("read"):
+            continue
+        if wanted is None or item.get("id") in wanted:
+            item["read"] = True
+            changed = True
+    if changed:
+        save_notifications()
+    return changed
+
+
+def clear_notifications():
+    global NOTIFICATIONS
+    if NOTIFICATIONS:
+        NOTIFICATIONS = []
+        save_notifications()
+    return True
+
+
+async def send_test_email():
+    if not C.get("notify_email_enabled", False):
+        return False, "请先开启邮件通知"
+    if not _notification_email_settings():
+        return False, "请填写 SMTP 服务器和收件邮箱"
+    try:
+        await asyncio.to_thread(
+            _smtp_send_sync,
+            "[Proxy Console] 测试邮件",
+            "这是一封来自 Proxy Console 的测试邮件。收到它说明 SMTP 配置可用。")
+        return True, ""
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
 
 
 # ------------------------------------------------------------------
@@ -4173,15 +5967,19 @@ class _TunnelConn:
             pass
 
 
-async def _open_https_tunnel(ob, host, port, timeout):
+async def _open_https_tunnel(ob, host, port, timeout, verify=False):
     reader, writer = await asyncio.wait_for(establish(ob, host, port), timeout)
     ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    if verify:
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+    else:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
     incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
     sslobj = ctx.wrap_bio(
         incoming, outgoing, server_side=False,
-        server_hostname=None if _is_ip(host) else host,
+        server_hostname=host if verify else (None if _is_ip(host) else host),
     )
     conn = _TunnelConn(reader, writer, sslobj, incoming, outgoing)
     try:
@@ -4189,7 +5987,7 @@ async def _open_https_tunnel(ob, host, port, timeout):
         await conn.handshake()
     except BaseException:
         # 握手被重置/超时时把底层连接关掉，避免探测失败后泄漏 socket
-        conn.close()
+        await conn.close()
         raise
     return conn
 
@@ -4488,11 +6286,23 @@ def _install_windows_console_cleanup():
         WIN_CTRL_HANDLER = None
 
 
+async def auto_rule_self_check_task():
+    """服务启动后做一次自动规则自检，不阻塞代理端口启动。"""
+    try:
+        await asyncio.sleep(3)
+        await self_check_auto_rules(probe=True)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        print(f"[selfcheck] 自动规则自检失败: {type(e).__name__}: {e}", flush=True)
+
+
 async def main():
     global C
     C = load_config()
     load_node_stats()
     load_traffic_stats()
+    load_notifications()
     wh, wp = parse_listen(C["web_listen"])
     ph, pp = parse_listen(C["proxy_listen"])
 
@@ -4521,6 +6331,7 @@ async def main():
     sb_watchdog = asyncio.create_task(singbox_watchdog())
     traffic_task = asyncio.create_task(traffic_watchdog())
     success_flusher = asyncio.create_task(success_counter_flusher())
+    selfcheck_task = asyncio.create_task(auto_rule_self_check_task())
 
     print("=" * 52, flush=True)
     print("  Proxy Console", flush=True)
@@ -4570,6 +6381,9 @@ async def main():
         watchdog.cancel()
         sb_watchdog.cancel()
         traffic_task.cancel()
+        selfcheck_task.cancel()
+        if AUTO_DETECT_TASK is not None:
+            AUTO_DETECT_TASK.cancel()
         stop_hysteria()
         stop_singbox()
         save_traffic_stats()

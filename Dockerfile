@@ -17,7 +17,8 @@ COPY singbox-bin /usr/local/bin/sing-box
 RUN chmod +x /usr/local/bin/sing-box
 
 ENV DATA_DIR=/data \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    TZ=Asia/Shanghai
 RUN mkdir -p /data
 
 EXPOSE 1080 8080

@@ -120,6 +120,84 @@ class TrafficStatsTest(unittest.TestCase):
         self.assertEqual(second[1], 0.0)         # 这一分钟没有代理流量
         self.assertAlmostEqual(second[3], 20.0)
 
+    def test_quota_periods_and_direction_selection(self):
+        px = main.C["outbounds"][1]
+        px.update({"quota_mb": 10, "quota_period": "day",
+                   "quota_up": True, "quota_down": True})
+        day = self.t0
+        prev_day = day - 86400
+        old_day = day - 10 * 86400
+        main.add_traffic("px", "rx", 6 * 1024 * 1024, "proxy", at=day)
+        main.add_traffic("px", "tx", 2 * 1024 * 1024, "proxy", at=day)
+        main.add_traffic("px", "rx", 20 * 1024 * 1024, "proxy", at=prev_day)
+        main.add_traffic("px", "rx", 30 * 1024 * 1024, "proxy", at=old_day)
+        rec = main.TRAFFIC["px"]
+
+        st = main.node_quota_status(px, now=day + 1, rec=rec)
+        self.assertEqual(st["used"], 8 * 1024 * 1024)   # 今天只算 6+2
+        self.assertFalse(st["exceeded"])
+
+        px["quota_mb"] = 5
+        st = main.node_quota_status(px, now=day + 1, rec=rec)
+        self.assertTrue(st["exceeded"])
+
+        px["quota_down"] = False       # 只把上传计入上限
+        px["quota_up"] = True
+        px["quota_mb"] = 10
+        st = main.node_quota_status(px, now=day + 1, rec=rec)
+        self.assertEqual(st["used"], 2 * 1024 * 1024)
+
+        px["quota_period"] = "week"
+        st = main.node_quota_status(px, now=day + 1, rec=rec)
+        self.assertEqual(st["used"], 2 * 1024 * 1024)   # 今天 + 昨天，上传都计入
+
+        px["quota_period"] = "month"
+        px["quota_down"] = True
+        st = main.node_quota_status(px, now=day + 1, rec=rec)
+        self.assertGreaterEqual(st["used"], 28 * 1024 * 1024)  # 今天 + 昨天 + 10 天前
+
+        px["quota_period"] = "forever"
+        st = main.node_quota_status(px, now=day + 1, rec=rec)
+        self.assertGreaterEqual(st["used"], 58 * 1024 * 1024)
+
+        excluded, status = main.quota_exceeded_for(px, now=day + 1)
+        self.assertTrue(excluded)
+        self.assertEqual(status["period"], "forever")
+
+    def test_nodes_without_traffic_are_included(self):
+        main.C["outbounds"].append({
+            "name": "idle", "type": "http", "server": "127.0.0.1", "port": 9,
+            "quota_mb": 10, "quota_period": "day",
+            "quota_up": True, "quota_down": True, "auto_switch": True,
+        })
+        snap = main.traffic_snapshot(now=self.t0)
+        self.assertIn("idle", snap["nodes"])
+        idle = snap["nodes"]["idle"]
+        self.assertFalse(idle["has_data"])
+        self.assertEqual(idle["total_rx"], 0)
+        self.assertEqual(idle["quota"]["limit_mb"], 10)
+        self.assertFalse(idle["quota"]["exceeded"])
+
+    def test_quota_unlimited_returns_none(self):
+        px = main.C["outbounds"][1]
+        px["quota_mb"] = -1
+        self.assertIsNone(main.node_quota_status(px, now=self.t0))
+
+    def test_save_and_load_keeps_daily_usage(self):
+        px = main.C["outbounds"][1]
+        px.update({"quota_mb": 100, "quota_period": "month"})
+        main.add_traffic("px", "rx", 1024 * 1024, "proxy", at=self.t0)
+        main.save_traffic_stats()
+        main.TRAFFIC.clear()
+        main.TRAFFIC_SERIES = {kind: main._traffic_new_series()
+                               for kind in main.TRAFFIC_KINDS}
+        main.load_traffic_stats()
+        rec = main.TRAFFIC["px"]
+        day = main._traffic_day(self.t0)
+        self.assertEqual(rec["daily"][day][0], 1024 * 1024)
+        st = main.node_quota_status(px, now=self.t0 + 1, rec=rec)
+        self.assertEqual(st["used"], 1024 * 1024)
+
     def test_save_and_load_roundtrip(self):
         self._add("px", "rx", 1234, "proxy", self.t0)
         self._add("px", "tx", 4321, "proxy", self.t0)
@@ -176,3 +254,53 @@ class TrafficStatsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NotificationTests(unittest.TestCase):
+    def setUp(self):
+        self._cfg = main.C
+        main.C = dict(CONFIG)
+        main.C.update({"notify_email_enabled": False, "smtp_host": "",
+                       "smtp_port": 587, "smtp_tls": True, "smtp_user": "",
+                       "smtp_password": "", "notify_email_from": "",
+                       "notify_email_to": ""})
+        main.NOTIFICATIONS.clear()
+        main.NOTIFY_DEDUPE.clear()
+
+    def tearDown(self):
+        main.C = self._cfg
+        main.NOTIFICATIONS.clear()
+        main.NOTIFY_DEDUPE.clear()
+
+    def test_add_dedupe_mark_read_and_clear(self):
+        r1 = main.add_notification("warning", "test", "测试告警", "第一条",
+                                   node="px", dedupe_key="k1", cooldown=999)
+        self.assertIsNotNone(r1)
+        r2 = main.add_notification("warning", "test", "重复告警", "第二条",
+                                    node="px", dedupe_key="k1", cooldown=999)
+        self.assertIsNone(r2)
+        self.assertEqual(main.unread_notification_count(), 1)
+        self.assertEqual(main.notification_payload()["unread"], 1)
+
+        self.assertTrue(main.mark_notifications_read())
+        self.assertEqual(main.unread_notification_count(), 0)
+        self.assertFalse(main.mark_notifications_read())
+
+        main.clear_notifications()
+        self.assertEqual(main.NOTIFICATIONS, [])
+        self.assertEqual(main.notification_payload()["notifications"], [])
+
+    def test_email_disabled_has_no_settings(self):
+        self.assertIsNone(main._notification_email_settings())
+
+    def test_validate_email_settings(self):
+        cfg = json.loads(json.dumps(CONFIG))
+        cfg.update({"test_target": "1.1.1.1:443", "notify_email_enabled": True,
+                    "smtp_host": "", "smtp_port": 587, "smtp_tls": True,
+                    "smtp_user": "", "smtp_password": "",
+                    "notify_email_from": "", "notify_email_to": ""})
+        self.assertIn("SMTP 服务器", main.validate_config(cfg))
+        cfg["smtp_host"] = "smtp.example.com"
+        self.assertIn("收件邮箱", main.validate_config(cfg))
+        cfg["notify_email_to"] = "a@example.com"
+        self.assertIsNone(main.validate_config(cfg))

@@ -121,6 +121,7 @@ class RuleShareTests(unittest.IsolatedAsyncioTestCase):
         main.C = main.load_config()
         main.CONFIG_REV = 7
         main.SHARE_FAILS.clear()
+        main.CLIENT_DIRECT_FAILURES.clear()
 
     async def request(self, path, method="GET", headers=None, peer="127.0.0.1"):
         writer = FakeWriter(peer=peer)
@@ -155,6 +156,65 @@ class RuleShareTests(unittest.IsolatedAsyncioTestCase):
         values = [i["value"] for i in payload["direct"] + payload["proxy"]]
         self.assertEqual(values.count("direct.test"), 1)
         self.assertIn({"type": "domain", "value": "direct.test"}, payload["direct"])
+
+    def test_auto_direct_rules_are_not_shared(self):
+        main.C["rules"].append({
+            "id": "auto-direct", "type": "domain-suffix",
+            "value": "auto-direct.test", "outbound": "DIRECT", "enabled": True,
+            "auto": True, "kind": "direct",
+        })
+        main.C["rules"].append({
+            "id": "auto-proxy", "type": "domain-suffix",
+            "value": "auto-proxy.test", "outbound": "PROXY", "enabled": True,
+            "auto": True, "kind": "proxy",
+        })
+        payload = main.build_rule_share_payload()
+        direct = {(i["type"], i["value"]) for i in payload["direct"]}
+        proxy = {(i["type"], i["value"]) for i in payload["proxy"]}
+        # 自动学到的直连规则只保留在后端，避免覆盖浏览器自己的直连失败学习
+        self.assertNotIn(("domain-suffix", "auto-direct.test"), direct | proxy)
+        self.assertIn(("domain-suffix", "auto-proxy.test"), proxy)
+
+    def test_stable_or_manual_auto_direct_rules_are_shared(self):
+        main.C["rules"].extend([
+            {"id": "auto-stable", "type": "domain-suffix",
+             "value": "www.bilibili.com", "outbound": "DIRECT", "enabled": True,
+             "auto": True, "kind": "direct", "success_count": 8, "fail_count": 0},
+            {"id": "auto-manual", "type": "domain-suffix",
+             "value": "manual-direct.test", "outbound": "DIRECT", "enabled": True,
+             "auto": True, "kind": "direct", "manual": True},
+            {"id": "auto-restored", "type": "domain-suffix",
+             "value": "i2.hdslb.com", "outbound": "DIRECT", "enabled": True,
+             "auto": True, "kind": "direct",
+             "remark": main.AUTO_SELF_CHECK_REMARK},
+        ])
+        payload = main.build_rule_share_payload()
+        direct = {(i["type"], i["value"]) for i in payload["direct"]}
+        proxy = {(i["type"], i["value"]) for i in payload["proxy"]}
+        for value in ("www.bilibili.com", "manual-direct.test", "i2.hdslb.com"):
+            self.assertIn(("domain-suffix", value), direct)
+            self.assertNotIn(("domain-suffix", value), proxy)
+
+    async def test_client_reported_direct_failure_demotes_auto_direct_rule(self):
+        main.C["rules"].append({
+            "id": "auto-avatars", "type": "domain-suffix",
+            "value": "avatars.githubusercontent.com", "outbound": "DIRECT",
+            "enabled": True, "auto": True, "kind": "direct",
+        })
+        status, _, body = await self.request(
+            f"/api/rule-share?password={TOKEN}",
+            headers={"X-Client-Proxy-Hosts":
+                     "avatars.githubusercontent.com,camo.githubusercontent.com"})
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertNotIn("avatars.githubusercontent.com",
+                         {i["value"] for i in data["direct"]})
+        self.assertIn("avatars.githubusercontent.com",
+                      {i["value"] for i in data["proxy"]})
+        rule = next(r for r in main.C["rules"] if r["id"] == "auto-avatars")
+        self.assertEqual(rule["kind"], "proxy")
+        self.assertEqual(rule["outbound"], "PROXY")
+        self.assertIn("浏览器直连失败", rule["remark"])
 
     async def test_query_password_returns_rules(self):
         status, headers, body = await self.request(
@@ -221,6 +281,8 @@ class RuleShareTests(unittest.IsolatedAsyncioTestCase):
             "/api/rule-share", method="OPTIONS")
         self.assertEqual(status, 204)
         self.assertEqual(headers["access-control-allow-origin"], "*")
+        self.assertIn("x-client-proxy-hosts",
+                      headers["access-control-allow-headers"].lower())
 
     def test_old_config_without_share_fields_defaults_to_disabled(self):
         cfg = dict(BASE_CONFIG)
