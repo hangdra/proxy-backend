@@ -129,25 +129,21 @@ class RuleShareTests(unittest.IsolatedAsyncioTestCase):
         await main.handle_web(reader, writer)
         return parse_response(writer.data)
 
-    def test_payload_has_only_direct_and_proxy(self):
+    def test_payload_contains_only_proxy_rules(self):
         payload = main.build_rule_share_payload()
         self.assertEqual(set(payload), {"direct", "proxy"})
 
-        direct = {(i["type"], i["value"]) for i in payload["direct"]}
         proxy = {(i["type"], i["value"]) for i in payload["proxy"]}
-        self.assertIn(("domain-suffix", "localhost"), direct)
-        self.assertIn(("ip-cidr", "127.0.0.1/32"), direct)
-        self.assertIn(("ip-cidr", "10.0.0.0/8"), direct)
-        self.assertIn(("domain", "direct.test"), direct)
-        self.assertIn(("domain-keyword", "ads"), direct)
-        # 绕过列表优先：example.com 不再出现在代理部分
-        self.assertIn(("domain-suffix", "example.com"), direct)
-        self.assertNotIn(("domain-suffix", "example.com"), proxy)
-        self.assertIn(("ip-cidr", "8.8.8.0/24"), proxy)
-        # 停用的规则不共享；规则的顺序保持不变
-        self.assertNotIn(("domain-suffix", "disabled.test"), direct | proxy)
-        self.assertEqual([i["value"] for i in payload["direct"]][-2:],
-                         ["direct.test", "ads"])
+        # 扩展只同步代理规则：直连、绕过列表、停用规则都不下发
+        self.assertEqual(payload["direct"], [])
+        self.assertEqual(proxy, {
+            ("domain-suffix", "example.com"),
+            ("ip-cidr", "8.8.8.0/24"),
+        })
+        self.assertNotIn(("domain", "direct.test"), proxy)
+        self.assertNotIn(("domain-keyword", "ads"), proxy)
+        self.assertNotIn(("domain-suffix", "localhost"), proxy)
+        self.assertNotIn(("domain-suffix", "disabled.test"), proxy)
 
     def test_payload_deduplicates_identical_matchers(self):
         main.C["rules"].append({"id": "dup", "type": "domain", "value": "direct.test",
@@ -155,7 +151,7 @@ class RuleShareTests(unittest.IsolatedAsyncioTestCase):
         payload = main.build_rule_share_payload()
         values = [i["value"] for i in payload["direct"] + payload["proxy"]]
         self.assertEqual(values.count("direct.test"), 1)
-        self.assertIn({"type": "domain", "value": "direct.test"}, payload["direct"])
+        self.assertIn({"type": "domain", "value": "direct.test"}, payload["proxy"])
 
     def test_auto_direct_rules_are_not_shared(self):
         main.C["rules"].append({
@@ -175,7 +171,7 @@ class RuleShareTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(("domain-suffix", "auto-direct.test"), direct | proxy)
         self.assertIn(("domain-suffix", "auto-proxy.test"), proxy)
 
-    def test_stable_or_manual_auto_direct_rules_are_shared(self):
+    def test_all_auto_direct_rules_are_never_shared(self):
         main.C["rules"].extend([
             {"id": "auto-stable", "type": "domain-suffix",
              "value": "www.bilibili.com", "outbound": "DIRECT", "enabled": True,
@@ -192,7 +188,7 @@ class RuleShareTests(unittest.IsolatedAsyncioTestCase):
         direct = {(i["type"], i["value"]) for i in payload["direct"]}
         proxy = {(i["type"], i["value"]) for i in payload["proxy"]}
         for value in ("www.bilibili.com", "manual-direct.test", "i2.hdslb.com"):
-            self.assertIn(("domain-suffix", value), direct)
+            self.assertNotIn(("domain-suffix", value), direct)
             self.assertNotIn(("domain-suffix", value), proxy)
 
     async def test_client_reported_direct_failure_demotes_auto_direct_rule(self):
@@ -224,7 +220,7 @@ class RuleShareTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("etag", headers)
         data = json.loads(body)
         self.assertEqual(set(data), {"direct", "proxy"})
-        self.assertTrue(data["direct"])
+        self.assertEqual(data["direct"], [])
         self.assertTrue(data["proxy"])
 
     async def test_bearer_and_header_passwords(self):

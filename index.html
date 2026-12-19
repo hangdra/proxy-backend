@@ -662,7 +662,7 @@ select{cursor:pointer;appearance:none;
           <span class="auto-count" id="autoDirectCount">0</span>
         </div>
         <div class="auto-list" id="autoDirectList"></div>
-        <div class="auto-note">命中直连规则且连接成功 → 成功次数 +1（每 20 秒合并保存一次）；连接失败 → 失败次数 +1，该次请求临时改走默认代理出口，规则本身仍保持直连。失败率 = 失败 /（成功 + 失败），用来判断这条规则到底该不该走代理。</div>
+        <div class="auto-note">命中直连规则且连接成功 → 成功次数 +1（每 20 秒合并保存一次）；连接失败、直连返回 403/404 拦截页，或浏览器上报直连失败 → 失败次数 +1，该次请求临时改走默认代理出口；累计到阈值后自动降级为代理规则。失败率 = 失败 /（成功 + 失败），用来判断这条规则到底该不该走代理。</div>
       </div>
     </div>
   </section>
@@ -3042,6 +3042,7 @@ const NOTIF_CATEGORY_LABEL = {
   network_down: '网络中断',
   network_up: '网络恢复',
   auto_detect: '自动检测',
+  auto_self_check: '自动巡检',
 };
 
 function updateNotifBadge(n) {
@@ -5407,6 +5408,14 @@ function autoCheckPriority(r) {
   return 0;
 }
 
+function autoTrialTag(r) {
+  if (autoKind(r) !== 'direct' || !r.direct_trial) return '';
+  const trial = r.direct_trial;
+  const done = Number(trial.attempts) || 0;
+  const limit = Number(trial.limit) || 50;
+  return `<span class="tag ok" title="自动巡检改为直连后的消费者调用观察；任意一次失败都会立即回滚">直连观察 ${done}/${limit}</span>`;
+}
+
 function autoRuleCard(r, i, kind) {
   const fails = Number(r.fail_count) || 0;
   const succ = Number(r.success_count) || 0;
@@ -5432,6 +5441,7 @@ function autoRuleCard(r, i, kind) {
           <span class="tag">${esc(r.type)}</span>
           ${stats}
           ${autoCheckTag(r)}
+          ${autoTrialTag(r)}
           ${r.enabled ? '' : '<span class="tag">已停用</span>'}
         </div>
         <div class="card-sub">出口 <b>${esc(ruleOutboundText(r))}</b>${added ? ' · ' + added : ''}${lastSucc}${lastFail}</div>

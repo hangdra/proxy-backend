@@ -7,7 +7,7 @@ Proxy Console 后端
   · 配置持久化到 DATA_DIR/config.json
 仅依赖 Python 3.9+ 标准库。
 """
-import asyncio, base64, datetime, hashlib, ipaddress, json, os, re, secrets, shutil, signal, smtplib, socket, ssl, struct, subprocess, sys, time
+import asyncio, base64, contextvars, datetime, hashlib, ipaddress, json, os, re, secrets, shutil, signal, smtplib, socket, ssl, struct, subprocess, sys, time
 import urllib.request
 from email.message import EmailMessage
 from collections import deque
@@ -103,11 +103,36 @@ AUTO_DETECT_MESSAGE_LIMIT = 1950
 AUTO_DETECT_RUNNING = False
 AUTO_DETECT_SUMMARY = None
 AUTO_DETECT_TASK = None
+# 每 24 小时自动巡检「最近 3 天有流量的自动学习代理规则」。
+# 直连复测通过后先改为直连试用；在消费者真正使用该规则的前 50 次连接中，
+# 任意一次失败都会立刻回滚为代理，成功走完 50 次才结束试用。
+AUTO_RULE_PERIODIC_INTERVAL = 24 * 60 * 60
+AUTO_RULE_PERIODIC_TRAFFIC_WINDOW = 3 * 24 * 60 * 60
+AUTO_RULE_PERIODIC_TIMEOUT = 4.0
+AUTO_RULE_PERIODIC_CONCURRENCY = 8
+AUTO_RULE_PERIODIC_LIST_LIMIT = 8
+AUTO_RULE_PERIODIC_MESSAGE_LIMIT = 1950
+AUTO_RULE_PERIODIC_SUMMARY = None
+AUTO_DIRECT_TRIAL_LIMIT = 50
+AUTO_RULE_PERIODIC_REMARK_DIRECT = "自动巡检：直连复测通过，已改为直连分流"
+AUTO_RULE_PERIODIC_REMARK_CONFIRMED = "自动巡检：前50次连接无失败，已确认直连分流"
+# 试用回滚只需要恢复这些被巡检改写的字段。success_count / last_success_at
+# 是使用记录，保留下来继续作为规则稳定性的依据。
+AUTO_DIRECT_TRIAL_BEFORE_FIELDS = (
+    "outbound", "kind", "remark", "fail_count", "demoted_at", "self_check_at",
+)
+# 成功建立隧道后记录该规则最近一次有流量的时间（3 天窗口筛选依据）。
+# 最多 30 秒更新一次配置，避免每一条连接都触发落盘。
+AUTO_RULE_TRAFFIC_MARK_INTERVAL = 30.0
+RULE_TRAFFIC_DIRTY = set()
+# 当前异步任务本次命中（或刚学会）的规则；open_tunnel 成功返回后据此记录流量。
+_CURRENT_TUNNEL_RULE = contextvars.ContextVar(
+    "proxy_console_current_tunnel_rule", default=None)
 # 通知撤回：记录自动检测改过的规则字段，撤回时只恢复这些字段。
 AUTO_RULE_UNDO_FIELDS = (
     "outbound", "kind", "remark", "fail_count", "demoted_at",
     "self_check_at", "last_check_result", "last_check_from",
-    "last_check_at", "manual",
+    "last_check_at", "manual", "direct_trial",
 )
 # 判断规则是否仍是“那次检测之后”的状态，避免撤回覆盖用户后来的修改。
 AUTO_RULE_UNDO_MATCH_FIELDS = ("outbound", "kind", "manual")
@@ -1089,46 +1114,17 @@ def select_outbound(host):
     return find_direct_outbound(), {"reason": "fallback"}
 
 
-def _bypass_share_matcher(entry):
-    """把绕过列表条目转成扩展可理解的分流匹配项。"""
-    e = normalize_host(str(entry or "")).lstrip("*").lstrip(".")
-    if not e:
-        return None
-    if "/" in e:
-        try:
-            net = ipaddress.ip_network(e, strict=False)
-        except ValueError:
-            return None
-        return {"type": "ip-cidr", "value": str(net)}
-    try:
-        ip = ipaddress.ip_address(e)
-    except ValueError:
-        # 绕过列表的域名条目按后缀匹配（localhost 也包含 *.localhost）。
-        return {"type": "domain-suffix", "value": e}
-    return {"type": "ip-cidr", "value": f"{ip}/{32 if ip.version == 4 else 128}"}
-
-
 def build_rule_share_payload():
-    """构造共享给扩展的规则数据：只有 direct / proxy 两部分。
+    """构造共享给扩展的规则数据：只下发代理规则。
 
-    - 绕过列表中的条目始终直连，归入 direct；
-    - 启用的分流规则按实际生效出口归类（直连节点 -> direct，其余 -> proxy）；
-    - 同一匹配项在直连、代理中最多出现一次，先出现的（优先级更高）为准。
+    自动学到的直连规则和手动/绕过直连规则都不下发。扩展一旦拿到直连规则，
+    就会把对应域名固定直连：浏览器真实直连失败（例如被运营商拦截返回
+    403/404）时既不尝试代理，也不会把失败上报给后端，只能一直卡在直连。
+    `direct` 保留为空数组只为兼容旧版扩展的响应结构；扩展也不应该再同步
+    或使用直连规则。没有命中代理规则的域名由扩展先尝试直连、失败后再探测
+    代理。
     """
-    direct, proxy, seen = [], [], set()
-
-    def add(bucket, item):
-        key = (item["type"], item["value"].lower())
-        if key in seen:
-            return
-        seen.add(key)
-        bucket.append(item)
-
-    for entry in C.get("bypass_domains") or []:
-        item = _bypass_share_matcher(entry)
-        if item:
-            add(direct, item)
-
+    proxy, seen = [], set()
     for r in C.get("rules") or []:
         if not isinstance(r, dict) or not r.get("enabled", True):
             continue
@@ -1144,19 +1140,16 @@ def build_rule_share_payload():
             except ValueError:
                 continue
         ob = resolve_rule_outbound(r.get("outbound"))
-        if ob is None:
+        if ob is None or is_direct_node(ob):
+            # 直连规则（包括自动学到的直连）只保留在后端，不约束浏览器。
             continue
-        if r.get("auto") and is_direct_node(ob) and not _auto_direct_is_protected(r):
-            # 自动学到的直连规则只作为后端自己的直连缓存，不下发给客户端。
-            # 扩展拿到 direct 后会停用自己的「直连失败自动代理」，而后端的一次
-            # TLS 探测成功不代表浏览器实际网络（DNS / IPv6 / 线路抖动）也能直连；
-            # 下发这种规则会让浏览器被永久强制直连，页面图片/正文全部失败。
-            # 例外：已经多次直连成功、用户手动改回直连或自检恢复的规则，
-            # 有足够证据下发为 direct，让扩展同步清理自己学到的代理列表。
+        key = (rtype, value.lower())
+        if key in seen:
             continue
-        add(direct if is_direct_node(ob) else proxy, {"type": rtype, "value": value})
+        seen.add(key)
+        proxy.append({"type": rtype, "value": value})
 
-    return {"direct": direct, "proxy": proxy}
+    return {"direct": [], "proxy": proxy}
 
 
 def bump_config_rev():
@@ -1314,6 +1307,11 @@ def _probe_response_usable(sig):
     return bool(sig) and int(sig.get("status") or 0) < 500
 
 
+# 直连探测拿到这些状态码时不能算“直连成功”：它们往往是运营商/网关的
+# 拦截页（例如 b111.net 直连一直 403/404），而不是网站真正可用的响应。
+DIRECT_PROBE_REJECT_STATUSES = frozenset({403, 404})
+
+
 async def _https_fetch_signature(ob, host, timeout=5.0, label="检测"):
     """通过指定出口做一次完整的 HTTPS GET（校验证书），返回响应摘要。
 
@@ -1352,11 +1350,24 @@ async def _direct_tls_ok(ob, target, timeout=5.0):
 
     先用带 SNI、校验证书的 TLS 握手排除 TCP 能连但 TLS 被重置 / 证书被劫持；
     再真正发送一次 HTTPS GET 并读回 HTTP 响应，排除握手后请求被拦截的情况。
+    直连返回 403/404 时还会通过默认代理出口再请求一次做对照：代理能拿到
+    正常且不同的响应才说明直连拿到的是拦截页，不能随便把 404 站点都改走代理。
     """
     if not ob or (ob.get("type") or "direct") != "direct":
         return True
     sig = await _https_fetch_signature(ob, target, timeout, label="直连")
-    return _probe_response_usable(sig)
+    if not _probe_response_usable(sig):
+        return False
+    if int(sig.get("status") or 0) not in DIRECT_PROBE_REJECT_STATUSES:
+        return True
+    proxy = default_proxy_outbound()
+    if proxy is None:
+        return False
+    proxy_sig = await _https_fetch_signature(proxy, target, timeout, label="代理")
+    if not _probe_response_usable(proxy_sig):
+        # 代理也不可用时无法证明直连是拦截页，保留原来的页面
+        return True
+    return _response_signature_matches(sig, proxy_sig)
 
 
 def is_auto_direct_rule(rule):
@@ -1401,6 +1412,35 @@ def rule_outbound_is_direct(cfg, rule):
     return False
 
 
+def _normalize_direct_trial_metadata(rule):
+    """清理已经失效的直连试用标记；返回修正数量。
+
+    用户手动接管（manual / 手动修正）、把规则改回代理或关闭 auto 后，
+    旧试用不能再影响这条规则。合法的试用保留，并补齐进度字段。
+    """
+    trial = rule.get("direct_trial")
+    if trial is None:
+        return 0
+    if (not isinstance(trial, dict) or not rule.get("auto")
+            or (rule.get("kind") or "proxy") != "direct"
+            or rule.get("manual")
+            or "手动修正" in str(rule.get("remark") or "")
+            or not isinstance(trial.get("before"), dict)):
+        rule.pop("direct_trial", None)
+        return 1
+    fixed = 0
+    for key, default in (("attempts", 0), ("successes", 0),
+                         ("limit", AUTO_DIRECT_TRIAL_LIMIT)):
+        value = trial.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            trial[key] = default
+            fixed += 1
+    if not isinstance(trial.get("token"), str) or not trial.get("token"):
+        trial["token"] = secrets.token_hex(6)
+        fixed += 1
+    return fixed
+
+
 def normalize_auto_rule_metadata(cfg):
     """自检自动规则的基础字段，保证 kind 与 outbound 始终一致。
 
@@ -1409,7 +1449,13 @@ def normalize_auto_rule_metadata(cfg):
     """
     fixed = 0
     for r in (cfg or {}).get("rules") or []:
-        if not isinstance(r, dict) or not r.get("auto"):
+        if not isinstance(r, dict):
+            continue
+        if not r.get("auto"):
+            # 升级成手动 / 关闭自动规则后，旧试用必须一起清掉。
+            if r.get("direct_trial") is not None:
+                r.pop("direct_trial", None)
+                fixed += 1
             continue
         expected = "direct" if rule_outbound_is_direct(cfg, r) else "proxy"
         if r.get("kind") != expected:
@@ -1421,6 +1467,7 @@ def normalize_auto_rule_metadata(cfg):
             r["success_count"] = 0
         if not isinstance(r.get("created_at"), (int, float)):
             r["created_at"] = 0
+        fixed += _normalize_direct_trial_metadata(r)
     return fixed
 
 
@@ -1567,6 +1614,7 @@ def _demote_auto_direct_rule(rule, remark):
         return False
     rule["outbound"] = PROXY_ALIAS
     rule["kind"] = "proxy"
+    rule.pop("direct_trial", None)
     rule["fail_count"] = 0
     rule["demoted_at"] = time.time()
     rule["remark"] = remark
@@ -1575,26 +1623,50 @@ def _demote_auto_direct_rule(rule, remark):
 
 
 def record_client_direct_failures(hosts):
-    """登记浏览器报告的直连失败域名，并降级已经误学成直连的自动规则。"""
+    """登记浏览器报告的直连失败域名，并给命中的自动直连规则累计失败次数。
+
+    用户手动修正过的规则完全不改；其余自动直连规则（包括曾经多次直连
+    成功、自检恢复、自动检测恢复的“稳定”规则）也要把这次失败计入
+    ``fail_count``，不能因为历史成功记录就永远无视浏览器的持续失败报告。
+    普通规则一次报告就降级；稳定规则累计到 ``DEMOTE_AFTER_FAILURES`` 次
+    后再降级，避免一次偶发失败就贸然切走代理。
+    """
     if not hosts:
         return []
     now = time.monotonic()
     for h in hosts:
         CLIENT_DIRECT_FAILURES[h] = now + CLIENT_DIRECT_FAILURE_TTL
     changed = []
+    touched = False
     for rule in C.get("rules", []):
         if not is_auto_direct_rule(rule):
             continue
         if not any(rule_match(rule, h) for h in hosts):
             continue
-        if _auto_direct_is_protected(rule):
-            # 已经成功直连很多次的规则，浏览器一次报告不足以推翻它；
-            # 如果线路真的被墙，后端使用前的 TLS 复核仍会把它降级。
+        if _auto_rule_manual_locked(rule):
+            # 用户手动改过的规则保持用户选择，连计数也不再改。
+            continue
+        if _active_direct_trial(rule) is not None:
+            # 浏览器报告的就是一次真实的直连失败；试用期不再按稳定规则的
+            # 累计阈值等待，立即回滚并写通知。
+            if _rollback_auto_direct_trial(rule, "client"):
+                changed.append(rule)
+            continue
+        protected = _auto_direct_is_protected(rule)
+        rule["fail_count"] = int(rule.get("fail_count") or 0) + 1
+        rule["last_fail_at"] = time.time()
+        rule["last_fail_kind"] = "client"
+        touched = True
+        need = DEMOTE_AFTER_FAILURES if protected else 1
+        if rule["fail_count"] < need:
+            print(f"[learn] 直连规则 {rule.get('value')} 浏览器报告直连失败，累计 "
+                  f"{rule['fail_count']} 次（{need} 次后自动降级为代理）",
+                  flush=True)
             continue
         if _demote_auto_direct_rule(
                 rule, "自动降级：浏览器直连失败，已改走默认代理出口"):
             changed.append(rule)
-    if changed:
+    if touched:
         bump_config_rev()
         try:
             save_config(C)
@@ -1689,6 +1761,7 @@ async def self_check_auto_rules(probe=True):
                                    return_exceptions=True)
 
     repaired = 0
+    switched = []
     async with LEARN_LOCK:
         for (rule, _host), result in zip(candidates, results):
             if result != "direct":
@@ -1700,17 +1773,15 @@ async def self_check_auto_rules(probe=True):
                 continue
             if (current.get("kind") or "proxy") != "proxy":
                 continue
-            current["outbound"] = DIRECT_ALIAS
-            current["kind"] = "direct"
-            current["remark"] = AUTO_SELF_CHECK_REMARK
-            current["fail_count"] = 0
-            current.pop("demoted_at", None)
-            current["self_check_at"] = time.time()
-            mark_auto_direct_verified(current)
+            _start_auto_direct_trial(
+                current, "self_check", AUTO_SELF_CHECK_REMARK, time.time())
+            switched.append(current)
             repaired += 1
         if repaired:
             bump_config_rev()
             save_config(C)
+    if switched:
+        _notify_direct_trial_started(switched, source="self_check")
     summary["repaired"] = repaired
     summary["kept_proxy"] = len(candidates) - repaired
     print(f"[selfcheck] 自动规则自检：共 {summary['total']} 条"
@@ -1783,6 +1854,172 @@ def _auto_rule_manual_locked(rule):
     return "手动修正" in str(rule.get("remark") or "")
 
 
+def _active_direct_trial(rule):
+    """返回仍在生效的直连试用状态；没有试用时返回 None。"""
+    if not isinstance(rule, dict) or not rule.get("auto"):
+        return None
+    if (rule.get("kind") or "proxy") != "direct":
+        return None
+    if _auto_rule_manual_locked(rule):
+        return None
+    trial = rule.get("direct_trial")
+    if not isinstance(trial, dict):
+        return None
+    return trial
+
+
+def _start_auto_direct_trial(rule, source, remark, now=None):
+    """把代理规则切换为直连，并开启前 50 次消费者调用的试用观察。"""
+    now = time.time() if now is None else now
+    before = {key: rule[key] for key in AUTO_DIRECT_TRIAL_BEFORE_FIELDS
+              if key in rule}
+    trial = {
+        "token": secrets.token_hex(6),
+        "source": source,
+        "started_at": now,
+        "attempts": 0,
+        "successes": 0,
+        "limit": AUTO_DIRECT_TRIAL_LIMIT,
+        "before": before,
+    }
+    rule["outbound"] = DIRECT_ALIAS
+    rule["kind"] = "direct"
+    rule["fail_count"] = 0
+    rule.pop("demoted_at", None)
+    rule["remark"] = remark
+    rule["self_check_at"] = now
+    rule["direct_trial"] = trial
+    rule["last_direct_trial_result"] = "in_progress"
+    rule.pop("last_direct_trial_completed_at", None)
+    mark_auto_direct_verified(rule)
+    return trial
+
+
+def _direct_trial_source_label(source):
+    return {
+        "periodic": "每 24 小时自动巡检",
+        "self_check": "启动自动规则自检",
+        "auto_detect": "手动自动检测",
+    }.get(str(source or ""), "自动规则检测")
+
+
+def _notify_direct_trial_started(rules, source="periodic"):
+    """把代理→直连的试用开始写入通知中心。"""
+    items = [r for r in (rules or []) if isinstance(r, dict)]
+    if not items:
+        return None
+    shown = items[:AUTO_RULE_PERIODIC_LIST_LIMIT]
+    lines = [
+        f"{_direct_trial_source_label(source)}：{len(items)} 条自动学习代理规则"
+        f"经直连复测通过，已改为直连。",
+        f"正在观察每条规则修改后的前 {AUTO_DIRECT_TRIAL_LIMIT} 次消费者连接（调用）；"
+        "任意一次失败都会立即回滚为代理规则，并另发通知。",
+        "代理 → 直连：",
+    ]
+    lines.extend(f"- {r.get('value') or '—'}" for r in shown)
+    if len(items) > len(shown):
+        lines.append(f"……另有 {len(items) - len(shown)} 条未列出")
+    message = "\n".join(lines)
+    if len(message) > AUTO_RULE_PERIODIC_MESSAGE_LIMIT:
+        suffix = "\n……（内容过长已截断，完整规则请查看分流规则列表）"
+        message = message[:AUTO_RULE_PERIODIC_MESSAGE_LIMIT - len(suffix)].rstrip() + suffix
+    title_prefix = "自动规则巡检" if source == "periodic" else (
+        "自动规则自检" if source == "self_check" else "自动规则检测")
+    return add_notification(
+        "warning", "auto_self_check",
+        f"{title_prefix}：{len(items)} 条代理规则已改为直连，观察前 "
+        f"{AUTO_DIRECT_TRIAL_LIMIT} 次连接",
+        message,
+        rule=_rule_label(items[0]),
+    )
+
+
+def _rollback_auto_direct_trial(rule, reason, detail=""):
+    """直连试用中任意一次消费者调用失败时，立刻恢复试用前的代理规则。"""
+    trial = _active_direct_trial(rule)
+    if trial is None:
+        return False
+    now = time.time()
+    before = trial.get("before") if isinstance(trial.get("before"), dict) else {}
+    for key in AUTO_DIRECT_TRIAL_BEFORE_FIELDS:
+        if key in before:
+            rule[key] = before[key]
+        else:
+            rule.pop(key, None)
+    if "outbound" not in before:
+        rule["outbound"] = PROXY_ALIAS
+    if "kind" not in before:
+        rule["kind"] = "proxy"
+    attempt = int(trial.get("attempts") or 0) + 1
+    rule.pop("direct_trial", None)
+    rule["last_fail_at"] = now
+    rule["last_fail_kind"] = "tls" if reason == "tls" else (
+        "client" if reason == "client" else "connect")
+    rule["last_direct_trial_result"] = "rolled_back"
+    rule["last_direct_trial_rollback_at"] = now
+    rule["last_direct_trial_rollback_reason"] = reason
+    rule["last_direct_trial_rollback_attempt"] = attempt
+    forget_auto_direct_verified(rule)
+    bump_config_rev()
+    try:
+        save_config(C)
+    except Exception as e:
+        print(f"[selfcheck] 直连试用回滚写入配置失败: {e}", flush=True)
+
+    label = {
+        "connect": "TCP 连接失败",
+        "tls": "直连 TLS/HTTPS 验证失败",
+        "client": "浏览器报告直连失败",
+    }.get(str(reason or ""), str(reason or "连接失败"))
+    if detail:
+        label += f"（{str(detail)[:300]}）"
+    value = rule.get("value") or "—"
+    notice = add_notification(
+        "warning", "auto_self_check",
+        f"自动规则回滚：{value} 直连试用失败，已恢复代理",
+        f"规则 {_rule_label(rule) or value} 在改为直连后的第 {attempt} 次消费者调用失败："
+        f"{label}。\n"
+        f"已立即回滚：kind=proxy，outbound={rule.get('outbound') or PROXY_ALIAS}，"
+        f"并清除直连试用状态（原备注和失败计数已恢复）。\n"
+        f"来源：{_direct_trial_source_label(trial.get('source'))}。",
+        rule=_rule_label(rule),
+    )
+    print(f"[selfcheck] 直连试用失败，已回滚 {value}：{label}", flush=True)
+    return notice
+
+
+def _complete_auto_direct_trial(rule, trial=None):
+    """前 50 次消费者调用全部成功：结束试用并确认保留直连。"""
+    trial = trial if isinstance(trial, dict) else (rule.get("direct_trial") or {})
+    if not isinstance(trial, dict) or not trial:
+        return False
+    now = time.time()
+    limit = int(trial.get("limit") or AUTO_DIRECT_TRIAL_LIMIT)
+    source = str(trial.get("source") or "")
+    rule.pop("direct_trial", None)
+    rule["last_direct_trial_result"] = "passed"
+    rule["last_direct_trial_completed_at"] = now
+    if source == "periodic":
+        rule["remark"] = AUTO_RULE_PERIODIC_REMARK_CONFIRMED
+    SUCCESS_DIRTY.discard(rule.get("id") or f"obj-{id(rule)}")
+    bump_config_rev()
+    try:
+        save_config(C)
+    except Exception as e:
+        print(f"[selfcheck] 直连试用通过状态写入配置失败: {e}", flush=True)
+    value = rule.get("value") or "—"
+    add_notification(
+        "info", "auto_self_check",
+        f"直连试用通过：{value} 前 {limit} 次连接无失败",
+        f"规则 {_rule_label(rule) or value} 改为直连后的前 {limit} 次消费者调用全部成功，"
+        f"已结束观察并确认保留直连分流（kind=direct，outbound=DIRECT）。",
+        rule=_rule_label(rule),
+    )
+    print(f"[selfcheck] 直连试用通过：{value} 前 {limit} 次消费者调用无失败",
+          flush=True)
+    return True
+
+
 def _auto_rule_undo_snapshot(rule):
     return {k: rule[k] for k in AUTO_RULE_UNDO_FIELDS if k in rule}
 
@@ -1848,7 +2085,8 @@ def _auto_detect_notification_message(summary):
             lines.extend(_auto_detect_list_line(
                 p2d, "代理→直连",
                 lambda x: f"代理 → 直连：{x.get('value') or '—'}"
-                          f"（直连多次检测通过且与代理一致）"))
+                          f"（直连多次检测通过且与代理一致；观察前 50 次消费者调用，"
+                          f"失败立即回滚）"))
         if invalid_rules:
             lines.append("【检测无效｜直连与代理均不可用】")
             lines.extend(_auto_detect_list_line(
@@ -2017,15 +2255,10 @@ async def detect_auto_rules(probe=True, notify=True, timeout=AUTO_DETECT_TIMEOUT
                 continue
             before = _auto_rule_undo_snapshot(current)
             if target_kind == "direct":
-                current["outbound"] = DIRECT_ALIAS
-                current["kind"] = "direct"
-                current["fail_count"] = 0
-                current.pop("demoted_at", None)
-                current["remark"] = AUTO_DETECT_REMARK_DIRECT
-                current["self_check_at"] = now
+                _start_auto_direct_trial(
+                    current, "auto_detect", AUTO_DETECT_REMARK_DIRECT, now)
                 current["last_check_result"] = "proxy_to_direct"
                 current["last_check_from"] = "proxy"
-                mark_auto_direct_verified(current)
                 p2d.append({
                     "id": current.get("id") or "",
                     "type": current.get("type") or "",
@@ -2039,6 +2272,7 @@ async def detect_auto_rules(probe=True, notify=True, timeout=AUTO_DETECT_TIMEOUT
                 current["remark"] = AUTO_DETECT_REMARK_PROXY
                 current["last_check_result"] = "direct_to_proxy"
                 current["last_check_from"] = "direct"
+                current.pop("direct_trial", None)
                 forget_auto_direct_verified(current)
                 d2p.append({
                     "id": current.get("id") or "",
@@ -2078,6 +2312,186 @@ async def detect_auto_rules(probe=True, notify=True, timeout=AUTO_DETECT_TIMEOUT
           f"切换出口 {summary['changed']} 条"
           f"（直连→代理 {len(d2p)} / 代理→直连 {len(p2d)}），"
           f"跳过 {summary['skipped']} 条", flush=True)
+    return summary
+
+
+def auto_rule_last_traffic_at(rule):
+    """这条规则最近一次确认有流量的时间（秒时间戳）。"""
+    latest = 0.0
+    for key in ("last_traffic_at", "last_success_at"):
+        try:
+            value = float((rule or {}).get(key) or 0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value > latest:
+            latest = value
+    return latest
+
+
+def auto_rule_has_recent_traffic(rule, now=None):
+    """只把最近 3 天内有流量的自动学习规则纳入 24 小时巡检。"""
+    now = time.time() if now is None else now
+    latest = auto_rule_last_traffic_at(rule)
+    return latest > 0 and now - latest <= AUTO_RULE_PERIODIC_TRAFFIC_WINDOW
+
+
+async def auto_rule_periodic_self_check(probe=True, notify=True,
+                                        timeout=AUTO_RULE_PERIODIC_TIMEOUT,
+                                        now=None):
+    """每 24 小时运行的自动规则巡检。
+
+    只检查「自动学习、当前是代理、已启用、未被手动修正、最近 3 天有流量」
+    的域名类规则。直连复测通过后改为直连并开启 50 次消费者调用试用；任意
+    一次失败立即回滚，回滚和切换都会写入通知。
+    """
+    global AUTO_RULE_PERIODIC_SUMMARY
+    started_at = time.time()
+    now_ts = started_at if now is None else now
+    summary = {
+        "total": 0, "candidates": 0, "checked": 0,
+        "switched": 0, "switched_rules": [], "kept_proxy": 0,
+        "invalid": 0, "invalid_rules": [], "skipped": 0,
+        "skipped_reasons": {}, "metadata_fixed": 0,
+        "offline": False, "duration": 0.0,
+    }
+    async with LEARN_LOCK:
+        summary["metadata_fixed"] = normalize_auto_rule_metadata(C)
+        if summary["metadata_fixed"]:
+            bump_config_rev()
+            try:
+                save_config(C)
+            except Exception as e:
+                print(f"[selfcheck] 巡检元数据写入配置失败: {e}", flush=True)
+        auto_rules = [r for r in C.get("rules", [])
+                      if isinstance(r, dict) and r.get("auto")]
+    summary["total"] = len(auto_rules)
+
+    reasons = {key: 0 for key in (
+        "direct", "disabled", "manual", "unsupported", "bypass",
+        "no_recent_traffic")}
+    candidates = []
+    for rule in auto_rules:
+        if (rule.get("kind") or "proxy") != "proxy":
+            reasons["direct"] += 1
+            continue
+        if not rule.get("enabled", True):
+            reasons["disabled"] += 1
+            continue
+        if _auto_rule_manual_locked(rule):
+            reasons["manual"] += 1
+            continue
+        host = _auto_rule_detect_host(rule)
+        if not host:
+            reasons["unsupported"] += 1
+            continue
+        if match_bypass(host):
+            reasons["bypass"] += 1
+            continue
+        if not auto_rule_has_recent_traffic(rule, now=now_ts):
+            reasons["no_recent_traffic"] += 1
+            continue
+        candidates.append((rule, host))
+
+    summary["skipped_reasons"] = reasons
+    summary["candidates"] = len(candidates)
+    summary["skipped"] = sum(reasons.values())
+    if not probe or not candidates:
+        summary["duration"] = round(time.time() - started_at, 2)
+        AUTO_RULE_PERIODIC_SUMMARY = summary
+        print(f"[selfcheck] 24小时巡检：共 {summary['total']} 条自动规则，"
+              f"候选 {summary['candidates']} 条，未发现需要复测的规则", flush=True)
+        return summary
+
+    if not await direct_internet_ok(force=True):
+        summary["offline"] = True
+        summary["duration"] = round(time.time() - started_at, 2)
+        AUTO_RULE_PERIODIC_SUMMARY = summary
+        if notify:
+            add_notification(
+                "warning", "auto_self_check",
+                "自动规则巡检已跳过：本机网络不可用",
+                f"本机直连网络不可用，已跳过本次每 24 小时自动巡检；"
+                f"{len(candidates)} 条候选规则保持原代理出口，等待下个周期重试。",
+            )
+        print("[selfcheck] 本机直连网络不可用，跳过 24 小时自动规则巡检",
+              flush=True)
+        return summary
+
+    sem = asyncio.Semaphore(AUTO_RULE_PERIODIC_CONCURRENCY)
+
+    async def classify(host):
+        async with sem:
+            return await classify_auto_rule_host(host, timeout=timeout)
+
+    results = await asyncio.gather(
+        *[classify(host) for _, host in candidates], return_exceptions=True)
+
+    switched_rules, invalid_rules = [], []
+    kept_proxy = 0
+    async with LEARN_LOCK:
+        for (rule, host), result in zip(candidates, results):
+            if isinstance(result, BaseException):
+                print(f"[selfcheck] {host} 巡检异常: "
+                      f"{type(result).__name__}: {result}", flush=True)
+                result = "invalid"
+            rid = rule.get("id")
+            current = next(
+                (r for r in C.get("rules", [])
+                 if isinstance(r, dict)
+                 and ((rid and r.get("id") == rid) or r is rule)),
+                None)
+            if current is None or not current.get("auto") \
+                    or not current.get("enabled", True) \
+                    or _auto_rule_manual_locked(current) \
+                    or _auto_rule_detect_host(current) != host \
+                    or (current.get("kind") or "proxy") != "proxy" \
+                    or not auto_rule_has_recent_traffic(current, now=now_ts):
+                summary["skipped"] += 1
+                continue
+            current["last_periodic_check_at"] = now_ts
+            current["last_periodic_check_result"] = (
+                "proxy_to_direct" if result == "direct"
+                else ("invalid" if result == "invalid" else "ok"))
+            if result == "direct":
+                _start_auto_direct_trial(
+                    current, "periodic", AUTO_RULE_PERIODIC_REMARK_DIRECT, now_ts)
+                switched_rules.append(current)
+            elif result == "invalid":
+                invalid_rules.append({
+                    "id": current.get("id") or "",
+                    "type": current.get("type") or "",
+                    "value": current.get("value") or host,
+                })
+                kept_proxy += 1
+            else:
+                kept_proxy += 1
+        if switched_rules:
+            bump_config_rev()
+            try:
+                save_config(C)
+            except Exception as e:
+                print(f"[selfcheck] 巡检结果写入配置失败: {e}", flush=True)
+
+    summary.update({
+        "checked": len(candidates),
+        "switched": len(switched_rules),
+        "switched_rules": [{
+            "id": r.get("id") or "",
+            "type": r.get("type") or "",
+            "value": r.get("value") or "",
+        } for r in switched_rules],
+        "kept_proxy": kept_proxy,
+        "invalid": len(invalid_rules),
+        "invalid_rules": invalid_rules,
+        "duration": round(time.time() - started_at, 2),
+    })
+    if notify and switched_rules:
+        _notify_direct_trial_started(switched_rules, source="periodic")
+    AUTO_RULE_PERIODIC_SUMMARY = summary
+    print(f"[selfcheck] 24小时巡检：共 {summary['total']} 条自动规则，"
+          f"检查 {summary['checked']} 条近 3 天有流量的代理规则："
+          f"改为直连试用 {summary['switched']} 条，保持代理 {summary['kept_proxy']} 条，"
+          f"无效 {summary['invalid']} 条，跳过 {summary['skipped']} 条", flush=True)
     return summary
 
 
@@ -2123,6 +2537,27 @@ def _find_rule(rule):
     return None
 
 
+def record_rule_traffic(rule, at=None):
+    """记录一条自动学习规则最近一次成功承载流量（建立过消费者连接）的时间。
+
+    这是每 24 小时巡检「最近 3 天有流量」的筛选依据。时间戳按 30 秒节流，
+    由 success_counter_flusher 合并落盘，避免每条连接都写一次配置。
+    """
+    target = _find_rule(rule)
+    if not isinstance(target, dict) or not target.get("auto"):
+        return False
+    now = time.time() if at is None else at
+    try:
+        previous = float(target.get("last_traffic_at") or 0)
+    except (TypeError, ValueError):
+        previous = 0.0
+    if previous and 0 <= now - previous < AUTO_RULE_TRAFFIC_MARK_INTERVAL:
+        return False
+    target["last_traffic_at"] = now
+    RULE_TRAFFIC_DIRTY.add(target.get("id") or f"obj-{id(target)}")
+    return True
+
+
 def record_direct_rule_success(rule):
     """命中自动直连规则且连接成功时累加成功次数。
 
@@ -2132,25 +2567,35 @@ def record_direct_rule_success(rule):
     target = _find_rule(rule)
     if target is None:
         return
+    now = time.time()
     target["success_count"] = int(target.get("success_count") or 0) + 1
-    target["last_success_at"] = time.time()
+    target["last_success_at"] = now
     SUCCESS_DIRTY.add(target.get("id") or f"obj-{id(target)}")
+    trial = _active_direct_trial(target)
+    if trial is not None:
+        attempts = int(trial.get("attempts") or 0) + 1
+        trial["attempts"] = attempts
+        trial["successes"] = int(trial.get("successes") or 0) + 1
+        limit = int(trial.get("limit") or AUTO_DIRECT_TRIAL_LIMIT)
+        if attempts >= limit:
+            _complete_auto_direct_trial(target, trial)
 
 
 async def success_counter_flusher():
     while True:
         await asyncio.sleep(SUCCESS_FLUSH_SECONDS)
-        if not SUCCESS_DIRTY:
+        if not SUCCESS_DIRTY and not RULE_TRAFFIC_DIRTY:
             continue
         SUCCESS_DIRTY.clear()
+        RULE_TRAFFIC_DIRTY.clear()
         try:
             bump_config_rev()
             save_config(C)
         except Exception as e:
-            print(f"[learn] 成功次数写入配置失败: {e}", flush=True)
+            print(f"[learn] 成功次数/规则流量时间写入配置失败: {e}", flush=True)
 
 
-def record_direct_rule_failure(rule, reason="connect"):
+def record_direct_rule_failure(rule, reason="connect", detail=""):
     """命中自动直连规则但连接失败时，给规则累加失败次数并持久化。
 
     - TCP 都连不上：累计 DEMOTE_AFTER_FAILURES 次后降级为代理规则；
@@ -2165,6 +2610,14 @@ def record_direct_rule_failure(rule, reason="connect"):
             break
     if target is None:
         return
+    if not is_auto_direct_rule(target):
+        # 并发的试用回滚 / 手动检测可能已把规则改成代理；不要给代理规则
+        # 继续累计直连失败次数。
+        return False
+    if _active_direct_trial(target) is not None:
+        # 试用期不等待旧的 3 次 / 1 次阈值：任何一次消费者调用失败都立即回滚。
+        _rollback_auto_direct_trial(target, reason, detail)
+        return True
     target["fail_count"] = int(target.get("fail_count") or 0) + 1
     target["last_fail_at"] = time.time()
     target["last_fail_kind"] = "tls" if reason == "tls" else "connect"
@@ -2329,7 +2782,11 @@ async def _proxy_fallback(ob, target, port, err_msg, learn_proxy=False):
                                 f"（{type(proxy_err).__name__}: {proxy_err}）")
     if learn_proxy and await direct_internet_ok(
             max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE):
-        await learn_route(target, proxy["name"], "proxy")
+        learned = await learn_route(target, proxy["name"], "proxy")
+        if learned:
+            # 本次连接实际使用的是刚学会的代理规则；open_tunnel 成功后要
+            # 把这次流量记到它名下，供后续「最近 3 天有流量」巡检筛选。
+            _CURRENT_TUNNEL_RULE.set(learned)
     return r, w, proxy, None
 
 
@@ -2536,7 +2993,7 @@ async def _connect_default_quota(ob, target, port, context="默认代理"):
     return None, None, ob, "默认代理流量已达上限，等待自动切换"
 
 
-async def open_tunnel(host, port):
+async def _open_tunnel_impl(host, port):
     """按分流规则建立隧道，返回 (reader, writer, outbound, error)。
 
     - 未命中规则时一律先直连；443 端口必须再通过一次真实 TLS 握手才算
@@ -2547,6 +3004,8 @@ async def open_tunnel(host, port):
     """
     target = normalize_host(host) or host
     ob, meta = select_outbound(target)
+    _CURRENT_TUNNEL_RULE.set(
+        meta.get("rule") if meta.get("reason") == "rule" else None)
 
     if meta.get("reason") == "rule":
         rule = meta.get("rule")
@@ -2584,8 +3043,11 @@ async def open_tunnel(host, port):
                 return None, None, ob, f"{type(direct_err).__name__}: {direct_err}"
             # 自动学习的直连规则连 TCP 都失败：记录失败次数，并临时改走默认代理出口。
             online = await direct_internet_ok(max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE)
+            trial_active = _active_direct_trial(rule) is not None
+            if online or trial_active:
+                record_direct_rule_failure(
+                    rule, detail=f"{type(direct_err).__name__}: {direct_err}")
             if online:
-                record_direct_rule_failure(rule)
                 print(f"[route] {target}:{port} 直连规则失败: "
                       f"{type(direct_err).__name__}: {direct_err}，改用默认代理出口",
                       flush=True)
@@ -2607,10 +3069,13 @@ async def open_tunnel(host, port):
                         w.close()
                     except Exception:
                         pass
-                    if await direct_internet_ok(
-                            max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE):
+                    online = await direct_internet_ok(
+                        max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE)
+                    trial_active = _active_direct_trial(rule) is not None
+                    if online or trial_active:
                         forget_auto_direct_verified(rule)
                         record_direct_rule_failure(rule, reason="tls")
+                    if online:
                         msg = "直连 TLS 握手失败（TCP 能连上但被重置，疑似被墙）"
                         print(f"[route] {target}:{port} {msg}，改用默认代理出口",
                               flush=True)
@@ -2657,6 +3122,8 @@ async def open_tunnel(host, port):
                 learn_proxy=True)
         learned = await learn_route(
             target, (find_direct_outbound() or {}).get("name") or DIRECT_ALIAS, "direct")
+        if learned:
+            _CURRENT_TUNNEL_RULE.set(learned)
         if learned and is_auto_direct_rule(learned):
             # 刚完成 TLS 探测，后续请求在 TTL 内不必重复握手
             mark_auto_direct_verified(learned)
@@ -2670,6 +3137,21 @@ async def open_tunnel(host, port):
                 max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE):
             return None, None, ob, f"{type(e).__name__}: {e}；本机断网"
         return None, None, ob, f"{type(e).__name__}: {e}"
+
+
+async def open_tunnel(host, port):
+    """兼容原有返回值的消费者入口；成功后把本次流量记到命中的规则上。"""
+    _CURRENT_TUNNEL_RULE.set(None)
+    try:
+        r, w, ob, err = await _open_tunnel_impl(host, port)
+        if err is None:
+            rule = _CURRENT_TUNNEL_RULE.get()
+            if isinstance(rule, dict):
+                # 只有消费者真正建立成功连接才算有流量；失败/断网不算。
+                record_rule_traffic(rule)
+        return r, w, ob, err
+    finally:
+        _CURRENT_TUNNEL_RULE.set(None)
 
 
 async def pipe(src, dst, on_bytes=None):
@@ -3158,6 +3640,9 @@ async def handle_web(reader, writer):
             if err:
                 await send_json(writer, {"error": err}, 400)
                 return
+            # 手动编辑规则（改出口 / 标记 manual）后，及时清掉已失效的直连试用，
+            # 防止旧试用在用户接管后还触发自动回滚。
+            normalize_auto_rule_metadata(new)
 
             # 节点列表有变化时，先把保存前的旧配置留一份，供「节点恢复」使用。
             # 必须在 stamp_node_updates 之前比较，否则 updated_at 变化会被误判成节点改动。
@@ -6287,7 +6772,11 @@ def _install_windows_console_cleanup():
 
 
 async def auto_rule_self_check_task():
-    """服务启动后做一次自动规则自检，不阻塞代理端口启动。"""
+    """服务启动后先做一次旧版自检，之后每 24 小时巡检近期有流量的代理规则。
+
+    24 小时巡检只处理最近 3 天有流量的自动学习代理规则；直连复测通过后
+    改为直连试用，观察前 50 次消费者连接，失败立即回滚并写通知。
+    """
     try:
         await asyncio.sleep(3)
         await self_check_auto_rules(probe=True)
@@ -6295,6 +6784,23 @@ async def auto_rule_self_check_task():
         raise
     except Exception as e:
         print(f"[selfcheck] 自动规则自检失败: {type(e).__name__}: {e}", flush=True)
+    while True:
+        try:
+            await auto_rule_periodic_self_check(probe=True, notify=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[selfcheck] 24小时自动规则巡检失败: "
+                  f"{type(e).__name__}: {e}", flush=True)
+            add_notification(
+                "warning", "auto_self_check", "自动规则巡检失败",
+                f"每 24 小时自动规则巡检出现错误：{type(e).__name__}: {e}；"
+                "本轮未完成，将在下个周期重试。",
+            )
+        try:
+            await asyncio.sleep(AUTO_RULE_PERIODIC_INTERVAL)
+        except asyncio.CancelledError:
+            raise
 
 
 async def main():

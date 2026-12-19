@@ -171,6 +171,7 @@ class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
         main.record_client_direct_failures(["manual-upgrade.test"])
         self.assertEqual(rule["outbound"], "DIRECT")
         self.assertEqual(rule["kind"], "direct")
+        self.assertEqual(rule["fail_count"], 0)
 
         detect = await main.detect_auto_rules(probe=True, notify=False)
         self.assertEqual(detect["total"], 0)
@@ -189,6 +190,25 @@ class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
         main.record_client_direct_failures(["www.bilibili.com"])
         self.assertEqual(rule["kind"], "direct")
         self.assertEqual(rule["outbound"], "DIRECT")
+        # 但这次失败不能白白丢掉：失败次数要更新，供后续“考核”使用
+        self.assertEqual(rule["fail_count"], 1)
+        self.assertEqual(rule["last_fail_kind"], "client")
+
+    async def test_stable_direct_rule_demotes_after_repeated_client_failures(self):
+        rule = auto_direct_rule("www.bilibili.com")
+        rule["success_count"] = 8
+        main.C["rules"] = [rule]
+
+        main.record_client_direct_failures(["www.bilibili.com"])
+        main.record_client_direct_failures(["www.bilibili.com"])
+        self.assertEqual(rule["kind"], "direct")
+        self.assertEqual(rule["fail_count"], 2)
+
+        # 连续失败达到阈值后不再“硬挺着”，降级为代理规则
+        main.record_client_direct_failures(["www.bilibili.com"])
+        self.assertEqual(rule["kind"], "proxy")
+        self.assertEqual(rule["outbound"], "PROXY")
+        self.assertIn("浏览器直连失败", rule["remark"])
 
     async def test_offline_direct_failure_does_not_learn_proxy(self):
         main.DIRECT_CONNECTIVITY.update(
@@ -631,6 +651,41 @@ class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
             main._open_https_tunnel = original
         self.assertTrue(ok)
         self.assertEqual(seen, [("example.com", 443, True)])
+
+    async def test_direct_probe_rejects_403_and_404_when_proxy_responds_normally(self):
+        status = {"direct": 403, "proxy": 200}
+
+        async def fake_fetch(ob, host, timeout=5.0, label=""):
+            if (ob.get("type") or "direct") == "direct":
+                return http_sig(status=status["direct"], body_len=300)
+            return http_sig(status=status["proxy"],
+                            body_len=300 if status["proxy"] >= 400 else 2000)
+
+        main._https_fetch_signature = fake_fetch
+        direct = {"name": "DIRECT", "type": "direct"}
+        self.assertFalse(await main._direct_tls_ok(direct, "b111.net", timeout=1.0))
+        status["direct"] = 404
+        self.assertFalse(await main._direct_tls_ok(direct, "www.b111.net", timeout=1.0))
+        # 直连和代理都是同样的 403 时不能证明直连被拦截，仍算直连可用
+        status.update({"direct": 403, "proxy": 403})
+        self.assertTrue(await main._direct_tls_ok(direct, "normal-403.test", timeout=1.0))
+        status["direct"] = 200
+        self.assertTrue(await main._direct_tls_ok(direct, "b111.net", timeout=1.0))
+
+    async def test_direct_403_learns_proxy_instead_of_direct(self):
+        async def fake_fetch(ob, host, timeout=5.0, label=""):
+            if (ob.get("type") or "direct") == "direct":
+                return http_sig(status=403, body_len=300)
+            return http_sig(status=200, body_len=2000)
+
+        main._https_fetch_signature = fake_fetch
+        r, w, ob, err = await main.open_tunnel("b111.net", 443)
+        self.assertIsNone(err)
+        self.assertEqual(ob["name"], "px")
+        rules = self.rules_for("b111.net")
+        self.assertEqual(len(rules), 1)
+        self.assertEqual(rules[0]["kind"], "proxy")
+        self.assertEqual(rules[0]["outbound"], "PROXY")
 
     async def test_old_bad_direct_rule_is_demoted_on_use(self):
         rule = auto_direct_rule("bad.test")
