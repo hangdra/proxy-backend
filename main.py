@@ -163,8 +163,10 @@ DEFAULT_CONFIG = {
     "final_outbound": "DIRECT",
     "outbounds": [
         {"name": "DIRECT", "type": "direct", "server": "", "port": 0,
-         "username": "", "password": "", "remark": "直连互联网"}
+         "username": "", "password": "", "remark": "直连互联网", "group": 1}
     ],
+    # 节点分组名称：{"1": "香港", "2": "美国"}，缺省时用分组序号作为名称。
+    "group_names": {},
     "rules": [],
     "bypass_domains": list(DEFAULT_BYPASS_DOMAINS),
     "auto_learn": True,
@@ -286,6 +288,8 @@ def is_direct_node(ob):
 
 QUOTA_PERIODS = ("day", "week", "month", "forever")
 DEFAULT_QUOTA_PERIOD = "month"
+DEFAULT_NODE_GROUP = 1
+MAX_GROUP_NAME_LEN = 80
 
 
 def normalize_node_quota(ob):
@@ -303,6 +307,287 @@ def normalize_node_quota(ob):
     ob["quota_down"] = bool(ob.get("quota_down", True))
     ob["auto_switch"] = bool(ob.get("auto_switch", True))
     return ob
+
+
+def node_group(ob):
+    """节点的分组序号；缺省或非法值统一视为第 1 组。"""
+    raw = (ob or {}).get("group", DEFAULT_NODE_GROUP)
+    if isinstance(raw, bool):
+        return DEFAULT_NODE_GROUP
+    try:
+        group = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_NODE_GROUP
+    return group if group >= 1 else DEFAULT_NODE_GROUP
+
+
+def normalize_node_group(ob):
+    """补齐旧配置 / 导入节点缺少的分组序号，默认全部在第 1 组。"""
+    if isinstance(ob, dict):
+        ob["group"] = node_group(ob)
+    return ob
+
+
+def normalize_group_names(value):
+    """整理分组名称映射：键为分组序号，值非空字符串；等于默认序号名称省略。"""
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for raw_group, raw_name in value.items():
+        if isinstance(raw_group, bool) or not isinstance(raw_name, str):
+            continue
+        try:
+            group = int(str(raw_group).strip())
+        except (TypeError, ValueError):
+            continue
+        if group < 1:
+            continue
+        name = raw_name.strip()
+        if not name or name == str(group):
+            continue
+        out[str(group)] = name[:MAX_GROUP_NAME_LEN]
+    return out
+
+
+# ------------------------------------------------------------------
+# 节点国家 / 地区定位（国家、州 / 省、城市）
+# ------------------------------------------------------------------
+NODE_LOCATION_FIELDS = ("country", "country_code", "region", "city")
+# 国家代码 -> 中文名（ISO 3166-1 alpha-2，另含 ISO 3166-2:US 州名）。
+# 页面筛选标签、节点卡片和 GeoIP 查询结果都用这一份中文名。
+GEO_NAMES_ZH = {"ad":"安道尔","ae":"阿拉伯联合酋长国","af":"阿富汗","ag":"安提瓜和巴布达","ai":"安圭拉","al":"阿尔巴尼亚","am":"亞美尼亞","ao":"安哥拉","aq":"南极洲","ar":"阿根廷","as":"美屬薩摩亞","at":"奥地利","au":"澳大利亚","aw":"阿魯巴","ax":"奥兰","az":"阿塞拜疆","ba":"波斯尼亚和黑塞哥维那","bb":"巴巴多斯","bd":"孟加拉国","be":"比利时","bf":"布吉納法索","bg":"保加利亚","bh":"巴林","bi":"蒲隆地","bj":"贝宁","bl":"聖巴泰勒米","bm":"百慕大","bn":"汶莱","bo":"玻利維亞","bq":"荷蘭加勒比區","br":"巴西","bs":"巴哈马","bt":"不丹","bv":"布韦岛","bw":"波札那","by":"白俄罗斯","bz":"伯利兹","ca":"加拿大","cc":"科科斯（基林）群島","cd":"刚果（金）","cf":"中非共和國","cg":"刚果（布）","ch":"瑞士","ci":"科特迪瓦","ck":"库克群岛","cl":"智利","cm":"喀麦隆","cn":"中华人民共和国","co":"哥伦比亚","cr":"哥斯达黎加","cu":"古巴","cv":"佛得角","cw":"库拉索","cx":"圣诞岛","cy":"賽普勒斯","cz":"捷克","de":"德国","dj":"吉布提","dk":"丹麦","dm":"多米尼克","do":"多明尼加","dz":"阿尔及利亚","ec":"厄瓜多尔","ee":"爱沙尼亚","eg":"埃及","eh":"西撒哈拉","er":"厄立特里亚","es":"西班牙","et":"埃塞俄比亚","eu":"欧盟","fi":"芬兰","fj":"斐濟","fk":"福克兰群岛","fm":"密克罗尼西亚联邦","fo":"法罗群岛","fr":"法国","ga":"加蓬","gb":"英国","gb-eng":"英格兰","gb-nir":"北爱尔兰","gb-sct":"蘇格蘭","gb-wls":"威爾斯","gd":"格林纳达","ge":"格鲁吉亚","gf":"法屬圭亞那","gg":"根西行政區","gh":"加纳","gi":"直布罗陀","gl":"格陵兰","gm":"冈比亚","gn":"几内亚","gp":"瓜德罗普","gq":"赤道几内亚","gr":"希腊","gs":"南乔治亚和南桑威奇群岛","gt":"危地马拉","gu":"關島","gw":"幾內亞比索","gy":"圭亚那","hk":"香港","hm":"赫德島和麥克唐納群島","hn":"洪都拉斯","hr":"克罗地亚","ht":"海地","hu":"匈牙利","id":"印度尼西亚","ie":"爱尔兰","il":"以色列","im":"曼島","in":"印度","io":"英屬印度洋領地","iq":"伊拉克","ir":"伊朗","is":"冰岛","it":"意大利","je":"澤西","jm":"牙买加","jo":"约旦","jp":"日本","ke":"肯尼亚","kg":"吉尔吉斯斯坦","kh":"柬埔寨","ki":"基里巴斯","km":"葛摩","kn":"聖克里斯多福及尼維斯","kp":"朝鲜民主主义人民共和国","kr":"韩国","kw":"科威特","ky":"開曼群島","kz":"哈萨克斯坦","la":"老挝","lb":"黎巴嫩","lc":"圣卢西亚","li":"列支敦斯登","lk":"斯里蘭卡","lr":"利比里亚","ls":"莱索托","lt":"立陶宛","lu":"卢森堡","lv":"拉脫維亞","ly":"利比亚","ma":"摩洛哥","mc":"摩纳哥","md":"摩尔多瓦","me":"蒙特內哥羅","mf":"法屬聖馬丁","mg":"马达加斯加","mh":"馬紹爾群島","mk":"北馬其頓","ml":"马里","mm":"缅甸","mn":"蒙古国","mo":"澳门","mp":"北马里亚纳群岛","mq":"馬提尼克","mr":"毛里塔尼亚","ms":"蒙特塞拉特","mt":"马耳他","mu":"毛里求斯","mv":"马尔代夫","mw":"马拉维","mx":"墨西哥","my":"马来西亚","mz":"莫桑比克","na":"纳米比亚","nc":"新喀里多尼亞","ne":"尼日尔","nf":"诺福克岛","ng":"奈及利亞","ni":"尼加拉瓜","nl":"荷兰","no":"挪威","np":"尼泊尔","nr":"諾魯","nu":"紐埃","nz":"新西兰","om":"阿曼","pa":"巴拿马","pe":"秘鲁","pf":"法屬玻里尼西亞","pg":"巴布亚新几内亚","ph":"菲律宾","pk":"巴基斯坦","pl":"波兰","pm":"圣皮埃尔和密克隆","pn":"皮特凯恩群岛","pr":"波多黎各","ps":"巴勒斯坦","pt":"葡萄牙","pw":"帛琉","py":"巴拉圭","qa":"卡塔尔","re":"留尼汪","ro":"羅馬尼亞","rs":"塞尔维亚","ru":"俄罗斯","rw":"卢旺达","sa":"沙特阿拉伯","sb":"所罗门群岛","sc":"塞舌尔","sd":"苏丹","se":"瑞典","sg":"新加坡","sh":"圣赫勒拿、阿森松和特里斯坦-达库尼亚","si":"斯洛文尼亚","sj":"斯瓦巴和扬马延","sk":"斯洛伐克","sl":"塞拉利昂","sm":"圣马力诺","sn":"塞内加尔","so":"索马里","sr":"蘇利南","ss":"南蘇丹","st":"圣多美和普林西比","sv":"萨尔瓦多","sx":"荷屬聖馬丁","sy":"叙利亚","sz":"斯威士兰","tc":"特克斯和凯科斯群岛","td":"乍得","tf":"法属南部和南极领地","tg":"多哥","th":"泰国","tj":"塔吉克斯坦","tk":"托克劳","tl":"东帝汶","tm":"土库曼斯坦","tn":"突尼西亞","to":"東加","tr":"土耳其","tt":"千里達及托巴哥","tv":"圖瓦盧","tw":"台湾","tz":"坦桑尼亚","ua":"乌克兰","ug":"乌干达","um":"美国本土外小岛屿","un":"联合国","us":"美国","us-ak":"阿拉斯加州","us-al":"亚拉巴马州","us-ar":"阿肯色州","us-az":"亚利桑那州","us-ca":"加利福尼亚州","us-co":"科罗拉多州","us-ct":"康涅狄格州","us-de":"特拉华州","us-fl":"佛罗里达州","us-ga":"佐治亚州","us-hi":"夏威夷州","us-ia":"艾奥瓦州","us-id":"爱达荷州","us-il":"伊利诺伊州","us-in":"印第安纳州","us-ks":"堪萨斯州","us-ky":"肯塔基州","us-la":"路易斯安那州","us-ma":"马萨诸塞州","us-md":"马里兰州","us-me":"缅因州","us-mi":"密歇根州","us-mn":"明尼苏达州","us-mo":"密苏里州","us-ms":"密西西比州","us-mt":"蒙大拿州","us-nc":"北卡罗来纳州","us-nd":"北达科他州","us-ne":"内布拉斯加州","us-nh":"新罕布什尔州","us-nj":"新泽西州","us-nm":"新墨西哥州","us-nv":"内华达州","us-ny":"纽约州","us-oh":"俄亥俄州","us-ok":"俄克拉何马州","us-or":"俄勒冈州","us-pa":"宾夕法尼亚州","us-ri":"罗德岛州","us-sc":"南卡罗来纳州","us-sd":"南达科他州","us-tn":"田纳西州","us-tx":"德克萨斯州","us-ut":"犹他州","us-va":"弗吉尼亚州","us-vt":"佛蒙特州","us-wa":"华盛顿州","us-wi":"威斯康星州","us-wv":"西弗吉尼亚州","us-wy":"怀俄明州","uy":"乌拉圭","uz":"乌兹别克斯坦","va":"梵蒂冈","vc":"圣文森特和格林纳丁斯","ve":"委內瑞拉","vg":"英屬維爾京群島","vi":"美屬維爾京群島","vn":"越南","vu":"瓦努阿图","wf":"瓦利斯和富圖納","ws":"萨摩亚","xk":"科索沃","ye":"也门","yt":"马约特","za":"南非","zm":"赞比亚","zw":"辛巴威"}
+GEO_LOOKUP_TIMEOUT = 8.0
+GEO_LOOKUP_CONCURRENCY = 6
+GEO_CACHE_TTL = 24 * 60 * 60
+GEO_CACHE = {}                  # host -> (过期 monotonic 时间, 位置 dict | None)
+GEO_ZH_COUNTRY_CODES = {v: k.upper() for k, v in GEO_NAMES_ZH.items() if "-" not in k}
+
+
+def normalize_node_location(ob):
+    """补齐节点的国家 / 地区字段。
+
+    旧配置、刚导入的节点都走这里：没有字段时给空串；DIRECT 不是国家出口，
+    固定记为 本地 / 直连，让它也能出现在筛选里。真正的上游节点留空时会由
+    _refresh_node_locations 自动定位（用户自己填过的不覆盖）。
+    """
+    if not isinstance(ob, dict):
+        return ob
+    for key in NODE_LOCATION_FIELDS:
+        val = ob.get(key)
+        ob[key] = str(val).strip() if val is not None else ""
+    ob["country_code"] = ob["country_code"].upper()
+    if is_direct_node(ob):
+        if not ob["country"]:
+            ob["country"] = "本地"
+        if not ob["region"]:
+            ob["region"] = "直连"
+        ob["country_code"] = ""
+    elif not ob["country_code"] and ob["country"]:
+        ob["country_code"] = GEO_ZH_COUNTRY_CODES.get(ob["country"], "")
+    return ob
+
+
+def node_location_complete(ob):
+    """节点是否已经同时填了国家 / 地区 和 州 / 省。DIRECT 视为完整。"""
+    if not isinstance(ob, dict) or is_direct_node(ob):
+        return True
+    return bool(str(ob.get("country") or "").strip()
+                and str(ob.get("region") or "").strip())
+
+
+def node_location_host(ob):
+    """返回节点实际连接的服务器主机名（sing-box 节点从分享链接里解析）。"""
+    if not isinstance(ob, dict) or is_direct_node(ob):
+        return ""
+    if str(ob.get("type") or "") == "singbox":
+        try:
+            parsed = parse_node_config(str(ob.get("config") or ""))
+        except Exception:
+            return ""
+        return str(parsed.get("server") or parsed.get("server_name") or "").strip()
+    return str(ob.get("server") or "").strip()
+
+
+def _zh_country_name(country_code, fallback=""):
+    code = str(country_code or "").lower()
+    return GEO_NAMES_ZH.get(code) or str(fallback or country_code or "").strip()
+
+
+def _zh_region_name(country_code, region_code, fallback=""):
+    key = f"{str(country_code or '').lower()}-{str(region_code or '').lower()}"
+    if key in GEO_NAMES_ZH:
+        return GEO_NAMES_ZH[key]
+    return str(fallback or "").strip()
+
+
+def _geo_http_json(url):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "ProxyConsole/1.0 (node location lookup)",
+        "Accept": "application/json",
+    })
+    with urllib.request.urlopen(req, timeout=GEO_LOOKUP_TIMEOUT) as resp:
+        raw = resp.read(262144)
+    return json.loads(raw.decode("utf-8", "ignore"))
+
+
+def _geolocate_ip(ip):
+    """查询单个 IP 的国家 / 地区；ipwho.is 优先，失败时回退到 ipapi.co。"""
+    try:
+        data = _geo_http_json("https://ipwho.is/" + quote(str(ip), safe=":"))
+        if data.get("success") is False:
+            raise ValueError(data.get("message") or "ipwho.is 查询失败")
+        cc = str(data.get("country_code") or "").upper()
+        return {
+            "country": _zh_country_name(cc, data.get("country") or ""),
+            "country_code": cc,
+            "region": _zh_region_name(cc, data.get("region_code") or "",
+                                      data.get("region") or ""),
+            "city": str(data.get("city") or "").strip(),
+        }
+    except Exception:
+        pass
+    data = _geo_http_json("https://ipapi.co/" + quote(str(ip), safe=":") + "/json/")
+    if data.get("error"):
+        raise ValueError(str(data.get("reason") or "ipapi.co 查询失败"))
+    cc = str(data.get("country_code") or "").upper()
+    return {
+        "country": _zh_country_name(cc, data.get("country_name") or ""),
+        "country_code": cc,
+        "region": _zh_region_name(cc, data.get("region_code") or "",
+                                  data.get("region") or ""),
+        "city": str(data.get("city") or "").strip(),
+    }
+
+
+def _resolve_host_ips(host):
+    host = str(host or "").strip().strip("[]")
+    if not host:
+        return []
+    try:
+        ipaddress.ip_address(host)
+        return [host]
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except Exception:
+        return []
+    ips = []
+    for info in infos:
+        ip = str(info[4][0])
+        if ip not in ips:
+            ips.append(ip)
+    ips.sort(key=lambda x: ":" in x)     # IPv4 优先，GeoIP 对 IPv4 支持更稳
+    return ips[:6]
+
+
+def lookup_host_location(host):
+    """查询主机（域名会先解析）的出口位置，带内存缓存。"""
+    host = str(host or "").strip()
+    if not host:
+        return None
+    now = time.monotonic()
+    cached = GEO_CACHE.get(host)
+    if cached and cached[0] > now:
+        return cached[1]
+    geo = None
+    for ip in _resolve_host_ips(host):
+        try:
+            geo = _geolocate_ip(ip)
+            break
+        except Exception:
+            continue
+    if geo is None:
+        GEO_CACHE[host] = (now + 300, None)       # 失败只缓存 5 分钟
+        return None
+    geo = {**geo, "host": host}
+    GEO_CACHE[host] = (now + GEO_CACHE_TTL, geo)
+    return geo
+
+
+async def _geolocate_hosts_async(hosts):
+    """并发查询多个主机的位置，返回和 hosts 等长的结果列表。"""
+    sem = asyncio.Semaphore(GEO_LOOKUP_CONCURRENCY)
+
+    async def one(host):
+        host = str(host or "").strip()
+        if not host:
+            return {"ok": False, "host": "", "error": "没有服务器地址"}
+        async with sem:
+            geo = await asyncio.to_thread(lookup_host_location, host)
+        if not geo:
+            return {"ok": False, "host": host, "error": "定位服务查询失败"}
+        return {"ok": True, **geo}
+
+    return await asyncio.gather(*(one(h) for h in hosts))
+
+
+def apply_node_location(ob, geo, overwrite=False):
+    """把定位结果写入节点；默认只补空字段，不动用户手填的内容。"""
+    if not isinstance(ob, dict) or not isinstance(geo, dict) or is_direct_node(ob):
+        return False
+    changed = False
+    for key in NODE_LOCATION_FIELDS:
+        value = str(geo.get(key) or "").strip()
+        if key == "country_code":
+            value = value.upper()
+        if not value:
+            continue
+        if overwrite or not str(ob.get(key) or "").strip():
+            if str(ob.get(key) or "").strip() != value:
+                ob[key] = value
+                changed = True
+    return changed
+
+
+async def _refresh_node_locations():
+    """为缺少国家 / 地区（或州 / 省）的节点自动定位，并写回配置。
+
+    服务启动以及每次保存配置后都会调用，对后面新导入 / 新建的节点同样生效；
+    用户已经填写的字段不会被覆盖。
+    """
+    snapshot = []
+    for ob in list(C.get("outbounds") or []):
+        if not isinstance(ob, dict) or node_location_complete(ob):
+            continue
+        snapshot.append((str(ob.get("name") or ""), node_location_host(ob)))
+    if not snapshot:
+        return 0
+    results = await _geolocate_hosts_async([host for _, host in snapshot])
+    changed = 0
+    for (name, host), res in zip(snapshot, results):
+        if not res.get("ok"):
+            continue
+        ob = next((o for o in (C.get("outbounds") or [])
+                   if isinstance(o, dict) and o.get("name") == name), None)
+        if ob is None or node_location_host(ob) != host:
+            continue                        # 定位期间节点被删 / 改过了
+        if node_location_complete(ob):
+            continue                        # 用户已经手动填好了
+        if apply_node_location(ob, res):
+            changed += 1
+    if changed:
+        try:
+            bump_config_rev()
+            save_config(C)
+            print(f"[geo] 已自动定位 {changed} 个节点的国家 / 地区", flush=True)
+        except Exception as e:
+            print(f"[geo] 保存定位结果失败: {e}", flush=True)
+    return changed
+
+
+# 事件循环对 task 只有弱引用：不保存引用的话，后台定位可能还没跑完就被回收。
+GEO_TASKS = set()
+
+
+def _schedule_node_locations():
+    try:
+        task = asyncio.create_task(_refresh_node_locations())
+    except RuntimeError:
+        return None
+    GEO_TASKS.add(task)
+    task.add_done_callback(GEO_TASKS.discard)
+    return task
 
 
 def normalize_rule_outbounds(cfg):
@@ -357,9 +642,12 @@ def load_config():
             if not isinstance(cfg.get("rule_share_token"), str):
                 cfg["rule_share_token"] = ""
             cfg["rule_share_token"] = cfg["rule_share_token"].strip()
+            cfg["group_names"] = normalize_group_names(cfg.get("group_names"))
             for ob in cfg.get("outbounds") or []:
                 if isinstance(ob, dict):
                     normalize_node_quota(ob)
+                    normalize_node_location(ob)
+                    normalize_node_group(ob)
             ensure_node_timestamps(cfg, cfg_mtime)
             for r in cfg.get("rules") or []:
                 if not isinstance(r, dict) or not r.get("auto"):
@@ -392,6 +680,8 @@ def load_config():
     for ob in cfg.get("outbounds") or []:
         if isinstance(ob, dict):
             normalize_node_quota(ob)
+            normalize_node_location(ob)
+            normalize_node_group(ob)
     ensure_node_timestamps(cfg, time.time())
     return cfg
 
@@ -2798,14 +3088,20 @@ def _rule_label(rule):
 
 
 def _fallback_proxy_candidates(exclude_name, limit=3):
-    """自定义节点或默认节点不可用时的备用代理，跳过已超限节点。"""
+    """自定义节点或默认节点不可用时的备用代理，跳过已超限节点。
+
+    只会在故障节点所在分组内挑选备用节点，避免自动切换跨分组。
+    """
     candidates = []
     seen = {exclude_name}
+    exclude_ob = find_outbound(exclude_name)
+    group = node_group(exclude_ob) if exclude_ob else None
     default = default_proxy_outbound()
-    if default and default.get("name") not in seen:
+    if (default and default.get("name") not in seen
+            and (group is None or node_group(default) == group)):
         candidates.append(default)
         seen.add(default.get("name"))
-    for ob in rank_failover_candidates(exclude=exclude_name):
+    for ob in rank_failover_candidates(exclude=exclude_name, group=group):
         name = ob.get("name")
         if not name or name in seen:
             continue
@@ -2928,6 +3224,7 @@ async def _connect_custom_rule(ob, rule, target, port):
                 return None, None, ob, fail_reason
 
     candidates = _fallback_proxy_candidates(name)
+    attempt_errors = []
     for cand in candidates:
         cand_name = cand.get("name")
         if await proxy_traffic_should_drop():
@@ -2944,17 +3241,27 @@ async def _connect_custom_rule(ob, rule, target, port):
             )
             return r, w, cand, None
         except Exception as e:
+            attempt_errors.append(f"{cand_name}（{type(e).__name__}: {e}）")
             print(f"[custom] 备用节点 {cand_name} 连接失败: {e}", flush=True)
 
+    group_no = node_group(ob)
+    if candidates:
+        title = f"自定义节点不可用且同分组备用节点均失败：{name}"
+        detail = (f"同分组（第 {group_no} 组）备用节点尝试失败："
+                  f"{'、'.join(attempt_errors)}")
+    else:
+        title = f"自定义节点不可用且同分组没有其他可用代理：{name}"
+        detail = f"同分组（第 {group_no} 组）内没有其他可用代理节点可切换"
     add_notification(
         "warning", "custom_drop",
-        f"自定义节点不可用且没有备用：{name}",
-        f"原因：{fail_reason}；规则 {rule_text or '—'} 的连接已丢弃。",
+        title,
+        f"原因：{fail_reason}；{detail}；规则 {rule_text or '—'} 的连接已丢弃。",
         node=name, rule=rule_text,
         dedupe_key=f"custom-drop:{name}",
         cooldown=300,
     )
-    return None, None, ob, f"自定义节点不可用，连接已丢弃（{fail_reason}）"
+    return None, None, ob, (f"自定义节点不可用，连接已丢弃（{fail_reason}；"
+                            f"同分组（第 {group_no} 组）没有可用备用节点）")
 
 
 async def _connect_default_quota(ob, target, port, context="默认代理"):
@@ -3622,6 +3929,9 @@ async def handle_web(reader, writer):
             new.setdefault("auto_learn", True)
             new.setdefault("follow_default_proxy", True)
             new.setdefault("auto_failover", True)
+            # 旧前端不认识分组名称时，保留当前值而不是清空。
+            new.setdefault("group_names", C.get("group_names", {}))
+            new["group_names"] = normalize_group_names(new.get("group_names"))
             # 旧前端不认识规则共享字段时，保留当前值而不是清空密码。
             new.setdefault("rule_share_enabled", C.get("rule_share_enabled", False))
             new.setdefault("rule_share_token", C.get("rule_share_token", ""))
@@ -3649,6 +3959,8 @@ async def handle_web(reader, writer):
             for ob in new.get("outbounds") or []:
                 if isinstance(ob, dict):
                     normalize_node_quota(ob)
+                    normalize_node_location(ob)
+                    normalize_node_group(ob)
             outbounds_changed = (outbounds_fingerprint(new.get("outbounds")) !=
                                  outbounds_fingerprint(C.get("outbounds")))
             if outbounds_changed:
@@ -3674,6 +3986,8 @@ async def handle_web(reader, writer):
             bump_config_rev()
             reconcile_hysteria()
             reconcile_singbox()
+            # 新节点 / 导入的节点如果还没有国家、地区，后台自动定位（不阻塞保存）。
+            _schedule_node_locations()
             print("[web] 配置已更新并持久化", flush=True)
             await send_json(writer, {"ok": True, "restart_required": restart,
                                      "config_rev": CONFIG_REV})
@@ -3808,6 +4122,22 @@ async def handle_web(reader, writer):
             await send_json(writer, result)
             return
 
+        # ---- 节点国家 / 地区定位（只查询，不直接改配置）----
+        if route == "/api/nodes/geolocate" and method == "POST":
+            try:
+                req = json.loads(body.decode("utf-8") or "{}")
+            except Exception as e:
+                await send_json(writer, {"error": f"JSON 解析失败: {e}"}, 400)
+                return
+            nodes = req.get("nodes") if isinstance(req, dict) else None
+            if not isinstance(nodes, list):
+                nodes = []
+            nodes = [n for n in nodes[:MAX_IMPORT_NODES] if isinstance(n, dict)]
+            results = await _geolocate_hosts_async(
+                [node_location_host(n) for n in nodes])
+            await send_json(writer, {"results": results})
+            return
+
         # ---- 批量测速（连通性 + 下载速度）----
         if route == "/api/speedtest" and method == "POST":
             try:
@@ -3918,6 +4248,21 @@ def validate_config(cfg):
     if cfg.get("rule_share_enabled") and not share_token.strip():
         return "开启规则共享前请先设置共享密码"
 
+    group_names = cfg.get("group_names", {})
+    if not isinstance(group_names, dict):
+        return "group_names 必须是对象"
+    for key, value in group_names.items():
+        try:
+            group_no = int(str(key))
+        except (TypeError, ValueError):
+            return f"分组名称的分组序号不合法：{key}"
+        if group_no < 1:
+            return f"分组名称的分组序号不合法：{key}"
+        if not isinstance(value, str):
+            return f"分组 {group_no} 的分组名称必须是字符串"
+        if len(value) > MAX_GROUP_NAME_LEN:
+            return f"分组 {group_no} 的分组名称最多 {MAX_GROUP_NAME_LEN} 个字符"
+
     if not isinstance(cfg.get("notify_email_enabled", False), bool):
         return "notify_email_enabled 必须是布尔值"
     if not isinstance(cfg.get("smtp_tls", True), bool):
@@ -3991,8 +4336,16 @@ def validate_config(cfg):
         for key in ("quota_up", "quota_down", "auto_switch"):
             if not isinstance(ob.get(key, True), bool):
                 return f"节点 {n} 的 {key} 必须是布尔值"
+        group = ob.get("group", DEFAULT_NODE_GROUP)
+        if isinstance(group, bool) or not isinstance(group, int) or group < 1:
+            return f"节点 {n} 的分组序号必须是大于 0 的整数"
         if quota_mb >= 0 and not ob.get("quota_up", True) and not ob.get("quota_down", True):
             return f"节点 {n} 设置了流量上限，请至少勾选上传或下载其中一项"
+        for key in NODE_LOCATION_FIELDS:
+            if key in ob and not isinstance(ob.get(key), str):
+                return f"节点 {n} 的 {key} 必须是字符串"
+            if isinstance(ob.get(key), str) and len(ob.get(key)) > 120:
+                return f"节点 {n} 的 {key} 过长"
         if t == "singbox":
             raw = (ob.get("config") or "").strip()
             if not raw:
@@ -4709,12 +5062,21 @@ def record_speed_results(results, at=None):
         save_node_stats()
 
 
-def rank_failover_candidates(exclude=None):
-    """按历史测速速度从快到慢排列其他代理节点，没有历史的排后面。"""
+def rank_failover_candidates(exclude=None, group=None):
+    """按历史测速速度从快到慢排列同分组其他代理节点，没有历史的排后面。
+
+    默认切到故障节点所在分组；传入 group 可显式指定只在该分组内挑选。
+    """
+    if group is None and exclude:
+        exclude_ob = find_outbound(exclude)
+        if exclude_ob:
+            group = node_group(exclude_ob)
     scored = []
     for index, ob in enumerate(C.get("outbounds", [])):
         name = (ob.get("name") or "").strip()
         if not name or name == exclude or (ob.get("type") or "direct") == "direct":
+            continue
+        if group is not None and node_group(ob) != group:
             continue
         exceeded, _ = quota_exceeded_for(ob)
         if exceeded:
@@ -4792,10 +5154,21 @@ async def _pick_failover_candidate(candidates, target):
 
 
 def _switch_default_proxy(failed_name, cand, target):
-    """把默认出口切到 cand；如果用户期间手动改过默认出口或关闭了自动切换则放弃。"""
+    """把默认出口切到 cand；如果用户期间手动改过默认出口或关闭了自动切换则放弃。
+
+    自动切换只允许发生在同一分组内，跨分组一律拒绝。
+    """
     if not C.get("auto_failover", True):
         return False
     if C.get("final_outbound") != failed_name:
+        return False
+    failed_ob = find_outbound(failed_name)
+    cand_ob = find_outbound(cand)
+    if (failed_ob is not None and cand_ob is not None
+            and node_group(failed_ob) != node_group(cand_ob)):
+        print(f"[failover] 拒绝跨分组切换：{failed_name}（分组 "
+              f"{node_group(failed_ob)}）→ {cand}（分组 {node_group(cand_ob)}）",
+              flush=True)
         return False
     C["final_outbound"] = cand
     bump_config_rev()
@@ -4870,14 +5243,15 @@ async def _failover_default_proxy(failed_name, host=None, port=0, reason=""):
             candidates = rank_failover_candidates(exclude=failed_name)
             if not candidates:
                 FAILOVER_STATE.update({"at_mono": now, "at": time.time(), "ok": False})
-                print(f"[failover] 没有其他代理节点可切换"
+                group_no = node_group(old)
+                print(f"[failover] 分组 {group_no} 内没有其他代理节点可切换"
                       f"（默认 {failed_name} 不可用）", flush=True)
                 add_notification(
                     "warning", "default_unavailable",
                     f"默认代理节点不可用：{failed_name}",
                     f"原因：{reason or '连接失败'}；探测 "
                     f"{target['host']}:{target['port']} 确认该节点不可用，"
-                    f"且没有其他代理节点可切换。",
+                    f"且同分组（第 {group_no} 组）内没有其他代理节点可切换。",
                     node=failed_name,
                     dedupe_key=f"default-unavailable:{failed_name}",
                     cooldown=300,
@@ -5929,6 +6303,8 @@ def _empty_import_node(name, kind, **kw):
         "username": "", "password": "", "auth": "", "sni": "", "obfs": "",
         "insecure": False, "protocol": "", "alpn": "", "up_mbps": 0,
         "down_mbps": 0, "config": "", "remark": "",
+        "country": "", "country_code": "", "region": "", "city": "",
+        "group": DEFAULT_NODE_GROUP,
     }
     ob.update(kw)
     return ob
@@ -6838,6 +7214,7 @@ async def main():
     traffic_task = asyncio.create_task(traffic_watchdog())
     success_flusher = asyncio.create_task(success_counter_flusher())
     selfcheck_task = asyncio.create_task(auto_rule_self_check_task())
+    geo_task = asyncio.create_task(_refresh_node_locations())
 
     print("=" * 52, flush=True)
     print("  Proxy Console", flush=True)
@@ -6888,6 +7265,7 @@ async def main():
         sb_watchdog.cancel()
         traffic_task.cancel()
         selfcheck_task.cancel()
+        geo_task.cancel()
         if AUTO_DETECT_TASK is not None:
             AUTO_DETECT_TASK.cancel()
         stop_hysteria()

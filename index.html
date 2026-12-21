@@ -180,7 +180,40 @@ main{padding:clamp(22px, 1.8vw, 38px) clamp(16px, 1.6vw, 34px) 80px;max-width:va
 .tag.auto{background:#273c63;color:#9dbeff}
 .tag.follow{background:#2b2440;color:#c3a6ff}
 .tag.custom{background:#2a2f3d;color:#9fb4d8}
+.tag.group{background:#1f2a22;color:#9fd0a8}
 .tag.idx{background:transparent;border:1px solid #2b3340;color:var(--muted);min-width:2.1em;text-align:center}
+.group-picks{display:flex;flex-wrap:wrap;gap:.5em}
+.group-picks .btn.active{background:#1d2c47;border-color:#3d5a86;color:#cfe0ff}
+/* ---------- 节点国家 / 地区定位 + 筛选 ---------- */
+.node-loc{display:flex;align-items:center;gap:.42em;flex-wrap:wrap;margin-top:.32em;font-size:var(--fs-xs);color:var(--muted)}
+.node-loc .loc-flag{font-size:1.14em;line-height:1}
+.node-loc .loc-country{color:#cbd7ea;font-weight:500}
+.node-loc .loc-region{color:var(--muted)}
+.node-loc .loc-city{color:var(--muted-2)}
+.node-loc .loc-sep{color:#556074}
+.tag.loc-missing{background:#3a2a1a;color:#ffb27a}
+.node-filter{
+  margin:0 0 clamp(12px, 1vw, 18px);padding:clamp(9px, .8vw, 14px) clamp(12px, 1vw, 18px);
+  background:var(--panel);border:1px solid #232a35;border-radius:clamp(8px, .65vw, 12px);
+  display:flex;flex-direction:column;gap:.5em;
+}
+.node-filter-row{display:flex;align-items:flex-start;gap:.7em}
+.node-filter-label{flex:0 0 auto;min-width:5.6em;padding-top:.28em;color:var(--muted-2);font-size:var(--fs-xs)}
+.node-filter-chips{display:flex;gap:.4em;flex-wrap:wrap;flex:1;min-width:0}
+.filter-chip{
+  display:inline-flex;align-items:center;gap:.34em;
+  background:#0f131a;border:1px solid #2b3340;color:var(--muted);
+  padding:.26em .66em;border-radius:999px;font-size:var(--fs-xs);
+  font-family:inherit;line-height:1.45;cursor:pointer;transition:.12s;white-space:nowrap;
+}
+.filter-chip:hover{border-color:#3d5a86;color:var(--text)}
+.filter-chip.active{background:#1b3256;border-color:#4f8cff;color:#dce8ff}
+.filter-chip b{font-weight:500;color:var(--muted-2)}
+.filter-chip.active b{color:#9dbeff}
+.filter-chip .fc-flag{font-size:1.1em;line-height:1}
+.node-filter-actions{align-items:center}
+.node-filter-actions .hint{font-size:var(--fs-xs);color:var(--muted-2)}
+.node-filter-empty{color:var(--muted-2);font-size:var(--fs-xs);padding:.3em 0}
 .speed-line{display:flex;align-items:center;gap:.6em;margin-top:.4em;font-size:var(--fs-sm);flex-wrap:wrap}
 .speed-line .tag{text-transform:none;letter-spacing:0;font-size:var(--fs-xs);padding:.16em .66em}
 .speed-line .muted{color:var(--muted);font-size:var(--fs-xs)}
@@ -482,6 +515,9 @@ select{cursor:pointer;appearance:none;
 @media (max-width:760px){
   .pane-head{flex-direction:column;gap:10px}
   .head-actions{justify-content:flex-start}
+  .node-filter-row{flex-direction:column;gap:.2em}
+  .node-filter-actions{align-items:flex-start}
+  .node-filter-actions .hint{margin-left:0 !important}
 }
 @media (max-width:640px){
   .topbar{padding:0 14px;gap:10px}
@@ -543,13 +579,34 @@ select{cursor:pointer;appearance:none;
         <p class="hint">流量最终从哪个出口发出。DIRECT 表示直连；HTTP / SOCKS5 / Hysteria 表示经上游代理转发。</p>
       </div>
       <div class="head-actions">
-        <label class="pick-all" title="全选 / 取消全选"><input type="checkbox" id="pickAll">全选</label>
+        <label class="pick-all" title="全选 / 取消全选：只作用于当前筛选后的节点"><input type="checkbox" id="pickAll">全选</label>
         <button class="btn" id="speedAllBtn" title="只测勾选的节点，逐个串行测试全部连通性目标的延迟；卡片只显示第一个目标，点箭头看全部">测试延迟</button>
+        <button class="btn" id="batchGroupBtn" disabled title="批量修改勾选节点所属的分组">修改分组</button>
         <button class="btn" id="videoTestBtn" title="用真实 YouTube 视频流测速：能带动多高画质、实际下载多快、首字节延迟多少">视频测速</button>
         <button class="btn danger" id="batchDelBtn" disabled title="删除勾选的代理节点；DIRECT 请用卡片上的删除按钮">批量删除</button>
         <button class="btn" id="restoreNodesBtn" title="从自动备份里找回以前删掉或改坏的节点">节点恢复</button>
         <button class="btn" id="importNodesBtn" title="粘贴分享链接、扫二维码图片，或从订阅地址批量导入">节点导入</button>
         <button class="btn" id="addNodeBtn">+ 新建节点</button>
+      </div>
+    </div>
+    <div class="node-filter" id="nodeFilter">
+      <div class="node-filter-row">
+        <span class="node-filter-label">国家 / 地区</span>
+        <div class="node-filter-chips" id="countryFilterChips"></div>
+      </div>
+      <div class="node-filter-row">
+        <span class="node-filter-label">州 / 省 / 区域</span>
+        <div class="node-filter-chips" id="regionFilterChips"></div>
+      </div>
+      <div class="node-filter-row">
+        <span class="node-filter-label">分组名称</span>
+        <div class="node-filter-chips" id="groupFilterChips"></div>
+      </div>
+      <div class="node-filter-row node-filter-actions">
+        <button class="btn sm" id="nodeFilterToggle" type="button" title="清空所有过滤选择">清空</button>
+        <button class="btn sm ghost" id="nodeGeolocateBtn" type="button" title="为缺少国家 / 地区的节点自动定位">自动定位</button>
+        <span class="hint" id="nodeFilterSummary"></span>
+        <span class="hint" style="margin-left:auto">标签可多选 · 清空后显示全部节点 · 再点「全选」选中全部标签</span>
       </div>
     </div>
     <div class="traffic-summary" id="trafficSummary" hidden>
@@ -631,7 +688,11 @@ select{cursor:pointer;appearance:none;
     <div class="section-head">
       <div>
         <h3>手动分流规则</h3>
-        <p class="hint">按顺序匹配，可用上下箭头调整顺序；从自动学习升级而来的规则也会固定在这里，不再被自动修改。自动学习的规则单独显示在下方。</p>
+        <p class="hint">按顺序匹配，可用上下箭头调整顺序；从自动学习升级而来的规则也会固定在这里，不再被自动修改。勾选多条规则后点右侧「更改出口」，可只统一修改这些规则的出口节点。自动学习的规则单独显示在下方。</p>
+      </div>
+      <div class="section-actions">
+        <span class="hint" id="manualRulePickHint"></span>
+        <button class="btn sm" id="manualRuleOutboundBtn" disabled title="只修改勾选手动分流规则的出口节点">更改出口</button>
       </div>
     </div>
     <div class="list" id="ruleList"></div>
@@ -3578,18 +3639,215 @@ function nodeWithDefaults(raw) {
   const defaults = {
     server: '', port: 0, username: '', password: '', auth: '', sni: '', obfs: '',
     insecure: false, protocol: '', alpn: '', up_mbps: 0, down_mbps: 0,
-    config: '', remark: ''
+    config: '', remark: '', country: '', country_code: '', region: '', city: ''
   };
   const ob = { ...defaults, ...(raw || {}) };
   ob.type = ob.type || 'direct';
   ob.name = String(ob.name || '').trim();
+  ob.country = String(ob.country || '').trim();
+  ob.country_code = String(ob.country_code || '').trim().toUpperCase();
+  ob.region = String(ob.region || '').trim();
+  ob.city = String(ob.city || '').trim();
   ob.port = parseInt(ob.port, 10) || 0;
   ob.up_mbps = parseInt(ob.up_mbps, 10) || 0;
   ob.down_mbps = parseInt(ob.down_mbps, 10) || 0;
   ob.insecure = ob.insecure === true || ob.insecure === 1 ||
     ob.insecure === '1' || ob.insecure === 'true';
+  if (ob.type === 'direct') {
+    if (!ob.country) ob.country = '本地';
+    if (!ob.region) ob.region = '直连';
+    ob.country_code = '';
+  }
   delete ob.updated_at;
   return ob;
+}
+
+/* ============================================================
+ *  节点国家 / 地区：标签显示 + 顶部筛选
+ * ============================================================ */
+function flagEmoji(code) {
+  const cc = String(code || '').trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(cc)) return '';
+  return String.fromCodePoint(0x1F1E6 + cc.charCodeAt(0) - 65,
+                              0x1F1E6 + cc.charCodeAt(1) - 65);
+}
+
+function nodeLocField(ob, kind) {
+  return String((ob && ob[kind]) || '').trim() || '未定位';
+}
+
+function nodeLocationHtml(ob) {
+  const country = String(ob.country || '').trim();
+  const region = String(ob.region || '').trim();
+  const city = String(ob.city || '').trim();
+  if (!country && !region) {
+    return `<div class="node-loc" title="还没有填写国家 / 地区，可在「编辑」里补上"><span class="tag loc-missing">未定位</span></div>`;
+  }
+  const flag = flagEmoji(ob.country_code);
+  const bits = [];
+  if (country) bits.push(`<span class="loc-flag" aria-hidden="true">${flag}</span><span class="loc-country">${esc(country)}</span>`);
+  if (country && region) bits.push('<span class="loc-sep">·</span>');
+  if (region) bits.push(`<span class="loc-region">${esc(region)}</span>`);
+  if (city) bits.push('<span class="loc-sep">·</span>', `<span class="loc-city">${esc(city)}</span>`);
+  return `<div class="node-loc" title="节点定位：${esc(country || '—')} / ${esc(region || '—')}">${bits.join('')}</div>`;
+}
+
+function nodeLocationSignature() {
+  return (cfg.outbounds || [])
+    .map(o => [o.name, o.country || '', o.country_code || '', o.region || '', o.city || ''].join('\u0001'))
+    .join('\u0002');
+}
+
+function groupNamesSignature() {
+  return JSON.stringify(cfg.group_names || {});
+}
+
+/* 已选中的筛选值。空集合 = 不筛选（显示全部节点） */
+const nodeFilter = { countries: new Set(), regions: new Set(), groups: new Set() };
+
+function nodeMatchesFilter(ob) {
+  if (nodeFilter.countries.size &&
+      !nodeFilter.countries.has(nodeLocField(ob, 'country'))) return false;
+  if (nodeFilter.regions.size &&
+      !nodeFilter.regions.has(nodeLocField(ob, 'region'))) return false;
+  if (nodeFilter.groups.size &&
+      !nodeFilter.groups.has(nodeGroupName(ob))) return false;
+  return true;
+}
+
+function nodeFilterOptions() {
+  const countries = new Map();
+  const regions = new Map();
+  const groups = new Map();
+  for (const ob of cfg.outbounds || []) {
+    const c = nodeLocField(ob, 'country');
+    if (!countries.has(c)) countries.set(c, { value: c, count: 0, code: '' });
+    const ce = countries.get(c);
+    ce.count++;
+    if (!ce.code && ob.country_code) ce.code = String(ob.country_code).toUpperCase();
+    const r = nodeLocField(ob, 'region');
+    if (!regions.has(r)) regions.set(r, { value: r, count: 0 });
+    regions.get(r).count++;
+    const gName = nodeGroupName(ob);
+    if (!groups.has(gName)) {
+      groups.set(gName, { value: gName, count: 0, group: nodeGroup(ob) });
+    }
+    const ge = groups.get(gName);
+    ge.count++;
+    ge.group = Math.min(ge.group, nodeGroup(ob));
+  }
+  const sortOpts = (a, b) => {
+    const am = a.value === '未定位', bm = b.value === '未定位';
+    if (am !== bm) return am ? 1 : -1;
+    if (b.count !== a.count) return b.count - a.count;
+    return a.value.localeCompare(b.value, 'zh-Hans-CN');
+  };
+  return {
+    countries: [...countries.values()].sort(sortOpts),
+    regions: [...regions.values()].sort(sortOpts),
+    groups: [...groups.values()].sort((a, b) =>
+      a.group - b.group || a.value.localeCompare(b.value, 'zh-Hans-CN'))
+  };
+}
+
+function renderNodeFilter() {
+  const cEl = $('#countryFilterChips');
+  const rEl = $('#regionFilterChips');
+  const gEl = $('#groupFilterChips');
+  if (!cEl || !rEl || !gEl) return;
+  const opts = nodeFilterOptions();
+  const cValues = new Set(opts.countries.map(x => x.value));
+  const rValues = new Set(opts.regions.map(x => x.value));
+  const gValues = new Set(opts.groups.map(x => x.value));
+  for (const v of [...nodeFilter.countries]) if (!cValues.has(v)) nodeFilter.countries.delete(v);
+  for (const v of [...nodeFilter.regions]) if (!rValues.has(v)) nodeFilter.regions.delete(v);
+  for (const v of [...nodeFilter.groups]) if (!gValues.has(v)) nodeFilter.groups.delete(v);
+
+  const chip = (kind, item) => {
+    const set = kind === 'country' ? nodeFilter.countries
+      : kind === 'region' ? nodeFilter.regions : nodeFilter.groups;
+    const active = set.has(item.value);
+    const flag = kind === 'country' && item.value !== '未定位'
+      ? `<span class="fc-flag" aria-hidden="true">${flagEmoji(item.code)}</span>` : '';
+    const label = kind === 'country' ? '国家 / 地区'
+      : kind === 'region' ? '州 / 省 / 区域' : '分组名称';
+    return `<button type="button" class="filter-chip${active ? ' active' : ''}"
+      data-filter-kind="${kind}" data-filter-value="${esc(item.value)}"
+      aria-pressed="${active ? 'true' : 'false'}"
+      title="按${label}筛选：${esc(item.value)}">${flag}${esc(item.value)}<b>${item.count}</b></button>`;
+  };
+  cEl.innerHTML = opts.countries.length
+    ? opts.countries.map(x => chip('country', x)).join('')
+    : '<span class="node-filter-empty">暂无节点</span>';
+  rEl.innerHTML = opts.regions.length
+    ? opts.regions.map(x => chip('region', x)).join('')
+    : '<span class="node-filter-empty">暂无节点</span>';
+  gEl.innerHTML = opts.groups.length
+    ? opts.groups.map(x => chip('group', x)).join('')
+    : '<span class="node-filter-empty">暂无节点</span>';
+
+  const anySelected = nodeFilter.countries.size > 0 || nodeFilter.regions.size > 0
+    || nodeFilter.groups.size > 0;
+  const toggle = $('#nodeFilterToggle');
+  if (toggle) {
+    toggle.textContent = anySelected ? '清空' : '全选';
+    toggle.title = anySelected
+      ? '清空所有过滤选择（显示全部节点）'
+      : '全部选择（选中全部国家 / 地区、州 / 省和分组名称标签）';
+  }
+  const total = (cfg.outbounds || []).length;
+  const shown = (cfg.outbounds || []).filter(nodeMatchesFilter).length;
+  const summary = $('#nodeFilterSummary');
+  if (summary) summary.textContent = `显示 ${shown} / ${total} 个节点` + (anySelected ? ' · 已按标签筛选' : '');
+}
+
+function clearNodeFilter() {
+  nodeFilter.countries.clear();
+  nodeFilter.regions.clear();
+  nodeFilter.groups.clear();
+  renderNodes();
+}
+
+let geoLocateBusy = false;
+async function autoLocateNodes() {
+  if (geoLocateBusy) return;
+  const targets = (cfg.outbounds || []).filter(ob =>
+    !isDirectOutbound(ob) &&
+    (!String(ob.country || '').trim() || !String(ob.region || '').trim()));
+  if (!targets.length) { toast('所有节点都已有国家 / 地区', 'ok'); return; }
+  geoLocateBusy = true;
+  const btn = $('#nodeGeolocateBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '定位中…'; }
+  try {
+    const r = await api('/api/nodes/geolocate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nodes: targets.map(ob => ({
+        type: ob.type, server: ob.server, config: ob.config
+      })) })
+    });
+    let changed = 0;
+    (r.results || []).forEach((res, i) => {
+      const ob = targets[i];
+      if (!ob || !res || !res.ok) return;
+      for (const k of ['country', 'country_code', 'region', 'city']) {
+        if (!String(ob[k] || '').trim() && res[k]) { ob[k] = res[k]; changed++; }
+      }
+    });
+    if (changed) {
+      markDirty(150);
+      renderNodes();
+      renderSettings();
+      toast('已补齐节点的国家 / 地区', 'ok');
+    } else {
+      toast('没有定位到新的国家 / 地区，请手动填写', 'error');
+    }
+  } catch (e) {
+    toast('自动定位失败：' + e.message, 'error');
+  } finally {
+    geoLocateBusy = false;
+    if (btn) { btn.disabled = false; btn.textContent = '自动定位'; }
+  }
 }
 
 /* 把一批节点追加到配置并勾选，供导入和恢复共用 */
@@ -4191,8 +4449,14 @@ function testableOutbounds() {
   return (cfg && cfg.outbounds ? cfg.outbounds : []).filter(o => !isDirectOutbound(o));
 }
 
+// 当前国家 / 地区筛选下可见的节点：顶部「全选」与测速 / 批量删除都只作用于这部分，
+// 不会把被筛选隐藏的节点也悄悄选上。
+function visibleTestableOutbounds() {
+  return testableOutbounds().filter(nodeMatchesFilter);
+}
+
 function pickedNames() {
-  return testableOutbounds().map(o => o.name).filter(isPicked);
+  return visibleTestableOutbounds().map(o => o.name).filter(isPicked);
 }
 
 function setPicked(name, on) {
@@ -4204,7 +4468,7 @@ function setPicked(name, on) {
 function updatePickAll() {
   const el = $('#pickAll');
   if (!el) return;
-  const all = testableOutbounds().map(o => o.name);
+  const all = visibleTestableOutbounds().map(o => o.name);
   const n = all.filter(isPicked).length;
   el.disabled = all.length === 0;
   el.checked = all.length > 0 && n === all.length;
@@ -4237,9 +4501,13 @@ function updateSpeedButton() {
 }
 
 /* 勾选的节点（DIRECT 不参与批量删除，保留这个特殊出口） */
-function deleteSelectedNames() {
-  const all = testableOutbounds().map(o => o.name);
+function selectedBatchNames() {
+  const all = visibleTestableOutbounds().map(o => o.name);
   return selectedNodes ? all.filter(n => selectedNodes.has(n)) : all;
+}
+
+function deleteSelectedNames() {
+  return selectedBatchNames();
 }
 
 function updateBatchDeleteButton() {
@@ -4249,6 +4517,14 @@ function updateBatchDeleteButton() {
   btn.textContent = n ? `批量删除 (${n})` : '批量删除';
   // 测试进行中删除节点会让测试拿不到结果，先禁用
   btn.disabled = n === 0 || speedRunning.size > 0 || videoRunning.size > 0;
+}
+
+function updateBatchGroupButton() {
+  const btn = $('#batchGroupBtn');
+  if (!btn) return;
+  const n = selectedBatchNames().length;
+  btn.textContent = n ? `修改分组 (${n})` : '修改分组';
+  btn.disabled = n === 0;
 }
 
 function fmtBytes(n) {
@@ -5097,13 +5373,23 @@ function orderedNodeEntries() {
 function renderNodes() {
   const list = $('#nodeList');
   const items = cfg.outbounds || [];
+  renderNodeFilter();
   if (!items.length) {
     list.innerHTML = `<div class="empty">还没有出站节点，点击右上角「节点导入」或「+ 新建节点」开始。</div>`;
     return;
   }
 
   // 只调整展示顺序，data-i 仍指向配置里的原始下标
-  const ordered = orderedNodeEntries();
+  const ordered = orderedNodeEntries().filter(({ ob }) => nodeMatchesFilter(ob));
+  if (!ordered.length) {
+    list.innerHTML = `<div class="empty">当前筛选条件下没有节点。
+      <button class="btn sm" data-clear-node-filter style="margin-left:.6em">清空筛选</button></div>`;
+    updatePickAll();
+    updateSpeedButton();
+    updateBatchDeleteButton();
+    updateBatchGroupButton();
+    return;
+  }
 
   list.innerHTML = ordered.map(({ ob, i }) => {
     const isDirect = (ob.type || 'direct') === 'direct';
@@ -5123,6 +5409,10 @@ function renderNodes() {
           (authed ? (ob.type === 'hysteria' ? ' · Hysteria 认证已配置' : ' · 已启用认证') : '') +
           (ob.remark ? ' · ' + esc(ob.remark) : '');
     const isFinal = ob.name === cfg.final_outbound;
+    const groupNo = nodeGroup(ob);
+    const groupName = nodeGroupName(ob);
+    const groupLabel = groupName === String(groupNo)
+      ? `分组 ${groupNo}` : `分组 ${groupNo} · ${groupName}`;
     const updatedAt = Number(ob.updated_at) || 0;
     const updatedLabel = updatedAt ? `更新于 ${fmtNodeDate(updatedAt)}` : '';
     const updatedTitle = updatedAt ? `最后更新：${fmtRuleTime(updatedAt)}` : '节点最后更新日期';
@@ -5139,8 +5429,10 @@ function renderNodes() {
           <div class="card-title">
             <strong>${esc(ob.name)}</strong>
             <span class="tag">${esc(ob.type || 'direct')}</span>
+            <span class="tag group">${esc(groupLabel)}</span>
             ${isFinal ? '<span class="tag final">默认代理</span>' : ''}
           </div>
+          ${nodeLocationHtml(ob)}
           <div class="card-sub" title="${sub}">${sub}</div>
           <div class="traffic-line" data-traffic-node="${esc(ob.name)}">${trafficLineHtml(ob.name, trafficStats && trafficStats.nodes ? trafficStats.nodes[ob.name] : null)}</div>
           ${isDirect ? '' : speedLine(ob.name)}
@@ -5153,6 +5445,7 @@ function renderNodes() {
             <button class="btn sm" data-act="video" title="用真实 YouTube 视频流测速，看看能流畅播多高画质">视频测速</button>
           </div>`}
           <button class="btn sm" data-act="edit">编辑</button>
+          <button class="btn sm" data-act="group" title="点击选择分组序号；自动切换只会在同分组内进行">分组</button>
           <button class="btn sm danger act-del" data-act="del">删除</button>
           ${isDirect ? '' : '<button class="btn sm act-qr" data-act="share" title="生成分享二维码，供 Shadowrocket 等客户端扫码导入；点击卡片任意空白处也能打开">二维码</button>'}
         </div>
@@ -5162,8 +5455,43 @@ function renderNodes() {
   updatePickAll();
   updateSpeedButton();
   updateBatchDeleteButton();
+  updateBatchGroupButton();
   updateNodeTrafficLines();
 }
+
+$('#nodeFilter').addEventListener('click', e => {
+  const chip = e.target.closest('.filter-chip');
+  if (chip) {
+    const kind = chip.dataset.filterKind;
+    const set = kind === 'country' ? nodeFilter.countries
+      : kind === 'region' ? nodeFilter.regions : nodeFilter.groups;
+    const v = chip.dataset.filterValue || '';
+    if (set.has(v)) set.delete(v); else set.add(v);
+    renderNodes();
+    return;
+  }
+  if (e.target.closest('#nodeFilterToggle')) {
+    const anySelected = nodeFilter.countries.size > 0 || nodeFilter.regions.size > 0
+      || nodeFilter.groups.size > 0;
+    if (anySelected) {
+      nodeFilter.countries.clear();
+      nodeFilter.regions.clear();
+      nodeFilter.groups.clear();
+    } else {
+      const opts = nodeFilterOptions();
+      opts.countries.forEach(x => nodeFilter.countries.add(x.value));
+      opts.regions.forEach(x => nodeFilter.regions.add(x.value));
+      opts.groups.forEach(x => nodeFilter.groups.add(x.value));
+    }
+    renderNodes();
+    return;
+  }
+  if (e.target.closest('#nodeGeolocateBtn')) { autoLocateNodes(); return; }
+});
+
+$('#nodeList').addEventListener('click', e => {
+  if (e.target.closest('[data-clear-node-filter]')) clearNodeFilter();
+});
 
 $('#nodeList').addEventListener('change', e => {
   const cb = e.target.closest('input[data-pick]');
@@ -5172,6 +5500,7 @@ $('#nodeList').addEventListener('change', e => {
   updatePickAll();
   updateSpeedButton();
   updateBatchDeleteButton();
+  updateBatchGroupButton();
 });
 
 /* 延迟结果右侧的下拉箭头：点击展开/收起全部连通性测试地址（悬停也会展开） */
@@ -5202,6 +5531,7 @@ $('#nodeList').addEventListener('click', async e => {
   const act = btn.dataset.act;
 
   if (act === 'edit') return nodeModal(i);
+  if (act === 'group') return nodeGroupModal(i);
   if (act === 'default') {
     const ob = cfg.outbounds[i];
     if (cfg.final_outbound === ob.name) return;
@@ -5300,6 +5630,36 @@ function isDirectOutbound(ob) {
   return !ob || (ob.type || 'direct') === 'direct';
 }
 
+function nodeGroup(ob) {
+  const raw = Number(ob && ob.group);
+  return Number.isInteger(raw) && raw >= 1 ? raw : 1;
+}
+
+function ensureGroupNames() {
+  if (!cfg.group_names || typeof cfg.group_names !== 'object'
+      || Array.isArray(cfg.group_names)) {
+    cfg.group_names = {};
+  }
+  return cfg.group_names;
+}
+
+function storedGroupName(group) {
+  const names = cfg && cfg.group_names;
+  if (!names || typeof names !== 'object' || Array.isArray(names)) return '';
+  const value = names[String(group)];
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function groupNameForNumber(group) {
+  const g = Number.isInteger(Number(group)) && Number(group) >= 1
+    ? Number(group) : 1;
+  return storedGroupName(g) || String(g);
+}
+
+function nodeGroupName(ob) {
+  return groupNameForNumber(nodeGroup(ob));
+}
+
 // 只有明确选择「默认代理出口（PROXY）」的规则才跟随全局默认出口；
 // 选择具体节点名表示固定使用该节点。
 function ruleFollowsDefault(r) {
@@ -5336,6 +5696,22 @@ function manualRuleEntries() {
   return (cfg.rules || []).map((r, i) => ({ r, i })).filter(x => !x.r.auto);
 }
 
+const manualRuleSelection = new Set();
+
+function ruleSelectKey(r, i) {
+  return r && r.id ? `id:${r.id}` : `idx:${i}`;
+}
+
+function updateManualRuleSelectionUI() {
+  const btn = $('#manualRuleOutboundBtn');
+  if (!btn) return;
+  const count = manualRuleSelection.size;
+  btn.disabled = count === 0;
+  btn.textContent = count ? `更改出口（${count}）` : '更改出口';
+  const hint = $('#manualRulePickHint');
+  if (hint) hint.textContent = count ? `已勾选 ${count} 条` : '';
+}
+
 function isAutoGeneratedRemark(remark) {
   const s = String(remark || '');
   return s === AUTO_REMARK_PROXY || s === AUTO_REMARK_DIRECT
@@ -5358,8 +5734,10 @@ function upgradeRuleToManual(rule) {
 
 function manualRuleCard(x, pos, total) {
   const r = x.r;
+  const key = ruleSelectKey(r, x.i);
   return `
-    <div class="card ${r.enabled ? '' : 'off'}" data-i="${x.i}">
+    <div class="card has-pick ${r.enabled ? '' : 'off'}" data-i="${x.i}">
+      <label class="pick" title="勾选后可统一更改出口节点"><input type="checkbox" data-rule-pick="${esc(key)}" ${manualRuleSelection.has(key) ? 'checked' : ''}></label>
       <span class="tag idx">${pos + 1}</span>
       <div class="card-body">
         <div class="card-title">
@@ -5484,11 +5862,71 @@ function renderAutoRules() {
 function renderRules() {
   const entries = manualRuleEntries();
   const list = $('#ruleList');
+  const validKeys = new Set(entries.map(x => ruleSelectKey(x.r, x.i)));
+  for (const key of [...manualRuleSelection]) {
+    if (!validKeys.has(key)) manualRuleSelection.delete(key);
+  }
   list.innerHTML = entries.length
     ? entries.map((x, pos) => manualRuleCard(x, pos, entries.length)).join('')
     : `<div class="empty">暂无手动规则。未命中的流量一律直连，并自动学习成下方规则。</div>`;
+  updateManualRuleSelectionUI();
   renderAutoRules();
 }
+
+$('#ruleList').addEventListener('change', e => {
+  const cb = e.target.closest('input[data-rule-pick]');
+  if (!cb) return;
+  if (cb.checked) manualRuleSelection.add(cb.dataset.rulePick);
+  else manualRuleSelection.delete(cb.dataset.rulePick);
+  updateManualRuleSelectionUI();
+});
+
+function manualRuleOutboundModal() {
+  const entries = manualRuleEntries().filter(
+    x => manualRuleSelection.has(ruleSelectKey(x.r, x.i)));
+  if (!entries.length) {
+    toast('请先勾选要修改出口的手动分流规则', 'error');
+    return;
+  }
+  const proxyOpt = `<option value="${PROXY_ALIAS}">默认代理出口（跟随全局设置）</option>`;
+  const directOpt = `<option value="${DIRECT_ALIAS}">直连（DIRECT）</option>`;
+  const customOpts = (cfg.outbounds || [])
+    .filter(o => ![PROXY_ALIAS, DIRECT_ALIAS].includes(String(o.name || '').toUpperCase()))
+    .map(o => `<option value="${esc(o.name)}">${esc(o.name)}（${esc(o.type || 'direct')} · 分组 ${nodeGroup(o)}）</option>`)
+    .join('');
+  const outOpts = proxyOpt + directOpt +
+    (customOpts ? `<optgroup label="自定义节点">${customOpts}</optgroup>` : '');
+  const currentOuts = new Set(entries.map(x => String(x.r.outbound || '')));
+  const defaultOut = currentOuts.size === 1 ? [...currentOuts][0] : PROXY_ALIAS;
+  const html = `
+    <div class="field">
+      <label>已勾选 ${entries.length} 条手动分流规则</label>
+      <span class="hint">只会修改这些规则的出口节点；匹配类型、匹配值、启用状态、顺序和备注保持不变，自动学习规则不会被修改。</span>
+    </div>
+    <div class="field">
+      <label>新的出口节点</label>
+      <select id="f-batch-out">${outOpts}</select>
+    </div>`;
+  const mask = openModal(`更改出口（${entries.length} 条规则）`, html, m => {
+    const out = $('#f-batch-out', m).value;
+    if (!out) {
+      toast('请选择出口节点', 'error');
+      return false;
+    }
+    entries.forEach(({ r }) => { r.outbound = out; });
+    manualRuleSelection.clear();
+    markDirty(150);
+    renderRules();
+    const label = (outboundByName(out) && outboundByName(out).name === out) ? out : ruleOutboundText({ outbound: out });
+    toast(`已修改 ${entries.length} 条手动规则的出口为「${label}」`, 'ok');
+    return true;
+  });
+  const sel = $('#f-batch-out', mask);
+  if ([...sel.options].some(o => o.value === defaultOut)) sel.value = defaultOut;
+  else sel.value = PROXY_ALIAS;
+}
+
+$('#manualRuleOutboundBtn').addEventListener('click', manualRuleOutboundModal);
 
 $('#ruleList').addEventListener('click', e => {
   const btn = e.target.closest('button[data-act]');
@@ -6007,8 +6445,9 @@ function nodeModal(index) {
     ? { name: '', type: 'socks5', server: '', port: 1080, username: '', password: '',
         auth: '', sni: '', obfs: '', insecure: false, protocol: 'udp', alpn: '',
         up_mbps: '', down_mbps: '', config: '', remark: '',
+        country: '', country_code: '', region: '', city: '',
         quota_mb: -1, quota_period: 'month', quota_up: true, quota_down: true,
-        auto_switch: true }
+        auto_switch: true, group: 1 }
     : { ...cfg.outbounds[index] };
 
   const html = `
@@ -6016,6 +6455,12 @@ function nodeModal(index) {
       <label>节点名称</label>
       <input id="f-name" value="${esc(ob.name)}" placeholder="例如：香港节点">
       <span class="hint">名称唯一，规则中通过它来引用</span>
+    </div>
+
+    <div class="field">
+      <label>分组序号</label>
+      <input id="f-group" type="number" min="1" step="1" value="${nodeGroup(ob)}">
+      <span class="hint">默认所有节点都在分组 1；自动切换只会在同分组内选择出口，不会跨组切换。分组名称在节点卡片的「分组」按钮里编辑。</span>
     </div>
 
     <div class="field">
@@ -6027,6 +6472,30 @@ function nodeModal(index) {
         <option value="hysteria">hysteria —— Hysteria 上游代理</option>
         <option value="singbox">singbox —— VLESS / VMess / Hysteria2 / Trojan / SS</option>
       </select>
+    </div>
+
+    <div class="field">
+      <label>国家 / 地区</label>
+      <div class="row">
+        <div class="field grow" style="margin-bottom:0">
+          <input id="f-country" value="${esc(ob.country || '')}" placeholder="例如：美国 / 日本 / 香港">
+        </div>
+        <div class="field w120" style="margin-bottom:0">
+          <input id="f-country-code" maxlength="2" value="${esc(ob.country_code || '')}" placeholder="代码 US">
+        </div>
+        <button class="btn sm" type="button" id="f-geolocate" title="按服务器地址自动查询并填入空字段">自动定位</button>
+      </div>
+      <span class="hint">顶部筛选按国家和州 / 省分组；国家代码填 ISO 两位码（如 US / JP）会显示国旗。留空时保存后也会自动定位。</span>
+    </div>
+    <div class="row">
+      <div class="field grow">
+        <label>州 / 省 / 区域</label>
+        <input id="f-region" value="${esc(ob.region || '')}" placeholder="例如：加利福尼亚州 / Tokyo">
+      </div>
+      <div class="field grow">
+        <label>城市（可选）</label>
+        <input id="f-city" value="${esc(ob.city || '')}" placeholder="例如：Los Angeles">
+      </div>
     </div>
 
     <div id="f-remote">
@@ -6160,6 +6629,10 @@ function nodeModal(index) {
     }
 
     const type = $('#f-type', m).value;
+    const groupValue = Number($('#f-group', m).value.trim());
+    if (!Number.isInteger(groupValue) || groupValue < 1) {
+      toast('分组序号必须是大于 0 的整数', 'error'); return false;
+    }
     const quotaRaw = parseFloat($('#f-quota-mb', m).value);
     const quotaMb = Number.isFinite(quotaRaw) ? quotaRaw : -1;
     if (quotaMb < -1) { toast('流量上限不能小于 -1', 'error'); return false; }
@@ -6186,11 +6659,16 @@ function nodeModal(index) {
       down_mbps: parseInt($('#f-down', m).value, 10) || 0,
       config:   $('#f-config', m).value.trim(),
       remark:   $('#f-remark', m).value.trim(),
+      country:  $('#f-country', m).value.trim(),
+      country_code: $('#f-country-code', m).value.trim().toUpperCase(),
+      region:   $('#f-region', m).value.trim(),
+      city:     $('#f-city', m).value.trim(),
       quota_mb: type === 'direct' ? -1 : quotaMb,
       quota_period: $('#f-quota-period', m).value,
       quota_up: type === 'direct' ? true : quotaUp,
       quota_down: type === 'direct' ? true : quotaDown,
-      auto_switch: $('#f-auto-switch', m).checked
+      auto_switch: $('#f-auto-switch', m).checked,
+      group: groupValue
     };
 
     if (type === 'singbox') {
@@ -6208,6 +6686,11 @@ function nodeModal(index) {
       item.auth = ''; item.sni = ''; item.obfs = ''; item.insecure = false;
       item.protocol = ''; item.alpn = '';
       item.up_mbps = 0; item.down_mbps = 0; item.config = '';
+    }
+    if (type === 'direct') {
+      if (!item.country) item.country = '本地';
+      if (!item.region) item.region = '直连';
+      item.country_code = '';
     }
 
     const prevNode = isNew ? null : cfg.outbounds[index];
@@ -6266,6 +6749,154 @@ function nodeModal(index) {
   };
   sel.addEventListener('change', toggle);
   toggle();
+
+  const geoBtn = $('#f-geolocate', mask);
+  geoBtn.addEventListener('click', async () => {
+    const t = $('#f-type', mask).value;
+    if (t === 'direct') { toast('直连节点不需要定位'); return; }
+    geoBtn.disabled = true;
+    const oldText = geoBtn.textContent;
+    geoBtn.textContent = '定位中…';
+    try {
+      const node = {
+        type: t,
+        server: $('#f-server', mask).value.trim(),
+        port: parseInt($('#f-port', mask).value, 10) || 0,
+        config: $('#f-config', mask).value.trim()
+      };
+      const r = await api('/api/nodes/geolocate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nodes: [node] })
+      });
+      const res = (r.results || [])[0];
+      if (!res || !res.ok) throw new Error((res && res.error) || '没有查到位置');
+      const fill = (sel, val) => {
+        const el = $(sel, mask);
+        if (el && !el.value.trim() && val) el.value = val;
+      };
+      fill('#f-country', res.country);
+      fill('#f-country-code', res.country_code);
+      fill('#f-region', res.region);
+      fill('#f-city', res.city);
+      toast(`已定位：${res.country || '—'} · ${res.region || '—'}${res.city ? ' · ' + res.city : ''}`, 'ok');
+    } catch (e) {
+      toast('自动定位失败：' + e.message, 'error');
+    } finally {
+      geoBtn.disabled = false;
+      geoBtn.textContent = oldText;
+    }
+  });
+}
+
+function openGroupSettingsModal(nodes, opts = {}) {
+  const items = (nodes || []).filter(Boolean);
+  if (!items.length) return;
+  const current = opts.currentGroup && opts.currentGroup >= 1
+    ? opts.currentGroup : nodeGroup(items[0]);
+  const maxGroup = (cfg.outbounds || []).reduce(
+    (max, item) => Math.max(max, nodeGroup(item)), current);
+  // 最多展示 48 个快捷序号，更大的分组号可直接在下方输入框填写。
+  const pickCount = Math.min(Math.max(maxGroup + 2, 12), 48);
+  const picks = Array.from({ length: pickCount }, (_, i) => i + 1).map(g =>
+    `<button type="button" class="btn sm group-pick${g === current ? ' active' : ''}" data-group="${g}">${g}</button>`
+  ).join('');
+  const html = `
+    ${opts.subjectHtml || `<div class="field"><label>节点：${esc(items[0].name)}</label></div>`}
+    <div class="field">
+      <label>分组序号</label>
+      <input id="f-group-pick" type="number" min="1" step="1" value="${current}">
+      <div class="group-picks" style="margin-top:.6em">${picks}</div>
+    </div>
+    <div class="field">
+      <label id="f-group-name-label">分组 ${current} 名称</label>
+      <input id="f-group-name" maxlength="80" value="${esc(groupNameForNumber(current))}" placeholder="默认就是分组序号">
+      <span class="hint">同一分组序号的所有节点共享这个名称；默认就是分组序号，留空也会恢复为分组序号。自动切换只会在同一分组内进行，不会切到别的分组。</span>
+    </div>`;
+  const mask = openModal(opts.title || '分组设置', html, m => {
+    const val = Number($('#f-group-pick', m).value.trim());
+    if (!Number.isInteger(val) || val < 1) {
+      toast('分组序号必须是大于 0 的整数', 'error');
+      return false;
+    }
+    const rawName = $('#f-group-name', m).value.trim();
+    if (rawName.length > 80) {
+      toast('分组名称最多 80 个字符', 'error');
+      return false;
+    }
+    const names = ensureGroupNames();
+    const stored = rawName && rawName !== String(val) ? rawName : '';
+    const movedCount = items.filter(item => nodeGroup(item) !== val).length;
+    const renamed = storedGroupName(val) !== stored;
+    if (!movedCount && !renamed) return true;
+    items.forEach(item => { item.group = val; });
+    if (stored) names[String(val)] = stored;
+    else delete names[String(val)];
+    markDirty(150);
+    renderNodes();
+    if (movedCount) {
+      const label = groupNameForNumber(val);
+      if (items.length === 1) {
+        toast(`节点「${items[0].name}」已设为分组 ${val}（${label}）`, 'ok');
+      } else {
+        toast(`已将 ${items.length} 个节点设为分组 ${val}（${label}）`, 'ok');
+      }
+    } else {
+      toast(`分组 ${val} 名称已改为「${groupNameForNumber(val)}」`, 'ok');
+    }
+    return true;
+  });
+  const groupInput = $('#f-group-pick', mask);
+  const nameInput = $('#f-group-name', mask);
+  const nameLabel = $('#f-group-name-label', mask);
+  const syncName = () => {
+    const val = Number(groupInput.value.trim());
+    const group = Number.isInteger(val) && val >= 1 ? val : current;
+    nameInput.value = groupNameForNumber(group);
+    nameLabel.textContent = `分组 ${group} 名称`;
+  };
+  $$('.group-pick', mask).forEach(btn => btn.addEventListener('click', () => {
+    $$('.group-pick', mask).forEach(b => b.classList.toggle('active', b === btn));
+    groupInput.value = btn.dataset.group;
+    syncName();
+  }));
+  groupInput.addEventListener('input', () => {
+    const val = Number(groupInput.value.trim());
+    $$('.group-pick', mask).forEach(b => b.classList.toggle('active', Number(b.dataset.group) === val));
+    syncName();
+  });
+}
+
+function nodeGroupModal(index) {
+  const ob = cfg.outbounds[index];
+  if (!ob) return;
+  openGroupSettingsModal([ob], { title: '分组设置' });
+}
+
+function batchGroupModal() {
+  const names = selectedBatchNames();
+  const items = names.map(name => outboundByName(name)).filter(Boolean);
+  if (!items.length) {
+    toast('请先勾选要修改分组的节点', 'error');
+    return;
+  }
+  const groups = new Set(items.map(nodeGroup));
+  const currentGroup = groups.size === 1 ? [...groups][0] : 1;
+  const preview = names.slice(0, 8).join('、')
+    + (names.length > 8 ? ` 等共 ${names.length} 个` : '');
+  const groupHint = groups.size === 1
+    ? `当前分组：${currentGroup}（${groupNameForNumber(currentGroup)}）`
+    : '当前分组不同，将统一改为目标分组';
+  const subjectHtml = `
+    <div class="field">
+      <label>已勾选 ${items.length} 个节点</label>
+      <span class="hint" title="${esc(names.join('、'))}">${esc(preview)} · ${esc(groupHint)}</span>
+    </div>`;
+  openGroupSettingsModal(items, {
+    title: `批量修改分组（${items.length} 个节点）`,
+    currentGroup,
+    subjectHtml
+  });
 }
 
 /* ============================================================
@@ -6431,11 +7062,15 @@ async function refreshLearnedConfig() {
   try {
     const fresh = await api('/api/config');
     const finalChanged = !!(cfg && fresh.final_outbound !== cfg.final_outbound);
+    const locBefore = nodeLocationSignature();
+    const groupNamesBefore = groupNamesSignature();
     cfg = fresh;
+    const locationsChanged = locBefore !== nodeLocationSignature();
+    const groupNamesChanged = groupNamesBefore !== groupNamesSignature();
     renderRules();
     renderBypass();
-    // 只有默认出口被后端自动切换时才重绘节点/设置，避免每次学到新规则都整页重绘
-    if (finalChanged) {
+    // 默认出口被自动切换，或后台补全了节点国家 / 地区时才重绘节点 / 设置
+    if (finalChanged || locationsChanged || groupNamesChanged) {
       renderNodes();
       renderSettings();
     }
@@ -6533,8 +7168,16 @@ $('#videoTestBtn').addEventListener('click', () => {
   runVideoTest(names, $('#videoTestBtn'));
 });
 $('#batchDelBtn').addEventListener('click', () => batchDeleteNodes(deleteSelectedNames()));
+$('#batchGroupBtn').addEventListener('click', batchGroupModal);
 $('#pickAll').addEventListener('change', e => {
-  selectedNodes = new Set(e.target.checked ? testableOutbounds().map(o => o.name) : []);
+  const visible = visibleTestableOutbounds().map(o => o.name);
+  if (e.target.checked) {
+    // 只选中当前筛选出来的节点，不用全部节点覆盖选择
+    selectedNodes = new Set(visible);
+  } else {
+    if (!selectedNodes) selectedNodes = new Set(testableOutbounds().map(o => o.name));
+    visible.forEach(n => selectedNodes.delete(n));
+  }
   saveSelection();
   renderNodes();
 });

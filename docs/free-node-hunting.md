@@ -189,3 +189,14 @@ TCP 可达 32 个（.2 .9 .11 .18 .20 .27 .29 .36 .38 .45 .47 .54 .56 .63 .65 .7
 - 探测时并发别开太高（8 左右）：免费节点带宽小，并发高了会互相抢，把能用的也测成超时。
 - YouTube 播放器接口会对共享出口 IP 返回 `Sign in to confirm you're not a bot`，
   这是 IP 被风控，不是节点坏了；同一节点多测几次会时好时坏，不要因为一次失败就删。
+
+## 10. 2026-12-21 美国 GPT 节点补充
+
+- 目标：为 GPT-6.3 找到美国出口节点。
+- 抓取：固定源 + 新源共抓到 9953 个候选，按来源配额取 598 个；名字带 🇺🇸 / US 提示的 147 个，经 ip-api 批量确认 141 个服务器的 IP 在美国。
+- 探测：`tools/hunt/probe_us_worker.py` 经每个候选出口查 `ipwho.is`，要求 `country_code=US`；
+  再请求 `https://chatgpt.com/api/auth/session`（需 200 + JSON）和 `https://api.openai.com/v1/models`（需 401）。19 个候选两轮通过。
+- 写入：12 个 `us-gpt-01` ~ `us-gpt-12`（10 个 Shadowsocks、2 个 VLESS），出口在 Denver / Boston / Chicago。
+- 路由：`chatgpt.com`、`openai.com`、`oaistatic.com`、`oaiusercontent.com`、`chatgpt.livekit.cloud` 等 7 条手动规则固定走 `us-gpt-01`，其它流量和默认出口不变。
+- 复测：ChatGPT 会话接口 200；`api.openai.com/v1/models` 401（网络可达、非地区封锁）；
+  10 个 SS 节点 `/api/speedtest` 通过（约 380–507 KB/s），2 个 VLESS 只验证了 ChatGPT，YouTube 测速失败，仅作备选。
