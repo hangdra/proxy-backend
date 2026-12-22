@@ -730,17 +730,37 @@ def node_content_fingerprint(ob):
         except (TypeError, ValueError):
             out[k] = 0
     if t == "singbox":
-        cfg = out["config"]
-        if "://" in cfg:
-            cfg = cfg.split("#", 1)[0]
-        if cfg.startswith("{"):
-            try:
-                cfg = json.dumps(json.loads(cfg), ensure_ascii=False,
-                                 sort_keys=True, separators=(",", ":"))
-            except Exception:
-                pass
-        out["config"] = cfg
+        out["config"] = _normalized_singbox_config(out["config"])
     return json.dumps(out, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _normalized_singbox_config(config):
+    """把分享链接 / 出站 JSON 统一成规范化的出站配置文本，用于判断是否同一节点。
+
+    导出时会把节点转成 sing-box 出站 JSON，而列表里原有的 singbox 节点
+    多半还是分享链接；两者表达的是同一份配置，指纹必须一致，导入时才能
+    自动识别为重复节点并跳过。
+    """
+    s = str(config or "").strip()
+    if not s:
+        return ""
+    try:
+        parsed = parse_node_config(s)
+        if isinstance(parsed, dict) and parsed.get("type"):
+            normalized = {k: v for k, v in parsed.items() if k != "tag"}
+            return json.dumps(normalized, ensure_ascii=False,
+                              sort_keys=True, separators=(",", ":"))
+    except Exception:
+        pass
+    if "://" in s:
+        s = s.split("#", 1)[0]
+    if s.startswith("{"):
+        try:
+            s = json.dumps(json.loads(s), ensure_ascii=False,
+                           sort_keys=True, separators=(",", ":"))
+        except Exception:
+            pass
+    return s
 
 
 def outbounds_fingerprint(obs):
@@ -4083,6 +4103,42 @@ async def handle_web(reader, writer):
             await send_json(writer, {"links": links})
             return
 
+        # ---- 节点导出：按名称生成可被「节点导入」直接接收的 sing-box 出站 JSON ----
+        if route == "/api/nodes/export" and method == "POST":
+            try:
+                req = json.loads(body.decode("utf-8") or "{}")
+            except Exception as e:
+                await send_json(writer, {"error": f"JSON 解析失败: {e}"}, 400)
+                return
+            names = req.get("names") if isinstance(req, dict) else None
+            if not isinstance(names, list):
+                names = []
+            by_name = {}
+            for ob in C.get("outbounds", []) or []:
+                if isinstance(ob, dict):
+                    by_name[str(ob.get("name") or "")] = ob
+            out, skipped, seen = [], [], set()
+            for raw_name in names[:2000]:
+                name = str(raw_name or "").strip()
+                if not name or name in seen:
+                    continue
+                seen.add(name)
+                ob = by_name.get(name)
+                if ob is None:
+                    skipped.append({"name": name, "reason": "节点不存在"})
+                    continue
+                try:
+                    out.append(node_to_export_outbound(ob))
+                except Exception as e:
+                    skipped.append({"name": name, "reason": str(e)})
+            text = json.dumps(out, ensure_ascii=False, indent=2) if out else ""
+            await send_json(writer, {
+                "text": text,
+                "count": len(out),
+                "skipped": skipped,
+            })
+            return
+
         # ---- 节点备份列表 / 立即备份 ----
         if route == "/api/node-backups" and method == "GET":
             try:
@@ -6284,6 +6340,82 @@ def build_share_link(ob):
     return "", f"暂不支持导出 {t} 类型"
 
 
+def node_to_export_outbound(ob):
+    """把列表里的节点还原成可被「节点导入」接收的 sing-box 出站 JSON。"""
+    if not isinstance(ob, dict):
+        raise ValueError("节点配置不是对象")
+    t = str(ob.get("type") or "direct").lower()
+    name = str(ob.get("name") or "").strip()
+    if t == "direct":
+        raise ValueError("DIRECT 直连节点不参与导出")
+    if t == "singbox":
+        raw = str(ob.get("config") or "").strip()
+        if not raw:
+            raise ValueError("节点缺少分享链接或出站配置")
+        parsed = parse_node_config(raw)
+        if not isinstance(parsed, dict) or not parsed.get("type"):
+            raise ValueError("节点配置无法转换")
+        out = dict(parsed)
+        out["tag"] = name or str(out.get("tag") or "proxy")
+        return out
+    if t in ("http", "socks5"):
+        server = str(ob.get("server") or "").strip()
+        try:
+            port = int(ob.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if not server or not (1 <= port <= 65535):
+            raise ValueError("节点缺少服务器地址或端口")
+        out = {
+            "type": "http" if t == "http" else "socks",
+            "tag": name or f"{t.upper()}-{server}:{port}",
+            "server": server,
+            "server_port": port,
+        }
+        if ob.get("username"):
+            out["username"] = str(ob.get("username"))
+        if ob.get("password"):
+            out["password"] = str(ob.get("password"))
+        return out
+    if t == "hysteria":
+        server = str(ob.get("server") or "").strip()
+        try:
+            port = int(ob.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if not server or not (1 <= port <= 65535):
+            raise ValueError("节点缺少服务器地址或端口")
+        out = {
+            "type": "hysteria",
+            "tag": name or f"HY-{server}:{port}",
+            "server": server,
+            "server_port": port,
+            "auth_str": str(ob.get("auth") or ""),
+        }
+        for k in ("protocol", "obfs"):
+            v = str(ob.get(k) or "").strip()
+            if v:
+                out[k] = v
+        for k in ("up_mbps", "down_mbps"):
+            try:
+                v = int(float(ob.get(k) or 0))
+            except (TypeError, ValueError):
+                v = 0
+            if v > 0:
+                out[k] = v
+        tls = {"enabled": True}
+        if str(ob.get("sni") or "").strip():
+            tls["server_name"] = str(ob.get("sni")).strip()
+        if ob.get("insecure"):
+            tls["insecure"] = True
+        alpn = [x.strip() for x in str(ob.get("alpn") or "").split(",") if x.strip()]
+        if alpn:
+            tls["alpn"] = alpn
+        out["tls"] = tls
+        return out
+    raise ValueError(f"暂不支持导出 {t} 类型")
+
+
 # ------------------------------------------------------------------
 # 节点导入：分享链接 / sing-box JSON / 二维码文本 / 订阅地址
 # ------------------------------------------------------------------
@@ -6518,6 +6650,41 @@ def _node_from_outbound_json(ob):
             server=server, port=port,
             username=str(ob.get("username") or ""),
             password=str(ob.get("password") or ""),
+        )
+    if t == "hysteria":
+        server = str(ob.get("server") or "").strip()
+        try:
+            port = int(ob.get("server_port") or ob.get("port") or 0)
+        except (TypeError, ValueError):
+            raise ValueError("端口不合法")
+        if not server or not (1 <= port <= 65535):
+            raise ValueError("缺少服务器地址或端口")
+        auth = str(ob.get("auth_str") or ob.get("auth") or "").strip()
+        if not auth:
+            raise ValueError("Hysteria 出站缺少认证口令 (auth_str)")
+        tls = ob.get("tls") if isinstance(ob.get("tls"), dict) else {}
+        raw_alpn = tls.get("alpn")
+        if isinstance(raw_alpn, list):
+            alpn = ",".join(str(x).strip() for x in raw_alpn if str(x).strip())
+        else:
+            alpn = str(raw_alpn or "").strip()
+        protocol = str(ob.get("protocol") or "").strip().lower()
+        if protocol and protocol not in ("udp", "wechat-video", "faketcp"):
+            protocol = "udp"
+        try:
+            up = max(0, int(float(ob.get("up_mbps") or 0)))
+            down = max(0, int(float(ob.get("down_mbps") or 0)))
+        except (TypeError, ValueError):
+            up = down = 0
+        return _empty_import_node(
+            tag or f"HY-{server}:{port}",
+            "hysteria",
+            server=server, port=port, auth=auth,
+            sni=str(tls.get("server_name") or "").strip(),
+            obfs=str(ob.get("obfs") or "").strip(),
+            insecure=bool(tls.get("insecure")),
+            protocol=protocol, alpn=alpn,
+            up_mbps=up, down_mbps=down,
         )
     if t in IMPORT_SINGBOX_TYPES:
         raw = json.dumps(ob, ensure_ascii=False, separators=(",", ":"))

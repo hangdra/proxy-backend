@@ -97,6 +97,15 @@ code,pre,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 .btn.ghost:hover{background:var(--panel2);color:var(--text)}
 .btn:disabled{opacity:.4;cursor:not-allowed;transform:none}
 .btn:disabled:hover{background:var(--panel2);border-color:#2b3340}
+/* 带数量后缀的批量按钮：固定最小宽度，数量从无到有或位数变化时按钮盒子不移动 */
+.btn.count-btn{
+  min-width:9.2em;display:inline-flex;align-items:center;justify-content:center;
+  font-variant-numeric:tabular-nums;
+}
+.btn.count-btn .btn-count{
+  font-size:.86em;margin-left:.18em;opacity:.88;letter-spacing:0;
+  font-variant-numeric:tabular-nums;
+}
 
 /* ---------- 自动保存状态 ---------- */
 .btn.save-state{
@@ -429,6 +438,11 @@ select{cursor:pointer;appearance:none;
   background-repeat:no-repeat;background-position:right .9em center;background-size:1em;padding-right:2.5em;
 }
 .row{display:flex;gap:.9em}
+.transfer-actions{display:flex;align-items:center;gap:.6em;flex-wrap:wrap}
+.field.config-transfer{
+  padding:clamp(12px, 1vw, 18px);border:1px solid #232a35;border-radius:clamp(8px, .65vw, 12px);
+  background:#12161d;
+}
 .grow{flex:1;min-width:0}
 .w120{width:clamp(120px, 10vw, 170px);flex-shrink:0}
 .switch{display:flex;align-items:center;gap:.7em;cursor:pointer;user-select:none}
@@ -477,6 +491,14 @@ select{cursor:pointer;appearance:none;
 .import-sub-row{display:flex;gap:.6em;align-items:stretch}
 .import-sub-row input{flex:1;min-width:0}
 .import-sub-row .btn{flex-shrink:0}
+.export-toolbar{display:flex;align-items:center;gap:clamp(10px, .9vw, 18px);flex-wrap:wrap;margin-bottom:.8em}
+.export-toolbar .hint{font-size:var(--fs-sm);color:var(--muted)}
+.export-list{max-height:52vh}
+.export-row{cursor:pointer}
+.export-row.off{opacity:.5;cursor:not-allowed}
+.export-row .import-check:disabled{cursor:not-allowed}
+.export-name{font-size:var(--fs-sm);color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.export-row .export-state-note{color:var(--muted-2);font-size:var(--fs-xs)}
 .restore-toolbar{display:flex;align-items:center;gap:.7em;flex-wrap:wrap;margin-bottom:.8em}
 .restore-toolbar .grow{flex:1;min-width:160px}
 .restore-toolbar label{display:flex;align-items:center;gap:.45em;color:var(--muted);font-size:var(--fs-sm);cursor:pointer;user-select:none}
@@ -580,11 +602,12 @@ select{cursor:pointer;appearance:none;
       </div>
       <div class="head-actions">
         <label class="pick-all" title="全选 / 取消全选：只作用于当前筛选后的节点"><input type="checkbox" id="pickAll">全选</label>
-        <button class="btn" id="speedAllBtn" title="只测勾选的节点，逐个串行测试全部连通性目标的延迟；卡片只显示第一个目标，点箭头看全部">测试延迟</button>
-        <button class="btn" id="batchGroupBtn" disabled title="批量修改勾选节点所属的分组">修改分组</button>
-        <button class="btn" id="videoTestBtn" title="用真实 YouTube 视频流测速：能带动多高画质、实际下载多快、首字节延迟多少">视频测速</button>
-        <button class="btn danger" id="batchDelBtn" disabled title="删除勾选的代理节点；DIRECT 请用卡片上的删除按钮">批量删除</button>
+        <button class="btn count-btn" id="speedAllBtn" title="只测勾选的节点，逐个串行测试全部连通性目标的延迟；卡片只显示第一个目标，点箭头看全部">测试延迟</button>
+        <button class="btn count-btn" id="batchGroupBtn" disabled title="批量修改勾选节点所属的分组">修改分组</button>
+        <button class="btn count-btn" id="videoTestBtn" title="用真实 YouTube 视频流测速：能带动多高画质、实际下载多快、首字节延迟多少">视频测速</button>
+        <button class="btn count-btn danger" id="batchDelBtn" disabled title="删除勾选的代理节点；DIRECT 请用卡片上的删除按钮">批量删除</button>
         <button class="btn" id="restoreNodesBtn" title="从自动备份里找回以前删掉或改坏的节点">节点恢复</button>
+        <button class="btn" id="exportNodesBtn" title="把选中的节点导出成 JSON，可直接粘贴到「节点导入」；失效节点可自行选择是否包含">节点导出</button>
         <button class="btn" id="importNodesBtn" title="粘贴分享链接、扫二维码图片，或从订阅地址批量导入">节点导入</button>
         <button class="btn" id="addNodeBtn">+ 新建节点</button>
       </div>
@@ -3984,15 +4007,17 @@ async function openImportModal() {
   }
 
   function updateCount() {
-    const n = parsed.filter(x => x.checked).length;
+    const importable = parsed.filter(x => !x.duplicate);
+    const n = importable.filter(x => x.checked).length;
     confirmBtn.textContent = n ? `导入选中 (${n})` : '导入选中';
     confirmBtn.disabled = busy || n === 0;
     const sel = $('#importSelCount', mask);
     if (sel) sel.textContent = n;
     const all = $('#importAll', mask);
     if (all) {
-      all.checked = parsed.length > 0 && n === parsed.length;
-      all.indeterminate = n > 0 && n < parsed.length;
+      all.disabled = importable.length === 0;
+      all.checked = importable.length > 0 && n === importable.length;
+      all.indeterminate = n > 0 && n < importable.length;
     }
   }
 
@@ -4009,7 +4034,8 @@ async function openImportModal() {
       return `
         <div class="import-row${x.duplicate ? ' dup' : ''}" data-idx="${i}">
           <input type="checkbox" class="import-check" data-idx="${i}" ${x.checked ? 'checked' : ''}
-                 title="勾选后导入这个节点">
+                 ${x.duplicate ? 'disabled' : ''}
+                 title="${x.duplicate ? '该节点已存在于当前列表，导入时会自动跳过' : '勾选后导入这个节点'}">
           <div class="grow">
             <input class="import-name" data-idx="${i}" value="${esc(ob.name || '')}"
                    spellcheck="false" aria-label="节点名称">
@@ -4173,14 +4199,16 @@ async function openImportModal() {
 
   preview.addEventListener('change', e => {
     if (e.target.id === 'importAll') {
-      parsed.forEach(x => { x.checked = e.target.checked; });
-      $$('.import-check', preview).forEach(cb => { cb.checked = e.target.checked; });
+      parsed.forEach(x => { x.checked = x.duplicate ? false : e.target.checked; });
+      $$('.import-check', preview).forEach(cb => {
+        if (!cb.disabled) cb.checked = e.target.checked;
+      });
       updateCount();
       return;
     }
     if (e.target.classList.contains('import-check')) {
       const i = +e.target.dataset.idx;
-      if (parsed[i]) parsed[i].checked = e.target.checked;
+      if (parsed[i] && !parsed[i].duplicate) parsed[i].checked = e.target.checked;
       updateCount();
     }
   });
@@ -4191,7 +4219,8 @@ async function openImportModal() {
   });
 
   confirmBtn.addEventListener('click', () => {
-    const chosen = parsed.filter(x => x.checked);
+    // 内容已在当前列表里的节点始终跳过，即使通过全选也不能把它们重复导入
+    const chosen = parsed.filter(x => x.checked && !x.duplicate);
     if (!chosen.length) { toast('请先勾选要导入的节点', 'error'); return; }
     const added = addNodesToConfig(chosen.map(x => x.node));
     if (!added.length) { toast('没有可导入的节点', 'error'); return; }
@@ -4200,6 +4229,223 @@ async function openImportModal() {
   });
 
   setMode('links');
+}
+
+/* 节点失效判定：最近一次延迟测试里，配置的多个连通性测试目标一个也访问不到。
+   没有测试数据时默认不算失效。 */
+function nodeLatencyState(name) {
+  const r = speedResults && speedResults[name];
+  if (!r || !r.at) return { state: 'untested', failed: false, detail: '' };
+  const targets = Array.isArray(r.targets) ? r.targets : [];
+  const reachable = targets.length
+    ? targets.some(t => t && t.ok)
+    : !!r.ok;
+  if (reachable) return { state: 'ok', failed: false, detail: '' };
+  const detail = targets.length
+    ? `最近一次延迟测试：${targets.length} 个连通性目标全部不可达`
+    : '最近一次延迟测试失败';
+  return { state: 'failed', failed: true, detail };
+}
+
+async function copyToClipboard(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.left = '-9999px';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { ok = false; }
+  document.body.removeChild(ta);
+  return ok;
+}
+
+function downloadTextFile(text, filename) {
+  const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function exportFileName() {
+  const d = new Date();
+  const p = n => String(n).padStart(2, '0');
+  return `proxyconsole-nodes-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`
+    + `-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.json`;
+}
+
+/* 节点导出：生成能被「节点导入」直接接收的 sing-box 出站 JSON */
+async function openExportModal() {
+  if (dirty || saving) await flushSave();
+  const all = (cfg.outbounds || []).filter(ob => (ob.type || 'direct') !== 'direct');
+  if (!all.length) {
+    toast('没有可导出的代理节点（DIRECT 直连节点不参与导出）', 'error');
+    return;
+  }
+  const body = `
+    <div class="export-toolbar">
+      <label class="pick-all" title="全选 / 取消全选当前可导出的节点"><input type="checkbox" id="exportAll">全选</label>
+      <label class="switch" style="font-size:var(--fs-sm)" title="关闭时自动排除最近一次延迟测试全部失败的节点"><input type="checkbox" id="exportIncludeFailed">包含失效节点</label>
+      <span class="hint" id="exportSummary"></span>
+    </div>
+    <div class="import-list export-list" id="exportList"></div>
+    <p class="hint" style="margin:.8em 0 0">失效判定：最近一次延迟测试中，配置的多个连通性测试目标一个也访问不到；没有测试数据的节点默认不算失效。DIRECT 直连节点不参与导出。导出的 JSON 可直接粘贴到「节点导入」，重复节点会自动跳过。</p>`;
+  const foot = `
+    <button class="btn" data-close>取消</button>
+    <button class="btn count-btn" id="exportCopyBtn" disabled>复制导出</button>
+    <button class="btn count-btn primary" id="exportDownloadBtn" disabled>导出选中</button>`;
+
+  const shell = openModalShell('节点导出', body, foot, true);
+  const mask = shell.mask;
+  const listEl = $('#exportList', mask);
+  const allCb = $('#exportAll', mask);
+  const includeCb = $('#exportIncludeFailed', mask);
+  const summaryEl = $('#exportSummary', mask);
+  const copyBtn = $('#exportCopyBtn', mask);
+  const downBtn = $('#exportDownloadBtn', mask);
+  const states = new Map(all.map(ob => [ob.name, nodeLatencyState(ob.name)]));
+  let selected = new Set(all.filter(ob => !states.get(ob.name).failed).map(ob => ob.name));
+  let includeFailed = false;
+  let busy = false;
+
+  function eligibleNodes() {
+    return all.filter(ob => includeFailed || !states.get(ob.name).failed);
+  }
+
+  function exportNames() {
+    const elig = new Set(eligibleNodes().map(ob => ob.name));
+    return all.filter(ob => elig.has(ob.name) && selected.has(ob.name)).map(ob => ob.name);
+  }
+
+  function updateSummary() {
+    const elig = eligibleNodes();
+    const n = exportNames().length;
+    const failedCount = all.filter(ob => states.get(ob.name).failed).length;
+    allCb.disabled = elig.length === 0;
+    allCb.checked = elig.length > 0 && elig.every(ob => selected.has(ob.name));
+    allCb.indeterminate = n > 0 && n < elig.length;
+    summaryEl.innerHTML = `共 <b>${all.length}</b> 个节点，失效 <b>${failedCount}</b> 个` +
+      `（${includeFailed ? '已包含' : '已排除'}），已选 <b>${n}</b> 个`;
+    copyBtn.disabled = busy || n === 0;
+    downBtn.disabled = busy || n === 0;
+    setCountButton(copyBtn, '复制导出', n);
+    setCountButton(downBtn, '导出选中', n);
+  }
+
+  function renderList() {
+    listEl.innerHTML = all.map((ob, i) => {
+      const st = states.get(ob.name);
+      const disabled = !includeFailed && st.failed;
+      const checked = !disabled && selected.has(ob.name);
+      const status = st.state === 'failed'
+        ? '<span class="tag fail">失效</span>'
+        : st.state === 'ok'
+          ? '<span class="tag ok">可用</span>'
+          : '<span class="tag">未测试</span>';
+      return `
+        <label class="import-row export-row${disabled ? ' off' : ''}">
+          <input type="checkbox" class="import-check" data-idx="${i}" ${checked ? 'checked' : ''}
+                 ${disabled ? 'disabled' : ''}
+                 title="${disabled ? '失效节点：打开「包含失效节点」后才能选择' : '勾选后导出这个节点'}">
+          <div class="grow">
+            <div class="export-name">${esc(ob.name)}</div>
+            <div class="import-meta">
+              <span class="tag">${esc(ob.type || 'node')}</span>
+              <span>${esc(nodeEndpoint(ob))}</span>
+              <span>· 分组 ${esc(String(nodeGroup(ob)))}</span>
+              ${status}
+              ${st.failed ? `<span class="export-state-note">${esc(st.detail)}</span>` : ''}
+            </div>
+          </div>
+        </label>`;
+    }).join('');
+    updateSummary();
+  }
+
+  async function buildExport() {
+    const names = exportNames();
+    if (!names.length) { toast('请先勾选要导出的节点', 'error'); return null; }
+    busy = true;
+    updateSummary();
+    try {
+      const r = await api('/api/nodes/export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ names })
+      });
+      if (!r || !r.count || !r.text) {
+        toast('没有可导出的节点', 'error');
+        return null;
+      }
+      if (r.skipped && r.skipped.length) {
+        const s = r.skipped[0];
+        toast(`有 ${r.skipped.length} 个节点无法导出：${s.name}（${s.reason}）`, 'error');
+      }
+      return r;
+    } catch (e) {
+      toast('导出失败：' + e.message, 'error');
+      return null;
+    } finally {
+      busy = false;
+      updateSummary();
+    }
+  }
+
+  allCb.addEventListener('change', () => {
+    const elig = eligibleNodes();
+    if (allCb.checked) elig.forEach(ob => selected.add(ob.name));
+    else elig.forEach(ob => selected.delete(ob.name));
+    renderList();
+  });
+  includeCb.addEventListener('change', () => {
+    includeFailed = includeCb.checked;
+    const failedNames = all.filter(ob => states.get(ob.name).failed).map(ob => ob.name);
+    if (includeFailed) failedNames.forEach(n => selected.add(n));
+    else failedNames.forEach(n => selected.delete(n));
+    renderList();
+  });
+  listEl.addEventListener('change', e => {
+    const cb = e.target.closest('.import-check');
+    if (!cb) return;
+    const ob = all[+cb.dataset.idx];
+    if (!ob) return;
+    if (cb.checked) selected.add(ob.name); else selected.delete(ob.name);
+    updateSummary();
+  });
+
+  copyBtn.addEventListener('click', async () => {
+    if (busy) return;
+    const r = await buildExport();
+    if (!r) return;
+    const ok = await copyToClipboard(r.text);
+    toast(ok
+      ? `已复制 ${r.count} 个节点的导出内容，可直接粘贴到「节点导入」`
+      : '复制失败，请改用「导出选中」下载文件', ok ? 'ok' : 'error');
+  });
+
+  downBtn.addEventListener('click', async () => {
+    if (busy) return;
+    const r = await buildExport();
+    if (!r) return;
+    downloadTextFile(r.text, exportFileName());
+    const copied = await copyToClipboard(r.text);
+    shell.close();
+    toast(`已导出 ${r.count} 个节点${copied ? '，内容也已复制到剪贴板' : '，文件已下载'}`, 'ok');
+  });
+
+  renderList();
 }
 
 /* 节点恢复：从自动备份里找回历史节点（追加模式，不覆盖当前节点） */
@@ -4475,28 +4721,31 @@ function updatePickAll() {
   el.indeterminate = n > 0 && n < all.length;
 }
 
+function setCountButton(btn, label, n) {
+  if (!btn) return;
+  btn.innerHTML = n
+    ? `${esc(label)}<span class="btn-count">(${n})</span>`
+    : esc(label);
+}
+
 function updateSpeedButton() {
   const btn = $('#speedAllBtn');
   if (btn) {
-    if (speedRunning.size) {
-      btn.textContent = '延迟测试中…';
-      btn.disabled = true;
-    } else {
-      const n = pickedNames().length;
-      btn.textContent = n ? `测试延迟 (${n})` : '测试延迟';
-      btn.disabled = n === 0 || videoRunning.size > 0;
-    }
+    const n = pickedNames().length;
+    setCountButton(btn, '测试延迟', n);
+    btn.disabled = speedRunning.size > 0 || n === 0 || videoRunning.size > 0;
+    btn.title = speedRunning.size
+      ? '正在测试勾选节点的延迟…'
+      : '只测勾选的节点，逐个串行测试全部连通性目标的延迟；卡片只显示第一个目标，点箭头看全部';
   }
   const vbtn = $('#videoTestBtn');
   if (vbtn) {
-    if (videoRunning.size) {
-      vbtn.textContent = '视频测速中…';
-      vbtn.disabled = true;
-    } else {
-      const n = pickedNames().length;
-      vbtn.textContent = n ? `视频测速 (${n})` : '视频测速';
-      vbtn.disabled = n === 0 || speedRunning.size > 0;
-    }
+    const n = pickedNames().length;
+    setCountButton(vbtn, '视频测速', n);
+    vbtn.disabled = videoRunning.size > 0 || n === 0 || speedRunning.size > 0;
+    vbtn.title = videoRunning.size
+      ? '正在测试勾选节点的视频速度…'
+      : '用真实 YouTube 视频流测速：能带动多高画质、实际下载多快、首字节延迟多少';
   }
 }
 
@@ -4514,7 +4763,7 @@ function updateBatchDeleteButton() {
   const btn = $('#batchDelBtn');
   if (!btn) return;
   const n = deleteSelectedNames().length;
-  btn.textContent = n ? `批量删除 (${n})` : '批量删除';
+  setCountButton(btn, '批量删除', n);
   // 测试进行中删除节点会让测试拿不到结果，先禁用
   btn.disabled = n === 0 || speedRunning.size > 0 || videoRunning.size > 0;
 }
@@ -4523,7 +4772,7 @@ function updateBatchGroupButton() {
   const btn = $('#batchGroupBtn');
   if (!btn) return;
   const n = selectedBatchNames().length;
-  btn.textContent = n ? `修改分组 (${n})` : '修改分组';
+  setCountButton(btn, '修改分组', n);
   btn.disabled = n === 0;
 }
 
@@ -6140,6 +6389,201 @@ function genShareToken() {
   return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 }
 
+/* 全量配置导出 / 导入：用户名、密码类字段不导出，导入时沿用当前值 */
+const CONFIG_EXPORT_SECRET_KEYS = [
+  'web_username', 'web_password',
+  'smtp_user', 'smtp_password',
+  'rule_share_token'
+];
+
+function configExportFileName() {
+  const d = new Date();
+  const p = n => String(n).padStart(2, '0');
+  return `proxyconsole-config-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`
+    + `-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.json`;
+}
+
+function buildConfigExportPayload(source = cfg) {
+  const conf = JSON.parse(JSON.stringify(source || {}));
+  CONFIG_EXPORT_SECRET_KEYS.forEach(k => { delete conf[k]; });
+  return {
+    type: 'proxy-console-config',
+    version: 1,
+    exported_at: new Date().toISOString(),
+    config: conf
+  };
+}
+
+async function exportGlobalConfig() {
+  if (authDirty) {
+    const ok = await applyAuthChanges();
+    if (!ok) return;
+  }
+  if (dirty || saving) await flushSave();
+  if (dirty || saving) {
+    toast('当前配置尚未保存成功，暂时无法导出', 'error');
+    return;
+  }
+  let source = cfg;
+  try { source = await api('/api/config'); } catch {}
+  const text = JSON.stringify(buildConfigExportPayload(source), null, 2);
+  downloadTextFile(text, configExportFileName());
+  const copied = await copyToClipboard(text);
+  toast(`已导出全部配置（不含用户名和密码）${copied ? '，内容也已复制到剪贴板' : ''}`, 'ok');
+}
+
+function parseConfigExport(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('文件内容不是有效的配置 JSON');
+  }
+  let conf = data;
+  if (data.type === 'proxy-console-config' || (data.config && typeof data.config === 'object' && !Array.isArray(data.config))) {
+    conf = data.config;
+    if (!conf || typeof conf !== 'object' || Array.isArray(conf)) {
+      throw new Error('配置文件缺少 config 内容');
+    }
+  }
+  if (!Array.isArray(conf.outbounds)) throw new Error('配置文件缺少出站节点列表 outbounds');
+  if (!Array.isArray(conf.rules)) throw new Error('配置文件缺少分流规则列表 rules');
+  if (!conf.outbounds.length) throw new Error('配置文件里没有任何出站节点');
+  for (const ob of conf.outbounds) {
+    if (!ob || typeof ob !== 'object' || Array.isArray(ob) || !String(ob.name || '').trim()) {
+      throw new Error('出站节点列表中存在缺少名称的节点');
+    }
+  }
+  if (conf.group_names != null && (typeof conf.group_names !== 'object' || Array.isArray(conf.group_names))) {
+    throw new Error('分组信息 group_names 格式不正确');
+  }
+  return conf;
+}
+
+function pruneNodeResultsAfterConfigImport() {
+  const names = new Set((cfg.outbounds || []).map(o => String(o.name || '')));
+  let changed = false;
+  for (const k of Object.keys(speedResults)) {
+    if (!names.has(k)) { delete speedResults[k]; changed = true; }
+  }
+  if (changed) saveSpeedResults();
+  changed = false;
+  for (const k of Object.keys(videoResults)) {
+    if (!names.has(k)) { delete videoResults[k]; changed = true; }
+  }
+  if (changed) saveVideoResults();
+}
+
+async function importGlobalConfig(conf) {
+  if (saving) { toast('正在保存配置，请稍后再试', 'error'); return; }
+  if (speedRunning.size || videoRunning.size) {
+    toast('请等待测速结束后再导入配置', 'error');
+    return;
+  }
+  if (authDirty) {
+    const ok = await applyAuthChanges();
+    if (!ok) return;
+  }
+  if (dirty || saving) await flushSave();
+  if (dirty || saving) {
+    toast('当前配置尚未保存成功，暂时无法导入', 'error');
+    return;
+  }
+  const current = cfg || {};
+  const merged = JSON.parse(JSON.stringify(conf));
+  for (const k of CONFIG_EXPORT_SECRET_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(current, k)) merged[k] = current[k];
+    else delete merged[k];
+  }
+  // 导入方没有共享密码时自动生成一个本地密码，否则开启状态会因缺少密码校验失败
+  if (merged.rule_share_enabled === true && !String(merged.rule_share_token || '').trim()) {
+    merged.rule_share_token = genShareToken();
+  }
+
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  saving = true;
+  setSaveState('saving', '正在导入配置…', '正在覆盖保存配置');
+  try {
+    const r = await api('/api/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(merged)
+    });
+    let fresh;
+    try { fresh = await api('/api/config'); } catch { fresh = merged; }
+    cfg = fresh;
+    if (typeof r.config_rev === 'number') configRev = r.config_rev;
+    dirty = false;
+    saveRev++;
+    savedRev = saveRev;
+    saveErrorToast = '';
+
+    // 导入后旧节点的勾选、筛选和测速结果不再适用，重置避免界面残留旧状态
+    selectedNodes = null;
+    try { localStorage.removeItem(SEL_KEY); } catch {}
+    nodeFilter.countries.clear();
+    nodeFilter.regions.clear();
+    nodeFilter.groups.clear();
+    manualRuleSelection.clear();
+    pruneNodeResultsAfterConfigImport();
+
+    renderAll();
+    loadTrafficStats();
+    setSaveState('saved', `已导入覆盖 ${saveTimeText()}`, '配置已覆盖保存并生效');
+    clearTimeout(saveHintTimer);
+    saveHintTimer = setTimeout(() => {
+      if (!dirty && !saving) setSaveState('idle', SAVE_IDLE_TEXT, SAVE_IDLE_TIP);
+    }, 2600);
+    toast(r.restart_required
+      ? '配置已导入覆盖；监听地址变更需要重启后生效'
+      : '配置已导入覆盖并生效', 'ok');
+  } catch (e) {
+    setSaveState('idle', SAVE_IDLE_TEXT, SAVE_IDLE_TIP);
+    toast('导入失败：' + ((e && e.message) || e), 'error');
+  } finally {
+    saving = false;
+  }
+}
+
+async function handleConfigImportFile(file) {
+  if (!file) return;
+  if (file.size > 10 * 1024 * 1024) {
+    toast('配置文件超过 10MB，已取消导入', 'error');
+    return;
+  }
+  let conf;
+  try {
+    const text = await file.text();
+    conf = parseConfigExport(JSON.parse(text));
+  } catch (e) {
+    toast('读取配置失败：' + ((e && e.message) || e), 'error');
+    return;
+  }
+  const nodes = conf.outbounds || [];
+  const rules = conf.rules || [];
+  const autoRules = rules.filter(r => r && r.auto).length;
+  const manualRules = rules.length - autoRules;
+  const groupCount = conf.group_names && typeof conf.group_names === 'object'
+    ? Object.keys(conf.group_names).length : 0;
+  const currentNodes = (cfg.outbounds || []).length;
+  const currentRules = (cfg.rules || []).length;
+  const targetText = String(conf.test_target || '—').replace(/\s*\n\s*/g, ' / ');
+  const html = `
+    <div class="field">
+      <label>即将导入：${esc(file.name || '配置文件')}</label>
+      <div class="import-meta" style="margin-top:.5em">
+        <span class="tag">${nodes.length} 个节点</span>
+        <span class="tag">${rules.length} 条规则（手动 ${manualRules} / 自动 ${autoRules}）</span>
+        <span class="tag">${groupCount} 个分组名称</span>
+      </div>
+      <span class="hint">默认出口：${esc(String(conf.final_outbound || '—'))} · 连通性测试目标：${esc(targetText)}</span>
+    </div>
+    <div class="field">
+      <span class="hint" style="color:var(--orange)">导入后会完整覆盖当前配置：现有 ${currentNodes} 个出站节点和 ${currentRules} 条分流规则将被替换，原有内容不会保留。用户名、密码和共享密码保持当前设置不变；保存前会自动备份当前节点配置。</span>
+    </div>`;
+  openModal('导入配置并覆盖', html, () => {
+    importGlobalConfig(conf);
+  });
+}
+
 function renderSettings() {
   const outOpts = (cfg.outbounds || [])
     .map(o => `<option value="${esc(o.name)}" ${o.name === cfg.final_outbound ? 'selected' : ''}>${esc(o.name)}</option>`)
@@ -6150,6 +6594,16 @@ function renderSettings() {
     : '';
 
   $('#settingsForm').innerHTML = `
+    <div class="field config-transfer">
+      <label>配置导出 / 导入</label>
+      <div class="transfer-actions">
+        <button class="btn" id="exportConfigBtn" type="button">导出全部配置</button>
+        <button class="btn" id="importConfigBtn" type="button">导入配置并覆盖</button>
+        <input type="file" id="importConfigFile" accept=".json,application/json" hidden>
+      </div>
+      <span class="hint">导出出站节点（含分组信息）、分流规则（含手动规则与自动学习规则）、自动学习设置、绕过列表和全局设置（默认出口、连通性测试目标等），不包含控制台 / SMTP 用户名密码和共享密码。导入会完整覆盖现有出站节点和分流规则，原有内容不保留；导入后这些用户名和密码保持当前设置不变。</span>
+    </div>
+
     <div class="row">
       <div class="field grow">
         <label>代理监听地址</label>
@@ -6355,6 +6809,14 @@ www.baidu.com:443">${esc(cfg.test_target || '')}</textarea>
       btn.disabled = false;
       btn.textContent = '发送测试邮件';
     }
+  });
+
+  $('#exportConfigBtn').addEventListener('click', exportGlobalConfig);
+  $('#importConfigBtn').addEventListener('click', () => $('#importConfigFile').click());
+  $('#importConfigFile').addEventListener('change', e => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (file) handleConfigImportFile(file);
   });
 }
 
@@ -7155,6 +7617,7 @@ async function init() {
 }
 
 $('#addNodeBtn').addEventListener('click', () => nodeModal(-1));
+$('#exportNodesBtn').addEventListener('click', openExportModal);
 $('#importNodesBtn').addEventListener('click', openImportModal);
 $('#restoreNodesBtn').addEventListener('click', openRestoreModal);
 $('#speedAllBtn').addEventListener('click', () => {
