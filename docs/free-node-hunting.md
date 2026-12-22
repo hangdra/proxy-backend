@@ -1,111 +1,171 @@
-# 免费节点搜寻与小样本验证
+# 怎样找到免费代理，并验证它能做什么
 
-更新于 2026-12-22。先确认出口国家，再测实际用途。默认只生成候选和报告，只有明确要求入库时才修改配置。
+从本机出发，先收集公开提供、允许使用的订阅，再从实际使用的网络逐个验证。**已有代理端口可以帮你下载订阅、建立对照。要找能独立使用的新节点，验收时必须断开这层依赖。** 最终交付一份带验证时间的可用列表，按 ChatGPT、YouTube、Gemini、Twitch 分别标记。
 
-## 1. 快速执行
+## 1. 一次能找到多少
 
-从仓库根目录操作。每次新建私有目录，把订阅、候选和结果放在一起。原始链接和配置含凭据，不提交、不贴进报告。
+本仓库有两类历史数据。先用它们估算工作量，再用自己这一轮的结果决定是否扩量。
+
+| 2026-12-21 保存的订阅快照 | 提取链接 | 解析通过 | 源内唯一配置 |
+| --- | ---: | ---: | ---: |
+| au1rxx-base64 | 664 | 648 | 387 |
+| leidahub | 477 | 467 | 380 |
+| matin-allsub | 1,823 | 1,815 | 1,775 |
+| radikal-top100 | 100 | 100 | 88 |
+| radikal-verified | 2,855 | 2,814 | 2,316 |
+| roosterkid-raw | 150 | 150 | 150 |
+| 合计 | 6,069 | 5,994 | 5,096 |
+
+按第 4 节离线复算，跨源合并后剩 **4,281 份唯一配置、3,837 个协议端点**，包含本机可能已有的节点。仅跨源重复就有 815 份。端点按协议、主机和端口计数，多个端点还可能共用一个出口 IP。这批快照没有配套的全量联网结论。
+
+| 其他批次的历史实测 | 通过数 / 实测数 | 能说明什么 |
+| --- | ---: | --- |
+| 12 月 12 日，按来源规模分配样本 | 0 / 240 | 192 条来自同一源，样本很集中 |
+| 同日，单测 Eternity | 5 / 199（2.5%） | 当时的 YouTube 探测通过率 |
+| 同日，轮换来源 | 6 / 450（1.3%） | 与上一行可能重叠，不能相加 |
+| 12 月 21 日，美国专项 | 19 / 598（3.2%） | 从 9,953 条候选中选测，满足当时的美国出口和 ChatGPT 匿名检查，两轮通过 |
+| 12 月 22 日，五国各一条 | 0 / 5 | 配置全通过，出口查询全重置，视频未测 |
+
+这些结果只代表当时的网络和旧检测标准。尤其不能把 3.2% 乘以 9,953 当成可用总数，也不能把 19 条写成能正常对话。**没有跑过目标功能，就填“未验证”。**
+
+## 2. 先确定从哪里测、测到哪一步
+
+先写一句验收目标。例如“家里宽带直接连接，找 3 个不同出口，晚高峰能连续播放 YouTube 720p 两分钟”。如果只要求能用 ChatGPT，就先按功能筛，不必先限定美国。只有确实需要某地区时才加地区条件。
+
+| 本地条件 | 怎么取订阅 | 怎么验候选 |
+| --- | --- | --- |
+| 只有直连 | 从能打开的提供方官网、仓库文件、公开发布页开始 | 本机 → 候选 → 目标。直连目标失败也可以测候选 |
+| 有一个或多个可用代理端口 | 先直连，失败再逐个试已有端口，保存首份完整文件 | 已有端口单独访问同一目标做对照。候选独立跑一遍 |
+| 以后也打算串联使用 | 同上 | 另测本机 → 已有代理 → 候选 → 目标，结果写明依赖哪个端口，单独列出 |
+
+记录运行位置、网络、时间、DNS 和代理方式。宿主机与容器分别确认出网路径，容器里的 `127.0.0.1` 指向容器自身。检查系统 VPN、TUN、透明代理和自动切换规则。无法排除上游影响时，把结果标成“当前网络可用”。
+
+## 3. 去哪里找，怎么判断值得下载
+
+1. **建立第一批来源。** 先找服务商明确开放的免费套餐、社区志愿者发布的节点和公开订阅。从 [hunt.py](../tools/hunt/hunt.py) 的 `STATIC_SOURCES`、`NEW_SOURCES` 找 GitHub 仓库线索。先选 3～5 个不同维护者，尽量覆盖不同协议。聚合仓库有时转载其他人的配置，先核实使用许可。
+2. **在 GitHub 扩展。** 在仓库搜索里分别试 `免费节点 订阅`、`v2ray subscription`、`sing-box free nodes`、`clash proxies`，加 `pushed:>=YYYY-MM-DD`（换成七天前的日期），按最近更新排序。打开 README，顺着订阅地址找到实际文件，查看文件提交历史和最近两版内容。仓库每天更新说明文件，订阅可能已经数周没变。
+3. **沿发布链找上游。** 看仓库列出的来源和生成脚本引用的公开清单，找到原发布者。每日发布站、公开频道也可以用来发现原帖。相同文件摘要只留一份，多个镜像、同一项目的全量版和精选版算一个来源家族。无需运行下载来的脚本。
+4. **专项搜索只用来排先后。** 在上面的词后加 `ChatGPT`、`OpenAI`、`Gemini`、`YouTube`、`Twitch` 或地区名。优先看写明检测时间、测试地点和判定方法的列表。保留一组无标签候选对照，比较两组实际命中率。
+5. **判断何时换源。** 每源记下发布者、原页、文件 URL、抓取时间、获取路径、摘要、独有配置数和两轮通过的独立出口数。连续几轮几乎没有新增或可用出口，就换上游。只在同一家族内不断换镜像，通常只改善下载成功率。
+
+只用发布者允许使用的完整配置。不扫描相邻地址、不在别的主机复用凭据。拒绝安装根证书、关闭证书校验或上传私人订阅的要求。
+
+### 把订阅保存为可复查的快照
+
+在仓库根目录运行。以下用旧清单中的一个地址演示，运行前核实当前发布页和权限。替换 `src` 和 `url` 可在同一目录继续添加来源。没有代理就删掉对应的下载行，端口按本机实际情况填。
 
 ```bash
 umask 077
-mkdir -p data/hunt
-run=$(mktemp -d data/hunt/sample.XXXXXX)
+mkdir -p data
+run=$(mktemp -d data/hunt.XXXXXX) && mkdir "$run/raw"
+src=eternity
 url=https://raw.githubusercontent.com/mahdibland/ShadowsocksAggregator/master/Eternity.txt
-curl -fSs --max-time 30 --retry 1 "$url" -o "$run/eternity.part" &&
-  mv "$run/eternity.part" "$run/eternity"
+download_subscription() {
+  curl -q -fsS --proto '=https' --connect-timeout 8 --max-time 40 \
+    --noproxy "$1" --proxy "$2" "$url" -o "$run/$src.part" &&
+    test -s "$run/$src.part" &&
+    mv "$run/$src.part" "$run/raw/$src.txt" &&
+    printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$src" "$3" >> "$run/download.log"
+}
+download_subscription '*' '' direct ||
+  download_subscription '' http://127.0.0.1:7890 http7890 ||
+  download_subscription '' socks5h://127.0.0.1:1080 socks1080
+shasum -a 256 "$run/raw/"*.txt
 ```
 
-仅在下载成功后继续。记录来源、时间和文件摘要。超时可能留下可解析的半份订阅，不能仅凭非空判断成功。证书错误先检查本机 CA 或改用有可信证书链的系统客户端，保留 HTTPS 校验。
+每批使用新目录，每个来源用不同的 `src`。目录创建失败时停止，下载失败时不要沿用旧文件。检查文件实际内容，排除重定向提示、登录页、限流页和 HTML 错误页。下载不完整的 `.part` 不参与解析。多个端口下载同一文件只算一次。原始订阅、配置、日志和带令牌的 URL 只保存在本地。
 
-下面的例子只在本地筛选，适用于名称以国旗和两位国家码开头的 Eternity 链接。目标国家可按需替换。每国取一条，缺额留空。
+## 4. 合并成候选列表
+
+先按格式分流。下面只处理分享链接明文、常见整份 Base64 和部分逐行编码，覆盖 SS、VMess、VLESS、Trojan、Hysteria2。Clash YAML、sing-box JSON 和 HTTP/SOCKS 地址表另行解析，保留明确声明的协议、认证和传输参数。只导入经过检查的代理条目，忽略外部配置里的路由、DNS、脚本和远程引用。提取为零时先查格式。
+
+在同一个终端运行。每行依次输出来源、链接数、解析通过数、源内唯一配置数。保留首次出现的来源，便于复查。若要计算各源独有贡献，另按指纹记录所有来源，只有出现在一个来源家族的才算独有。
 
 ```bash
 python3 - "$run" <<'PY'
-import hashlib, ipaddress, json, re, sys
+import json, sys
 from pathlib import Path
-from urllib.parse import unquote
 from tools.hunt import hunt as h
 
 root = Path(sys.argv[1])
-raw = (root / "eternity").read_bytes()
-print("SHA256", hashlib.sha256(raw).hexdigest())
-assert isinstance(json.loads(h.CONFIG.read_text())["outbounds"], list)
-links = h.extract_links(raw.decode())
-pool = h.build_candidates([("M1", "eternity", link) for link in links], 0)
-wanted = ["JP", "SG", "DE", "CA", "BR"]
-selected, used = {}, set()
-for c in pool:
-    ob = c["outbound"]
-    label = unquote(c["link"].partition("#")[2])
-    match = re.match(r"^[🇦-🇿]{2}([A-Z]{2})-", label)
-    if not match or ob["type"] != "shadowsocks":
-        continue
-    cc = match[1]
-    try:
-        ip = ipaddress.ip_address(ob["server"])
-    except ValueError:
-        continue
-    if cc in wanted and cc not in selected and ip.is_global and not ip.is_multicast and ip not in used:
-        selected[cc] = dict(cc=cc, id=c["id"], outbound=ob)
-        used.add(ip)
-for cc in wanted:
-    print(cc, selected.get(cc, {}).get("id", "缺额"))
-(root / "selected.json").write_text(json.dumps([selected[k] for k in wanted if k in selected]))
+files = sorted((root / "raw").glob("*.txt"))
+assert files, "没有输入文件"
+seen, endpoints, rows = set(), set(), []
+for path in files:
+    links = h.extract_links(path.read_text(encoding="utf-8-sig"))
+    valid = 0
+    local = set()
+    for link in links:
+        ob = h.parse_candidate(link)
+        if not ob:
+            continue
+        valid += 1
+        fp = h.fingerprint(ob)
+        local.add(fp)
+        endpoints.add(h.endpoint_key(ob))
+        if fp not in seen:
+            seen.add(fp)
+            rows.append(dict(id=f"c{len(rows):05d}", source=path.stem,
+                             link=link, outbound=ob))
+    print(path.stem, len(links), valid, len(local))
+print("唯一配置", len(rows), "唯一端点", len(endpoints))
+(root / "pool.json").write_text(json.dumps(rows))
 PY
 ```
 
-## 2. 来源和抽样
+`pool.json` 是候选列表。指纹忽略名称，保留认证和传输差异。要统计相对本机的新增量，确认 `data/config.json` 可读且内容正确，再用 `h.existing_endpoints()` 排除已有端点。读取失败时该函数可能返回空集合。批次间用指纹关联，不能复用重新编号的 ID。
 
-- 优先使用提供方明确开放的免费服务。聚合订阅只作线索，确认使用范围后才联网测试。仅使用发布的完整配置，不探测相邻地址，不跨主机试用凭据。
-- M1 固定订阅见 [hunt.py](../tools/hunt/hunt.py) 的 `STATIC_SOURCES`。缺额时再查 M2 每日站点或 M9 近期更新的公开仓库。检查具体文件和更新时间，避免重复统计镜像。不要自动追踪订阅里的任意 URL。
-- `extract_links` 能提取明文、常见整文件 Base64 和部分逐行编码。遇到 YAML、混合编码或零条结果先检查格式。用 `parse_candidate` 解析，域名还要检查解析结果，排除非公网地址。
-- `build_candidates(..., 0)` 按去掉 tag 后的配置指纹去重，并按协议、主机、端口排除已有端点。同批不同配置仍可能指向同一地址。先按国家分组，组内轮换来源，优先不同网段和运营商。默认 `quota_sample` 会优先取 Eternity，小样本可能全部来自该源。
-- 保存本批文件摘要和候选 ID。ID 每批重新编号，不能拿上次的 results.json 匹配新候选。
+## 5. 从候选筛到可用出口
 
-## 3. 分阶段验收
+**第一轮建议测 100 条。** 例如 5 个来源家族各抽 20 条，组内按协议轮换，随机打乱、优先不同端点，保存抽样 ID。大源有几千条也先给相同预算。第二轮向产出较高的来源增加样本，留一部分给新来源。如果目的是估计全池比例，应从全池等概率随机抽样，或按各层规模加权。定向选优样本只报告实测命中率。
 
-| 阶段 | 通过条件 | 失败处理 |
-| --- | --- | --- |
-| 配置 | 容器内逐条执行 `sing-box check` | 单列格式或版本错误 |
-| 对照 | 同一临时 mixed 入口走 direct，能用 HTTPS 取得预期格式 | 检查 DNS、证书、端口和网络，暂停该轮判定 |
-| 出口 | 经候选请求 Cloudflare trace 的 `loc` 或 IPinfo 的 `/country`，两位代码与目标一致 | 记录超时、重置、地区不符或未知，换服务复测一次 |
-| 视频 | 播放器明确返回 `OK`，真实 HTTPS 视频流返回 200/206，收到至少 100 KiB，平均速度至少 100 KiB/s | 分开记播放器拒绝、无流、下载不足和低速 |
-| 复测 | 间隔一轮后出口仍匹配且视频再次达标 | 标为待复核，不入库 |
+1. **配置检查。** 排除本地、保留、组播及其他非公网目的地址，域名检查所有解析结果，并在运行环境限制访问内网。逐条执行 `sing-box check -c 文件名`，单列版本或格式错误。先用已知正常配置确认客户端支持相应协议。
+2. **隔离路由。** 用独立客户端临时实例，固定一个回环 mixed 端口只走一个候选，停用自动选择、直连回退。可参考 [probe_worker.py](../tools/hunt/probe_worker.py) 的 `build_config`，注意其默认最终路由为 direct。核对日志里的出站标签，并断开候选做一次反向检查，此时请求应失败。
+3. **验证普通 HTTPS。** 先测直连和已知可用端口，再测候选。检查证书、响应正文、出口 IP 和耗时。查询站单独失败时换第二个服务或直接测目标，出口记为未知。出口与直连相同时先查路由。地理标签只作线索，地区有要求时才据实测地点淘汰。
+4. **验证目标功能。** 按下一节逐项测，保留超时、证书错误、挑战页、地区限制、限流、播放失败等原因。若正常对照也失败，先检查测试方法、网络和目标状态，该项暂停判定。
+5. **复测与交付。** 建议从并发 2 开始，遵守来源和目标服务的频率限制。首轮通过者隔 30 分钟重测，常用节点再跨晚高峰测一次。每次重记出口，出口漂移单列。达到所需独立出口数就停止扩量。
 
-参考 [probe_worker.py](../tools/hunt/probe_worker.py) 的 `check_one` 和 `build_config`。每个候选绑定独立的回环端口，核对入站到出站的路由，避免代理绕过或回落到直连。小测并发 2，结束时关闭临时进程、清理临时配置。只发匿名请求，不带账号、Cookie 或业务密钥。
+例如候选已绑定本地 HTTP mixed 端口 21000，可用以下命令检查实际出口。把端口换成已有代理做对照，用 `--noproxy '*' --proxy ''` 替换这两个选项测直连。响应应包含合理的 `ip=`、`loc=` 字段。
 
-**现有脚本与上表有差异。** worker 的 `make_opener` 关闭证书校验，测试时应使用系统可信 CA 并校验主机名。worker 允许缺失的播放状态，按收到 100 KiB 判定成功。[main.py](../main.py) 的 `/api/videotest` 也可能在数据不足时返回成功。复核原始状态与字节数，不能只看 `ok`。字段 `speed_kbps` 实际按字节数除以 1024 和正文耗时计算，单位为 KiB/s。
+```bash
+curl -q -fsS --noproxy '' --proxy http://127.0.0.1:21000 \
+  --connect-timeout 5 --max-time 12 \
+  -w '\nHTTP %{http_code} first_byte=%{time_starttransfer}s total=%{time_total}s\n' \
+  https://www.cloudflare.com/cdn-cgi/trace
+```
 
-视频沿用 `aqz-KE-bpKQ`，请求 `Range: bytes=0-2097151`，最多取 2 MiB。记录首字节耗时、字节数和速度。首页测速、机器人校验和真实取流分别记录。短样本不能保证持续播放画质。
+## 6. 怎样专项找 ChatGPT、YouTube、Gemini、Twitch
 
-## 4. 入库边界
+用干净的浏览器配置固定到同一个候选，开开发者工具的网络面板，禁用缓存并核对客户端出站日志。页面、脚本、后续接口和媒体请求都要走同一条路径。先用已知正常出口完成同样操作，记录正常表现。下表是建议的验收任务，可按实际需求改时长和画质。
 
-小测到报告为止。避免直接运行 `all` 或 `apply`，当前写入逻辑只筛选 `ok`，不会执行上述国家、速度和复测检查。
+| 用途 | 低成本初筛 | 功能通过条件 | 容易误判的情况 |
+| --- | --- | --- | --- |
+| ChatGPT 网页 | 打开 [ChatGPT](https://chatgpt.com/)，检查应用界面、脚本和会话请求 | 若允许匿名使用，发送无敏感信息的短问题，确认收到完整回答，再追问一次 | 首页 200、空会话、API 401 均无法证明能对话 |
+| Gemini 网页 | 打开 [Gemini](https://gemini.google.com/)，观察地区提示、登录要求和应用加载 | 在允许使用的会话中完成一问一答，确认输出完整 | 搜索可用、登录页可达或介绍页打开都不足以判定 |
+| YouTube 点播 | 用同一条公开、无年龄限制的视频，检查播放器状态和媒体请求 | 例如固定 720p，实际播放 2 分钟，有声有画，拖动后能续播，记录卡顿 | 首页快，但媒体域名超时、只有封面或只下载了短片段 |
+| Twitch 直播 | 选对照端正在播且公开的频道，检查播放清单和连续媒体分片 | 例如固定 720p 播放 2 分钟，画面持续更新，记录重缓冲和延迟。聊天另测 | 离线频道、广告、录像或聊天连通不能证明直播稳定 |
 
-明确需要保存节点时，先备份最新配置并核对版本，只追加两轮合格且未重复的出站。按 `free-协议-国家码-序号` 命名，备注来源、出口和验证时间。保留原节点、规则和 `final_outbound`。写入后读取配置比对差异并复测新增节点，注意速度历史可能影响故障切换排序。
+- **网页和 API 分开找。** ChatGPT 网页、OpenAI API、Gemini 网页、Gemini API 分四列。匿名 API 收到预期的鉴权错误最多记“接口可达”。要确认模型可用，需要在可信、获授权的环境用目标模型完成最小请求。不要向不可信免费代理提供账号、Cookie、密钥或私人内容。无法安全完成功能测试就保留“待验证”。
+- **视频先少量取流再长测。** 例如先要求播放器明确返回 OK、真实媒体返回 200/206、最多读取 2 MiB，至少收到 100 KiB 且平均达到 100 KiB/s，再把通过者交给浏览器播放。短测只筛掉明显故障，不能据此承诺 720p。Twitch 以连续新分片为准。
+- **按用途排序。** 对话优先看完整回答成功率、首段响应耗时和挑战页频率。点播优先看卡顿和拖动恢复，直播优先看连续播放和延迟。某平台失败只影响该列。遇到地区、账号或服务限制要保留原因，遵守服务条款。
 
-## 5. 2026-12-22 五国小测
+## 7. 输出什么，下一轮怎么做
 
-**5 条配置有效，0 条确认出口，视频未测，新增 0 条。** 国家来自订阅标签，无法据此确认实际位置。
+每批保存一张明细表，推荐字段如下。实际连接配置另存私有文件，通过批次和 ID 关联。按目标导出两轮功能都通过的配置，按出口 IP 分组，保留备用线路。出口未知的配置不计入独立出口数。
 
-系统 curl 成功抓取 Eternity 和 Pawdroid，后者提取到 18 条，本轮未抽取。Ermaozi 只收到 48,085 / 97,081 字节，整份排除。此前宿主 Python 请求三个源均报 CA 校验失败。Eternity 共 200 条，排除已有端点 12 条，剩余 188 条。第 1 节示例在同一快照上重跑，输出与实测样本一致。
+```text
+批次,候选ID,来源,协议,测试路径,轮次,时间,出口IP,地区,HTTPS,ChatGPT网页,OpenAI_API,Gemini网页,Gemini_API,YouTube,Twitch,耗时,失败原因
+```
 
-- 快照 SHA-256 为 `1ff1b949d2f08a88bbc8802e94c48ebdf62c40f48e56fd34e8b7ca07ee6746de`。
-- 本机忽略目录 `data/hunt/sample-1222/` 保存快照和 `selected.json`。使用 proxy-console 内的 sing-box 1.14.4，临时测试启用 TLS 证书及主机名校验，查询超时 7 秒，并发 2。
-- 第一轮容器直连 Cloudflare trace 返回 200。第二轮通过临时 mixed 入口走 direct 请求 IPinfo 成功。两轮临时进程均已退出。
+汇总时同时回答三个问题。以下数字仅作演算，假设两轮之间出口不变。
 
-| 来源标注 | 本批 ID | 配置检查 | Cloudflare | IPinfo |
-| --- | --- | --- | --- | --- |
-| 日本 JP | c0070 | 通过 | 连接重置 | 连接重置 |
-| 新加坡 SG | c0186 | 通过 | 连接重置 | 连接重置 |
-| 德国 DE | c0050 | 通过 | 连接重置 | 连接重置 |
-| 加拿大 CA | c0013 | 通过 | 连接重置 | 连接重置 |
-| 巴西 BR | c0172 | 通过 | 连接重置 | 连接重置 |
+- **拿到多少？** 例如 1,000 条链接，解析 900 条，去重后 600 份配置，抽测 100 份。
+- **有多少能用？** 普通 HTTPS 通过 25/100。对这 25 条全部测 YouTube，首轮通过 8/25，复测通过 5/8。最终从 100 条里取得 5 条稳定配置，合并后有 3 个独立出口。其余 500 条仍未测。
+- **还要测多少？** 若目标是 6 个出口，按本轮每百条新增 3 个估算，再安排约 100 条。下一批只统计相对前批新增的出口。若连续两批没有新增，先检查对照，再换来源、协议或发布时间。零命中时无法用该比例推算预算。
 
-客户端均收到 `Errno 104`。对照成功说明查询服务在测试时可直连，仍无法定位重置发生在哪一段。五条都来自同一订阅且都是 Shadowsocks，不能据此推断某个国家的可达性。下次优先换来源和协议，并加一个已知可用的同协议对照。
+### 仓库工具的适用范围
 
-## 6. 历史记录摘要
-
-- **2026-12-12** 按数量比例抽取 240 条，其中 192 条来自同一大源，0 条通过。单测 Eternity 为 5/199，改为来源轮转后为 6/450。另测公开推荐列表 0/221，Telegram 有效配置 0/42。批次不同，结果仅供选源参考。
-- 当日记录新增 16 条 Shadowsocks 和 1 条 Trojan，默认出口保留 `free-ss-it-04`。17/17 通过的是 YouTube 首页测速。旧记录中的网段扩展不再作为搜寻步骤。
-- **2026-12-21** 美国专项从 9,953 条候选抽取 598 条，19 条两轮通过当时的检查，写入 `us-gpt-01` 至 `us-gpt-12` 和 7 条手动路由。10 条 SS 通过首页测速，2 条 VLESS 未通过。匿名 API 返回 401 只能证明收到服务响应，不能证明账号或模型可用。以上均为当时记录，当前状态需重新验证。
+- [hunt.py](../tools/hunt/hunt.py) 的 `build_candidates` 会排除本机已有端点，默认抽样优先 Eternity。第 4 节单独统计全池，避免把本机已有数量和采集规模混在一起。
+- [probe_worker.py](../tools/hunt/probe_worker.py) 关闭了 HTTPS 证书校验，允许缺失播放状态，`speed_kbps` 实际单位为 KiB/s。旧 `ok` 只用于初筛。验收时启用可信 CA 和主机名校验，复查媒体响应和播放表现。
+- [probe_us_worker.py](../tools/hunt/probe_us_worker.py) 的 `ok` 绑定美国出口和 ChatGPT 会话接口，不能用于判断全球可用性、实际对话或其他平台。
+- 搜寻到导出列表即可结束。不要直接运行 `all` 或 `apply`，它们会修改配置，且不会自动执行这里的专项复测。
