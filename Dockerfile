@@ -1,7 +1,7 @@
 FROM python:3.11-slim
 
 WORKDIR /app
-COPY main.py index.html singbox_support.py routing_support.py ./
+COPY main.py index.html singbox_support.py routing_support.py runtime_state.py node_formats.py ./
 
 # 内置官方 hysteria 客户端二进制（Hysteria v1.3.5，静态链接），用于 hysteria 出站节点。
 # 该二进制为架构相关（当前仓库内为 linux/arm64）。如需其它架构，请从

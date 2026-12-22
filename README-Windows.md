@@ -15,6 +15,8 @@ ProxyConsole-Windows-x86_x64\
 ├─ start.bat            # 启动（双击）
 ├─ stop.bat             # 清理残留的 hysteria / sing-box 子进程
 ├─ main.py              # 后端（代理 + Web + API）
+├─ runtime_state.py     # 规则统计和近期出口
+├─ node_formats.py      # 节点导入导出
 ├─ routing_support.py   # 路由索引和扩展分流策略
 ├─ singbox_support.py   # 分享链接 -> sing-box 出站配置
 ├─ index.html           # Web 控制台
@@ -54,7 +56,7 @@ ProxyConsole-Windows-x86_x64\
 
 ## 从 Docker / 旧机器迁移配置
 
-`data\config.json` 就是全部配置（节点、规则、绕过列表、控制台账号密码）。迁移方法：
+`data\config.json` 就是全部配置（节点、规则、绕过列表、控制台账号密码）。保留自动规则统计时请同时复制 `data\rule_stats.json`。迁移方法：
 
 1. 停掉旧环境；
 2. 把旧的 `config.json` 复制到本目录的 `data\config.json`（没有 `data` 目录就新建）；
@@ -108,7 +110,7 @@ python main.py
 `runtime\python.exe` 或 `bin\*.exe`，重新解压并把整个目录加入杀毒软件白名单即可。
 
 **日志提示「监听失败 ... address already in use」**
-端口被占用。改 `data\config.json` 里的 `web_listen` / `proxy_listen`（例如改成 `:8081` / `:1081`）后重启，
+端口被占用。改 `data\config.json` 里的 `web_listen` / `proxy_listen`（例如改成 `127.0.0.1:8081` / `127.0.0.1:1082`）后重启，
 或者先找出占用端口的程序（`netstat -ano | findstr :8080`）。
 
 **控制台打得开，但 hysteria / sing-box 节点测试失败**

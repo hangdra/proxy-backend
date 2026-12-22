@@ -7610,6 +7610,7 @@ async function init() {
   savedAuth = { username: cfg.web_username || '', password: cfg.web_password || '' };
   syncApiAuth(savedAuth);
   renderAll();
+  if (location.hash === '#settings') $('.tab[data-tab="settings"]').click();
   syncSpeedHistory();
   loadTrafficStats();
   loadNotifications(false);

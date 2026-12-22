@@ -155,6 +155,34 @@ class RuleShareTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(main.select_outbound("new.example")[0]["name"], "px")
         self.assertEqual(main.select_outbound("other.example")[1]["reason"], "fallback")
 
+    async def test_status_requires_token_and_returns_only_requested_host(self):
+        main.RECENT_ROUTES.record("route.test", {"name":"actual", "type":"http", "password":"hidden"}, {}, True)
+        path = "/api/client/status"
+        self.assertEqual((await self.request(path))[0], 401)
+        headers = {"X-Share-Token":TOKEN}
+        _, _, body = await self.request(path, headers=headers)
+        self.assertIsNone(json.loads(body)["recent"])
+        headers["X-Route-Host"] = "route.test"
+        _, _, body = await self.request(path, headers=headers)
+        self.assertNotIn(b"hidden", body)
+        self.assertEqual(json.loads(body)["recent"]["node"], "actual")
+
+    async def test_encoded_share_password(self):
+        main.C["rule_share_token"] = "中文 123"
+        status, _, _ = await self.request("/api/client/status", headers={
+            "X-Share-Token-Encoded":main.quote("中文 123")})
+        self.assertEqual(status, 200)
+
+    def test_counter_snapshot_survives_restart(self):
+        rule = main.build_learned_rule("persist.test", "DIRECT", "direct")
+        rule["success_count"] = 9
+        main.C["rules"].append(rule)
+        main.save_config(main.C)
+        with open(main.CONFIG_PATH, encoding="utf-8") as file:
+            self.assertNotIn("success_count", json.load(file)["rules"][-1])
+        loaded = main.load_config()
+        self.assertEqual(loaded["rules"][-1]["success_count"], 9)
+
     async def test_stale_save_rejected(self):
         _, _, original = await self.request("/api/config")
         main.C["auto_learn"] = False
