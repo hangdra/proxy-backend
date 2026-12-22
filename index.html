@@ -169,6 +169,17 @@ main{padding:clamp(22px, 1.8vw, 38px) clamp(16px, 1.6vw, 34px) 80px;max-width:va
 .card-actions{display:flex;gap:clamp(4px, .35vw, 8px);flex-shrink:0;flex-wrap:wrap;justify-content:flex-end}
 /* 节点卡片：延迟/视频测速同组；删除与其它按钮留距离；二维码永远放最右 */
 .card.clickable{cursor:pointer}
+.card.testing{border-color:#406093;box-shadow:inset 0 0 0 100vmax rgba(79,140,255,.04)}
+@media (prefers-reduced-motion:no-preference){
+  .card.testing{animation:testing-pulse 2.4s ease-in-out infinite alternate}
+  @keyframes testing-pulse{
+    to{border-color:#527fc4;box-shadow:inset 0 0 0 100vmax rgba(79,140,255,.10)}
+  }
+}
+.test-targets{display:grid;gap:.45em;margin-top:1em}
+.test-targets label{padding:.75em;border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere}
+.test-targets input{flex-shrink:0}
+.test-targets label:has(:checked){background:rgba(79,140,255,.07);border-color:#30476b}
 .card.clickable:focus-visible{outline:2px solid rgba(79,140,255,.55);outline-offset:2px}
 .card.clickable:hover .act-qr{border-color:#3d5a86;color:#9dbeff}
 .node-actions{align-items:center;row-gap:clamp(6px, .5vw, 10px)}
@@ -602,7 +613,7 @@ select{cursor:pointer;appearance:none;
       </div>
       <div class="head-actions">
         <label class="pick-all" title="全选 / 取消全选：只作用于当前筛选后的节点"><input type="checkbox" id="pickAll">全选</label>
-        <button class="btn count-btn" id="speedAllBtn" title="只测勾选的节点，逐个串行测试全部连通性目标的延迟；卡片只显示第一个目标，点箭头看全部">测试延迟</button>
+        <button class="btn count-btn" id="speedAllBtn" title="选择测试地址，逐个测试勾选的节点">测试延迟</button>
         <button class="btn count-btn" id="batchGroupBtn" disabled title="批量修改勾选节点所属的分组">修改分组</button>
         <button class="btn count-btn" id="videoTestBtn" title="用真实 YouTube 视频流测速：能带动多高画质、实际下载多快、首字节延迟多少">视频测速</button>
         <button class="btn count-btn danger" id="batchDelBtn" disabled title="删除勾选的代理节点；DIRECT 请用卡片上的删除按钮">批量删除</button>
@@ -3096,7 +3107,7 @@ async function api(path, opts = {}) {
   const text = await res.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = { error: text }; }
-  if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error((data && data.error) || `HTTP ${res.status}`), { status: res.status });
   return data;
 }
 
@@ -4733,17 +4744,16 @@ function updateSpeedButton() {
   const btn = $('#speedAllBtn');
   if (btn) {
     const n = pickedNames().length;
-    setCountButton(btn, '测试延迟', n);
-    btn.disabled = speedRunning.size > 0 || n === 0 || videoRunning.size > 0;
-    btn.title = speedRunning.size
-      ? '正在测试勾选节点的延迟…'
-      : '只测勾选的节点，逐个串行测试全部连通性目标的延迟；卡片只显示第一个目标，点箭头看全部';
+    setCountButton(btn, speedProgress ? '停止测试' : '测试延迟', speedProgress ? 0 : n);
+    btn.classList.toggle('danger', !!speedProgress);
+    btn.disabled = !speedProgress && (!n || !!videoProgress);
+    btn.title = speedProgress ? '停止当前节点和后续节点的测试' : '选择测试地址，逐个测试勾选的节点';
   }
   const vbtn = $('#videoTestBtn');
   if (vbtn) {
     const n = pickedNames().length;
     setCountButton(vbtn, '视频测速', n);
-    vbtn.disabled = videoRunning.size > 0 || n === 0 || speedRunning.size > 0;
+    vbtn.disabled = !!videoProgress || !n || !!speedProgress;
     vbtn.title = videoRunning.size
       ? '正在测试勾选节点的视频速度…'
       : '用真实 YouTube 视频流测速：能带动多高画质、实际下载多快、首字节延迟多少';
@@ -5382,21 +5392,54 @@ function renderSpeedSummary() {
   };
 }
 
-/* 逐个串行测延迟：并发会互相抢本机带宽和节点带宽，结果会偏高 */
-async function runSpeedTest(names, btn) {
+async function chooseSpeedTargets(names) {
+  if (speedProgress || videoProgress || !names.length) return;
   if (dirty || saving) {
     await flushSave();
-    if (dirty) { toast('配置尚未保存成功，暂时无法测试', 'error'); return; }
-    if (saving) { toast('正在保存配置，请稍后再试', 'error'); return; }
+    if (dirty || saving) return toast('请等待配置保存成功后再测试', 'error');
   }
-  names = (names || []).filter(n => !speedRunning.has(n));
-  if (!names.length) return;
+  let targets;
+  try {
+    ({ targets } = await api('/api/speedtest'));
+  } catch (err) {
+    return toast(err.message, 'error');
+  }
+  if (speedProgress || videoProgress || $('#modalRoot').firstElementChild) return;
+  const { mask, close } = openModalShell('测试延迟', `
+    <label class="check-row"><input type="checkbox" checked data-all>全选测试地址</label>
+    <div class="test-targets">${targets.map(t => `
+      <label class="check-row"><input type="checkbox" checked data-target><span>${esc(t)}</span></label>`).join('')}
+    </div>
+    <p class="hint">本次测试 ${names.length} 个节点，卡片显示首个勾选地址的延迟。</p>`,
+    '<button class="btn" data-close>取消</button><button class="btn primary" data-start>开始测试</button>');
+  const all = $('[data-all]', mask);
+  const boxes = [...mask.querySelectorAll('[data-target]')];
+  const start = $('[data-start]', mask);
+  const selected = () => targets.filter((_, i) => boxes[i].checked);
+  mask.onchange = e => {
+    if (e.target === all) boxes.forEach(box => box.checked = all.checked);
+    const count = selected().length;
+    all.checked = count === boxes.length;
+    all.indeterminate = count > 0 && !all.checked;
+    start.disabled = !count;
+  };
+  start.onclick = () => {
+    close();
+    runSpeedTest(names, selected());
+  };
+}
 
+function stopSpeedTest() {
+  speedProgress?.controller.abort();
+}
+
+async function runSpeedTest(names, targets) {
+  if (speedProgress || videoProgress || !targets.length) return;
+  const controller = new AbortController();
+  const { signal } = controller;
   const total = names.length;
   let done = 0, okCount = 0;
-  speedProgress = { done: 0, total };
-  if (btn) btn.disabled = true;
-  renderNodes();
+  speedProgress = { done, total, controller };
 
   try {
     for (const name of names) {
@@ -5406,46 +5449,46 @@ async function runSpeedTest(names, btn) {
         const r = await api('/api/speedtest', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ outbounds: [name] })
+          signal,
+          body: JSON.stringify({ outbounds: [name], targets })
         });
+        if (signal.aborted) break;
         const item = (r.results || [])[0];
         const at = Date.now();
         speedResults[name] = item ? { ...item, at } : { ok: false, error: '没有返回结果', at };
         if (item && item.ok) okCount++;
       } catch (err) {
+        if (signal.aborted) break;
+        if (err.status === 400) return toast(err.message, 'error');
         speedResults[name] = { ok: false, error: err.message, at: Date.now() };
-      } finally {
-        const rec = speedResults[name];
-        const ts = rec && Array.isArray(rec.targets) ? rec.targets : [];
-        if (rec && rec.ok) {
-          const brief = ts.length > 1
-            ? ` · ${ts.slice(0, 6).map(t => `${t.target} ${t.latency_ms} ms`).join(' · ')}` +
-              (ts.length > 6 ? ` 等 ${ts.length} 个目标` : '')
-            : '';
-          logTest(name, true, `延迟 ${rec.latency_ms ?? '—'} ms · ${probeMetaText(rec)}` +
-            (rec.kbps > 0 ? ` · ↓ ${fmtSpeed(rec.kbps)}` : '') + brief);
-        } else {
-          const failed = ts.filter(t => !t.ok);
-          const brief = failed.length && ts.length > 1
-            ? `（${ts.length - failed.length}/${ts.length} 个目标可用：` +
-              failed.slice(0, 3).map(t => `${t.target} ${t.error || '失败'}`).join('；') +
-              (failed.length > 3 ? ` 等 ${failed.length} 个失败` : '') + '）'
-            : '';
-          logTest(name, false, ((rec && rec.error) || '延迟测试失败') + brief);
-        }
-        speedRunning.delete(name);
-        done++;
-        speedProgress = { done, total };
-        saveSpeedResults();
-        renderNodes();
       }
+      const rec = speedResults[name];
+      const ts = rec && Array.isArray(rec.targets) ? rec.targets : [];
+      if (rec && rec.ok) {
+        const brief = ts.length > 1
+          ? ` · ${ts.slice(0, 6).map(t => `${t.target} ${t.latency_ms} ms`).join(' · ')}` +
+            (ts.length > 6 ? ` 等 ${ts.length} 个目标` : '')
+          : '';
+        logTest(name, true, `延迟 ${rec.latency_ms ?? '—'} ms · ${probeMetaText(rec)}` +
+          (rec.kbps > 0 ? ` · ↓ ${fmtSpeed(rec.kbps)}` : '') + brief);
+      } else {
+        const failed = ts.filter(t => !t.ok);
+        const brief = failed.length && ts.length > 1
+          ? `（${ts.length - failed.length}/${ts.length} 个目标可用：` +
+            failed.slice(0, 3).map(t => `${t.target} ${t.error || '失败'}`).join('；') +
+            (failed.length > 3 ? ` 等 ${failed.length} 个失败` : '') + '）'
+          : '';
+        logTest(name, false, ((rec && rec.error) || '延迟测试失败') + brief);
+      }
+      speedRunning.delete(name);
+      speedProgress.done = ++done;
+      saveSpeedResults();
     }
+    if (signal.aborted) return toast(`已停止测试，完成 ${done}/${total} 个节点`);
     toast(`延迟测试完成：${okCount}/${total} 个节点可用`, okCount ? 'ok' : 'error');
   } finally {
     speedProgress = null;
     speedRunning.clear();
-    saveSpeedResults();
-    if (btn) btn.disabled = false;
     renderNodes();
   }
 }
@@ -5456,6 +5499,7 @@ async function runVideoTest(names, btn) {
     if (dirty) { toast('配置尚未保存成功，暂时无法测试', 'error'); return; }
     if (saving) { toast('正在保存配置，请稍后再试', 'error'); return; }
   }
+  if (speedProgress || videoProgress) return;
   names = (names || []).filter(n => !videoRunning.has(n) && !speedRunning.has(n));
   if (!names.length) return;
 
@@ -5590,40 +5634,43 @@ function nodePerf(name) {
   };
 }
 
-/* 默认代理置顶；DIRECT 在有默认代理时固定第二，否则第一；其余按表现排序 */
+function nodeRuleCounts() {
+  const counts = new Map();
+  for (const rule of cfg.rules || []) {
+    if (rule.enabled === false) continue;
+    const name = ruleFollowsDefault(rule) ? cfg.final_outbound : rule.outbound;
+    counts.set(name, (counts.get(name) || 0) + 1);
+  }
+  return counts;
+}
+
 function orderedNodeEntries() {
-  const entries = (cfg.outbounds || []).map((ob, i) => ({ ob, i }));
-  const finalEntry = entries.find(e => e.ob.name === cfg.final_outbound) || null;
-  const defaultEntry = finalEntry && !isDirectOutbound(finalEntry.ob) ? finalEntry : null;
-  const directEntry = (finalEntry && isDirectOutbound(finalEntry.ob))
-    ? finalEntry
-    : entries.find(e => isDirectOutbound(e.ob)) || null;
-
-  const ordered = [];
-  const used = new Set();
-  const take = e => {
-    if (!e || used.has(e)) return;
-    used.add(e);
-    ordered.push(e);
-  };
-  take(defaultEntry);   // 有默认代理时排第一
-  take(directEntry);    // 没有默认代理时 DIRECT 自然排第一
-
-  const rest = entries.filter(e => !used.has(e));
-  rest.sort((a, b) => {
+  const counts = nodeRuleCounts();
+  const entries = (cfg.outbounds || []).map((ob, i) => {
+    // 已选代理按规则数排序，DIRECT 随后，其他代理继续按测速表现排序。
+    const selected = counts.has(ob.name) || ob.name === cfg.final_outbound;
+    const rank = isDirectOutbound(ob) ? -1 : selected ? (counts.get(ob.name) || 0) : -2;
+    return { ob, i, rank };
+  });
+  return entries.sort((a, b) => {
+    if (a.rank !== b.rank) return b.rank - a.rank;
+    if (a.rank >= 0) {
+      return Number(b.ob.name === cfg.final_outbound) - Number(a.ob.name === cfg.final_outbound) || a.i - b.i;
+    }
     const pa = nodePerf(a.ob.name), pb = nodePerf(b.ob.name);
     if (pb.speed !== pa.speed) return pb.speed - pa.speed;       // 下载速度：高 → 低
     if (pa.latency !== pb.latency) return pa.latency - pb.latency; // 延迟：低 → 高
     if (pa.failed !== pb.failed) return pa.failed - pb.failed;     // 没报错的在前
     return a.i - b.i;                                             // 同分保持原顺序
   });
-  return ordered.concat(rest);
 }
 
 function renderNodes() {
+  renderSpeedSummary();
   const list = $('#nodeList');
   const items = cfg.outbounds || [];
   renderNodeFilter();
+  updateSpeedButton();
   if (!items.length) {
     list.innerHTML = `<div class="empty">还没有出站节点，点击右上角「节点导入」或「+ 新建节点」开始。</div>`;
     return;
@@ -5635,7 +5682,6 @@ function renderNodes() {
     list.innerHTML = `<div class="empty">当前筛选条件下没有节点。
       <button class="btn sm" data-clear-node-filter style="margin-left:.6em">清空筛选</button></div>`;
     updatePickAll();
-    updateSpeedButton();
     updateBatchDeleteButton();
     updateBatchGroupButton();
     return;
@@ -5667,7 +5713,9 @@ function renderNodes() {
     const updatedLabel = updatedAt ? `更新于 ${fmtNodeDate(updatedAt)}` : '';
     const updatedTitle = updatedAt ? `最后更新：${fmtRuleTime(updatedAt)}` : '节点最后更新日期';
     const showUpdated = !isDirect && !!updatedLabel;
-    const cardCls = ['card', showUpdated ? 'has-updated' : '', isDirect ? '' : 'has-pick',
+    const testingSpeed = speedRunning.has(ob.name);
+    const testing = testingSpeed || videoRunning.has(ob.name);
+    const cardCls = ['card', testing ? 'testing' : '', showUpdated ? 'has-updated' : '', isDirect ? '' : 'has-pick',
                      isDirect ? '' : 'clickable'].filter(Boolean).join(' ');
 
     return `
@@ -5691,8 +5739,10 @@ function renderNodes() {
         <div class="card-actions node-actions">
           ${isFinal ? '' : '<button class="btn sm default" data-act="default" title="点击后代理流量（含跟随默认出口的规则）都从这个节点发出">设为默认</button>'}
           ${isDirect ? '' : `<div class="act-group" title="两种测速都只测试这一个节点">
-            <button class="btn sm" data-act="speed" title="测试全部连通性目标的延迟与下载速度；卡片只显示第一个目标，点箭头看全部">测试延迟</button>
-            <button class="btn sm" data-act="video" title="用真实 YouTube 视频流测速，看看能流畅播多高画质">视频测速</button>
+            <button class="btn sm ${testingSpeed ? 'danger' : ''}" data-act="speed"
+              ${!testingSpeed && (speedProgress || videoProgress) ? 'disabled' : ''}
+              title="${testingSpeed ? '停止本轮延迟测试' : '选择测试地址'}">${testingSpeed ? '停止测试' : '测试延迟'}</button>
+            <button class="btn sm" data-act="video" ${speedProgress || videoProgress ? 'disabled' : ''} title="用真实 YouTube 视频流测速，看看能流畅播多高画质">视频测速</button>
           </div>`}
           <button class="btn sm" data-act="edit">编辑</button>
           <button class="btn sm" data-act="group" title="点击选择分组序号；自动切换只会在同分组内进行">分组</button>
@@ -5701,9 +5751,7 @@ function renderNodes() {
         </div>
       </div>`;
   }).join('');
-  renderSpeedSummary();
   updatePickAll();
-  updateSpeedButton();
   updateBatchDeleteButton();
   updateBatchGroupButton();
   updateNodeTrafficLines();
@@ -5825,7 +5873,8 @@ $('#nodeList').addEventListener('click', async e => {
   }
 
   if (act === 'speed') {
-    runSpeedTest([cfg.outbounds[i].name], btn);
+    if (speedProgress) stopSpeedTest();
+    else chooseSpeedTargets([cfg.outbounds[i].name]);
     return;
   }
 
@@ -6109,7 +6158,13 @@ function renderAutoRules() {
     : '<div class="empty">暂无直连规则。未命中规则且直连成功后会自动生成。</div>';
 }
 
+let lastRuleCounts = '';
 function renderRules() {
+  const counts = JSON.stringify([...nodeRuleCounts()]);
+  if (counts !== lastRuleCounts) {
+    lastRuleCounts = counts;
+    renderNodes();
+  }
   const entries = manualRuleEntries();
   const list = $('#ruleList');
   const validKeys = new Set(entries.map(x => ruleSelectKey(x.r, x.i)));
@@ -7626,9 +7681,10 @@ $('#exportNodesBtn').addEventListener('click', openExportModal);
 $('#importNodesBtn').addEventListener('click', openImportModal);
 $('#restoreNodesBtn').addEventListener('click', openRestoreModal);
 $('#speedAllBtn').addEventListener('click', () => {
+  if (speedProgress) return stopSpeedTest();
   const names = pickedNames();
   if (!names.length) { toast('请先勾选要测试的节点', 'error'); return; }
-  runSpeedTest(names, $('#speedAllBtn'));
+  chooseSpeedTargets(names);
 });
 $('#videoTestBtn').addEventListener('click', () => {
   const names = pickedNames();

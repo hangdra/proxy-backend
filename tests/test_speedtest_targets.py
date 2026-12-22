@@ -91,6 +91,48 @@ class SpeedTestTargetsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(item["ok"])
         self.assertEqual(item["kbps"], 20480.0)
 
+    async def test_tcp_selection_skips_unchecked_download(self):
+        out = await main.run_speed_test(["px"], ["b.test:8443"])
+        self.assertEqual(out["targets"], ["b.test:8443"])
+        self.assertEqual(self.tcp_calls, ["b.test"])
+        self.assertEqual(self.speed_calls, [])
+        self.assertEqual(out["results"][0]["latency_ms"], 11)
+        self.assertEqual(len(main.speed_target_lines()), 2)
+
+    async def test_selected_http_becomes_download_target(self):
+        main.C["test_target"] += "\nhttps://c.test/"
+        out = await main.run_speed_test(["px"], ["https://c.test/"])
+        self.assertEqual(out["target"], "https://c.test/")
+        self.assertEqual(self.speed_calls, ["c.test"])
+        self.assertEqual(self.tcp_calls, [])
+
+    async def test_invalid_selection_does_not_probe(self):
+        for targets in ([], ["https://unknown.test/"]):
+            out = await main.run_speed_test(["px"], targets)
+            self.assertFalse(out["ok"])
+        self.assertFalse(self.speed_calls or self.tcp_calls)
+
+    async def test_disconnect_cancels_probe_without_history(self):
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def hanging_probe(*args):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        main._speed_probe = hanging_probe
+        reader = asyncio.StreamReader()
+        task = asyncio.create_task(main.speed_test_until_disconnect(
+            reader, ["px"], ["https://a.test/"]))
+        await asyncio.wait_for(started.wait(), 1)
+        reader.feed_eof()
+        self.assertIsNone(await asyncio.wait_for(task, 1))
+        self.assertTrue(cancelled.is_set())
+        self.assertFalse(main.NODE_STATS)
+
     async def test_failed_target_keeps_other_results(self):
         async def fake_connect(ob, target, managed):
             return {"target": target["host"], "ok": False,

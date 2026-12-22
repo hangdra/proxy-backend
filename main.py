@@ -4314,6 +4314,10 @@ async def handle_web(reader, writer):
             return
 
         # ---- 批量测速（连通性 + 下载速度）----
+        if route == "/api/speedtest" and method == "GET":
+            await send_json(writer, {"targets": speed_target_lines()})
+            return
+
         if route == "/api/speedtest" and method == "POST":
             try:
                 req = json.loads(body.decode("utf-8") or "{}")
@@ -4330,7 +4334,14 @@ async def handle_web(reader, writer):
             if unknown:
                 await send_json(writer, {"error": f"节点不存在: {', '.join(unknown[:5])}"}, 400)
                 return
-            await send_json(writer, await run_speed_test(names))
+            targets = req.get("targets")
+            if "targets" in req and (not isinstance(targets, list) or not targets
+                                      or any(not isinstance(t, str) for t in targets)):
+                await send_json(writer, {"error": "请至少选择一个测试地址"}, 400)
+                return
+            result = await speed_test_until_disconnect(reader, names, targets)
+            if result is not None:
+                await send_json(writer, result, 200 if result["ok"] else 400)
             return
 
         # ---- 同步浏览器里的历史测速结果（供默认代理故障切换排序）----
@@ -5031,13 +5042,34 @@ async def _speed_probe(ob, target, max_bytes=SPEED_MAX_BYTES, budget=SPEED_BUDGE
                 pass
 
 
-async def run_speed_test(names):
+def speed_target_lines():
     raw = C.get("test_target") or os.environ.get("TEST_TARGET") or DEFAULT_TEST_TARGET
-    lines = test_target_lines(raw) or [DEFAULT_TEST_TARGET]
+    return test_target_lines(raw) or [DEFAULT_TEST_TARGET]
+
+
+async def speed_test_until_disconnect(reader, names, targets):
+    # 控制台每个连接只处理一个请求。浏览器停止测试时同步取消正在进行的探测。
+    test = asyncio.create_task(run_speed_test(names, targets))
+    disconnected = asyncio.create_task(reader.read(1))
+    try:
+        done, _ = await asyncio.wait((test, disconnected), return_when=asyncio.FIRST_COMPLETED)
+        return test.result() if test in done else None
+    finally:
+        for task in (test, disconnected):
+            task.cancel()
+        await asyncio.gather(test, disconnected, return_exceptions=True)
+
+
+async def run_speed_test(names, selected_targets=None):
+    lines = speed_target_lines()
+    if selected_targets is not None:
+        if not selected_targets or any(t not in lines for t in selected_targets):
+            return {"ok": False, "error": "测试地址已变更，请重新选择", "results": []}
+        lines = [line for line in lines if line in selected_targets]
     if len(lines) > MAX_TEST_TARGETS:
         return {"ok": False, "error": f"测试目标最多 {MAX_TEST_TARGETS} 个", "results": []}
 
-    # 所有连通性目标都要测；只有第一个 HTTP(S) 目标做真实下载测速（算速度），
+    # 只有第一个 HTTP(S) 目标做真实下载测速（算速度），
     # 其余目标只做轻量连通性探测，避免为了测速把每个地址都下载一遍。
     targets_parsed = []
     speed_index = None
@@ -5048,8 +5080,9 @@ async def run_speed_test(names):
         if target:
             target["target"] = line
         targets_parsed.append((line, target))
-    # 没有任何 HTTP(S) 目标时，沿用内置默认地址测下载速度（与旧版一致）
-    fallback_speed_target = None if speed_index is not None else speed_test_target()
+    # 仅旧客户端沿用回退下载。显式选择 TCP 时不能额外访问未选地址。
+    fallback_speed_target = (speed_test_target()
+                             if selected_targets is None and speed_index is None else None)
 
     sem = asyncio.Semaphore(SPEED_CONCURRENCY)
 
@@ -5105,7 +5138,7 @@ async def run_speed_test(names):
                     speed_res = await _speed_probe(ob, fallback_speed_target)
                 elif speed_index is not None:
                     speed_res = targets[speed_index]
-                else:  # pragma: no cover - lines 非空时必有一个分支
+                else:
                     speed_res = {}
         except Exception as e:
             return {"name": name, "ok": False,

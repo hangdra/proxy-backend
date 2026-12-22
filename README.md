@@ -405,7 +405,8 @@ python3 tools/hunt/hunt.py scan --cidr 202.50.253.0/24 --port 19999 \
 | `POST` | `/api/notifications/clear` | 清空通知 |
 | `POST` | `/api/notify/test` | 使用当前 SMTP 配置发送测试邮件 |
 | `POST` | `/api/test` | 连通性测试，body `{"outbound":"节点名"}` |
-| `POST` | `/api/speedtest` | 批量测速（测试 `test_target` 的全部目标），body `{"outbounds":["节点名"]}`；结果自动写入速度历史 |
+| `GET` | `/api/speedtest` | 获取当前可选测试地址列表 `targets` |
+| `POST` | `/api/speedtest` | 批量测速，示例请求体 `{"outbounds":["节点名"],"targets":["1.1.1.1:443"]}`。省略 `targets` 时测试全部地址 |
 | `POST` | `/api/speed-history` | 同步浏览器里的历史测速结果，供默认代理故障切换排序，body `{"results":{"节点名":{"ok":true,"kbps":123,"at":1700000000000}}}` |
 | `GET` | `/api/rule-share?password=…` | 给浏览器扩展拉取代理分流规则；独立密码鉴权，不要求控制台 Basic 认证，只下发 `proxy`（`direct` 恒为空数组） |
 
@@ -424,7 +425,11 @@ python3 tools/hunt/hunt.py scan --cidr 202.50.253.0/24 --port 19999 \
 
 `ok` 表示是否所有目标都成功；每个目标的详情在 `results` 中。单目标时仍会额外返回 `http_status` 或 `error` 以兼容旧调用方。
 
-`POST /api/speedtest` 也会测试 `test_target` 的全部目标：每个节点的结果里 `targets` 是逐个目标的结果（`target` / `ok` / `latency_ms` / `status` / `error`），顶层的 `latency_ms`、`status` 对应第一个目标，`kbps` 来自第一个 HTTP(S) 目标的真实下载测速，`ok` 表示所有目标都通过。控制台的节点卡片只显示第一个目标的延迟，点右侧箭头（或鼠标悬停）可以查看全部目标的延迟。
+控制台的单节点和批量「测试延迟」都会弹出地址列表，默认全选。勾选只对本轮生效。点击「停止测试」会中止当前测试并跳过后续节点，保留已完成节点的结果。
+
+默认代理和启用的分流规则选中的代理排在 DIRECT 前，按引用规则数降序排列。跟随默认出口的规则计入当前默认代理，同数时默认代理优先。其他代理在 DIRECT 后按测速表现排列。
+
+`POST /api/speedtest` 的可选参数 `targets` 必须是非空的已配置地址列表。服务端按配置顺序测试所选地址，仅选 TCP 地址时跳过下载。每个节点的结果里 `targets` 是逐个目标的结果（`target` / `ok` / `latency_ms` / `status` / `error`），顶层的 `latency_ms`、`status` 对应第一个目标，`kbps` 来自第一个 HTTP(S) 目标的真实下载测速，`ok` 表示所有目标都通过。控制台的节点卡片只显示第一个目标的延迟，点右侧箭头（或鼠标悬停）可以查看全部目标的延迟。
 
 ## 共享分流规则
 
