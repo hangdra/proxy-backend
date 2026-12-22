@@ -16,9 +16,11 @@ services:
     container_name: proxy-console
     restart: unless-stopped
     ports:
-      - "1080:1080"    # 代理端口
-      - "8080:8080"    # 控制台
+      - "127.0.0.1:1080:1080"
+      - "127.0.0.1:1081:1081"    # 代理端口
+      - "127.0.0.1:8080:8080"    # 控制台
     environment:
+      PROXY_BIND_HOST: 0.0.0.0
       # 节点里填 127.0.0.1/localhost 时，容器内改连宿主机
       HOST_ALIAS: host.docker.internal
       # 每日/每周/每月流量上限和统计按这个时区切周期；默认北京时间

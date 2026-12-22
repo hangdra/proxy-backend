@@ -3428,6 +3428,7 @@ async function autoSave(manual = false, includeAuth = false) {
         body: JSON.stringify(payload)
       });
 
+      if (r._version) cfg._version = r._version;
       savedRev = rev;
       if (typeof r.config_rev === 'number') configRev = r.config_rev;
       if (includeAuth) {
@@ -6405,6 +6406,7 @@ function configExportFileName() {
 
 function buildConfigExportPayload(source = cfg) {
   const conf = JSON.parse(JSON.stringify(source || {}));
+  delete conf._version;
   CONFIG_EXPORT_SECRET_KEYS.forEach(k => { delete conf[k]; });
   return {
     type: 'proxy-console-config',
@@ -6488,6 +6490,7 @@ async function importGlobalConfig(conf) {
   }
   const current = cfg || {};
   const merged = JSON.parse(JSON.stringify(conf));
+  merged._version = cfg._version;
   for (const k of CONFIG_EXPORT_SECRET_KEYS) {
     if (Object.prototype.hasOwnProperty.call(current, k)) merged[k] = current[k];
     else delete merged[k];
@@ -6508,7 +6511,7 @@ async function importGlobalConfig(conf) {
       body: JSON.stringify(merged)
     });
     let fresh;
-    try { fresh = await api('/api/config'); } catch { fresh = merged; }
+    try { fresh = await api('/api/config'); } catch { fresh = {...merged, _version: r._version}; }
     cfg = fresh;
     if (typeof r.config_rev === 'number') configRev = r.config_rev;
     dirty = false;
@@ -6666,7 +6669,7 @@ function renderSettings() {
                placeholder="设置密码后自动生成拉取地址">
         <button class="btn" id="copyShareUrlBtn" type="button">复制地址</button>
       </div>
-      <span class="hint">扩展每 1 秒 GET 一次该地址即可；只有密码匹配才返回数据，且只包含 direct / proxy 两部分规则（启用的分流规则 + 绕过列表）。自动学到的直连规则不下发，避免强制浏览器直连；扩展可通过 X-Client-Proxy-Hosts 上报浏览器直连失败的域名。地址里已含密码，请勿泄露；从其他设备访问时请把主机名换成可访问的 IP。</span>
+      <span class="hint">新版扩展每分钟同步一次，接收代理规则、手动直连和绕过列表。自动学习的直连规则仅保留在后端。共享地址包含密码，请妥善保管。</span>
       ${cfg.rule_share_enabled === true ? '' : '<span class="hint" style="color:var(--orange)">当前未开启共享，扩展拉取会返回 403。</span>'}
     </div>
 
@@ -7523,6 +7526,7 @@ $('#saveBtn').addEventListener('click', () => {
 async function refreshLearnedConfig() {
   try {
     const fresh = await api('/api/config');
+    if (dirty || saving) return false;
     const finalChanged = !!(cfg && fresh.final_outbound !== cfg.final_outbound);
     const locBefore = nodeLocationSignature();
     const groupNamesBefore = groupNamesSignature();

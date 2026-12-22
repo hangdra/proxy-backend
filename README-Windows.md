@@ -15,6 +15,7 @@ ProxyConsole-Windows-x86_x64\
 ├─ start.bat            # 启动（双击）
 ├─ stop.bat             # 清理残留的 hysteria / sing-box 子进程
 ├─ main.py              # 后端（代理 + Web + API）
+├─ routing_support.py   # 路由索引和扩展分流策略
 ├─ singbox_support.py   # 分享链接 -> sing-box 出站配置
 ├─ index.html           # Web 控制台
 ├─ bin\
@@ -41,15 +42,15 @@ ProxyConsole-Windows-x86_x64\
 | 端口 | 用途 |
 | ---- | ---- |
 | `8080` | Web 控制台 / API |
+| `1081` | Chrome 扩展代理入口，保留手动直连和绕过 |
 | `1080` | 代理入口（HTTP + SOCKS5 混合） |
 | `12700` 起 | 每个 hysteria 节点占用的本机 SOCKS5 端口（仅本机，不必放行） |
 | `12800` 起 | 每个 sing-box 节点占用的本机 SOCKS5 端口（仅本机，不必放行） |
 
 把其他软件（浏览器、Clash、v2rayN 等）指向 `127.0.0.1:1080` 即可使用，协议选 HTTP 或 SOCKS5 都行。
 
-> ⚠️ 默认监听 `0.0.0.0`，也就是**局域网内其他设备也能连到**控制台和代理端口。
-> 如果只想本机使用，编辑 `data\config.json`，把 `web_listen` 改成 `127.0.0.1:8080`、
-> `proxy_listen` 改成 `127.0.0.1:1080` 后重启；或者给控制台设置 `web_username` / `web_password`。
+> 新配置默认仅监听本机。升级保留原有监听地址，局域网部署请核对访问控制和控制台认证。
+
 
 ## 从 Docker / 旧机器迁移配置
 

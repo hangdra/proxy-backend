@@ -120,6 +120,7 @@ class RuleShareTests(unittest.IsolatedAsyncioTestCase):
             json.dump(BASE_CONFIG, f)
         main.C = main.load_config()
         main.CONFIG_REV = 7
+        main.CLIENT_EVENTS.clear()
         main.SHARE_FAILS.clear()
         main.CLIENT_DIRECT_FAILURES.clear()
 
@@ -128,6 +129,40 @@ class RuleShareTests(unittest.IsolatedAsyncioTestCase):
         reader = FakeReader(http_request(path, method, headers))
         await main.handle_web(reader, writer)
         return parse_response(writer.data)
+
+    async def test_v2_events_idempotent_and_policy_ordered(self):
+        rule = dict(id="stable", type="domain", value="stable.test", outbound="DIRECT",
+                    auto=True, kind="direct", success_count=1000)
+        main.C["rules"].append(rule)
+        headers = {"X-Share-Token": TOKEN, "X-Client-Proxy-Hosts": "stable.test"}
+        for event in ["a", "a", "b"]:
+            headers["X-Client-Event-Ids"] = event
+            status, _, _ = await self.request("/api/client/events", "POST", headers)
+            self.assertEqual(status, 200)
+        self.assertEqual(rule["fail_count"], 2)
+        _, _, body = await self.request("/api/rule-share", headers={
+            "X-Rule-Version": "2", "X-Share-Token": TOKEN})
+        policy = json.loads(body)["policy"]
+        self.assertTrue(policy[0]["direct"])
+        self.assertNotIn("stable.test", [r["value"] for r in policy])
+
+    async def test_events_learn_only_recent_forced_connections(self):
+        main.FORCED_SUCCESSES["new.example"] = main.time.monotonic() + 60
+        status, _, _ = await self.request("/api/client/events", "POST", {
+            "X-Share-Token": TOKEN, "X-Client-Proxy-Hosts": "new.example,other.example",
+            "X-Client-Event-Ids": "a,b"})
+        self.assertEqual(status, 200)
+        self.assertEqual(main.select_outbound("new.example")[0]["name"], "px")
+        self.assertEqual(main.select_outbound("other.example")[1]["reason"], "fallback")
+
+    async def test_stale_save_rejected(self):
+        _, _, original = await self.request("/api/config")
+        main.C["auto_learn"] = False
+        writer = FakeWriter()
+        reader = FakeReader(http_request("/api/config", "PUT", {"Content-Length": len(original)}) + original)
+        await main.handle_web(reader, writer)
+        self.assertEqual(parse_response(writer.data)[0], 409)
+        self.assertFalse(main.C["auto_learn"])
 
     def test_payload_contains_only_proxy_rules(self):
         payload = main.build_rule_share_payload()

@@ -76,7 +76,7 @@ unzip -tq "$CACHE/python-embed.zip" >/dev/null || { echo "Python 运行时压缩
 log "组装目录 $OUT"
 rm -rf "$OUT"
 mkdir -p "$OUT/bin" "$OUT/data" "$OUT/runtime"
-cp main.py index.html singbox_support.py start.bat stop.bat README-Windows.md THIRD-PARTY.md "$OUT/"
+cp main.py index.html singbox_support.py routing_support.py start.bat stop.bat README-Windows.md THIRD-PARTY.md "$OUT/"
 cp licenses/hysteria-LICENSE.md "$OUT/bin/LICENSE-hysteria.md"
 cp licenses/jsqr-LICENSE.txt "$OUT/bin/LICENSE-jsQR.txt"
 

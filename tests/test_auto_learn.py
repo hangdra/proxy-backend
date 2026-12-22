@@ -110,6 +110,25 @@ class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
 
         main.establish = fake_establish
 
+    async def test_force_port_skips_learning_but_preserves_manual_direct(self):
+        main.C["rules"] = [auto_direct_rule("auto.test"),
+                           dict(auto_direct_rule("manual.test"), manual=True)]
+        token = main.FORCED.set(True)
+        try:
+            for host, expected in [("new.test", "px"), ("auto.test", "px"), ("manual.test", "DIRECT")]:
+                _, _, ob, err = await main.open_tunnel(host, 80)
+                self.assertIsNone(err)
+                self.assertEqual(ob["name"], expected)
+            self.assertFalse(self.rules_for("new.test"))
+        finally:
+            main.FORCED.reset(token)
+
+    def test_index_preserves_first_match(self):
+        main.C["rules"] = [dict(type="domain", value=str(n), outbound="DIRECT") for n in range(70)]
+        main.C["rules"].extend([dict(type="domain-suffix", value="test", outbound="PROXY"),
+                                dict(type="domain", value="new.test", outbound="DIRECT")])
+        self.assertEqual(main.select_outbound("new.test")[0]["name"], "px")
+
     def rules_for(self, host):
         return [r for r in main.C["rules"] if r.get("value") == host]
 

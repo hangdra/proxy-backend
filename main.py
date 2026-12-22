@@ -12,6 +12,7 @@ import urllib.request
 from email.message import EmailMessage
 from collections import deque
 from urllib.parse import urlparse, urljoin, quote, unquote, parse_qs
+from routing_support import RouteIndex, network, client_policy
 from singbox_support import parse_node_config, build_config as build_singbox_config, to_share_link
 
 IS_WINDOWS  = os.name == "nt"
@@ -156,9 +157,14 @@ SHARE_FAIL_WINDOW = 60.0
 SHARE_FAIL_LIMIT = 30
 SHARE_FAILS = {}                        # ip -> [失败次数, 窗口开始时间(monotonic)]
 
+BIND_HOST = os.environ.get("PROXY_BIND_HOST", "127.0.0.1")
+FORCE_LISTEN = os.environ.get("FORCE_PROXY_LISTEN", BIND_HOST + ":1081")
+FORCED = contextvars.ContextVar("forced_proxy", default=False)
+CLIENT_EVENTS = {}
+FORCED_SUCCESSES = {}
 DEFAULT_CONFIG = {
-    "proxy_listen": ":1080",
-    "web_listen": ":8080",
+    "proxy_listen": BIND_HOST + ":1080",
+    "web_listen": BIND_HOST + ":8080",
     # 默认代理出口：未命中规则时先直连，直连失败才改走这里（自动学习）。
     "final_outbound": "DIRECT",
     "outbounds": [
@@ -1328,7 +1334,7 @@ def rule_match(rule, host):
     if t == "ip-cidr":
         try:
             ip = ipaddress.ip_address(h)
-            return ip in ipaddress.ip_network(rule.get("value"), strict=False)
+            return ip in network(rule.get("value"))
         except ValueError:
             return False
     return False
@@ -1405,6 +1411,20 @@ def is_default_proxy_rule(rule):
     return str((rule or {}).get("outbound") or "").strip().upper() == PROXY_ALIAS
 
 
+_route_index = None
+_share_cache = {}
+
+
+def route_candidates(host):
+    global _route_index
+    rules = C.get("rules", [])
+    if len(rules) < 64:
+        return rules
+    if _route_index is None or _route_index.rules is not rules or _route_index.size != len(rules):
+        _route_index = RouteIndex(rules)
+    return _route_index.candidates(normalize_host(host))
+
+
 def select_outbound(host):
     """选择出站，返回 (outbound, meta)。
 
@@ -1413,7 +1433,7 @@ def select_outbound(host):
     """
     if match_bypass(host):
         return find_direct_outbound(), {"reason": "bypass"}
-    for r in C.get("rules", []):
+    for r in route_candidates(host):
         if not r.get("enabled", True):
             continue
         if rule_match(r, host):
@@ -1464,6 +1484,7 @@ def build_rule_share_payload():
 
 def bump_config_rev():
     global CONFIG_REV
+    _share_cache.clear()
     CONFIG_REV += 1
     return CONFIG_REV
 
@@ -1806,12 +1827,18 @@ def _auto_direct_is_protected(rule):
 
 
 async def _probe_direct_connectivity(timeout=CONNECTIVITY_PROBE_TIMEOUT):
-    """绕过代理直接连接 baidu，判断本机当前是否有网。"""
+    if await _probe_connectivity_host(CONNECTIVITY_PROBE_HOST, timeout / 2):
+        return True
+    return any(await asyncio.gather(*(_probe_connectivity_host(host, timeout / 2)
+                                      for host in ("www.qq.com", "www.bing.com"))))
+
+
+async def _probe_connectivity_host(host, timeout):
     for port in CONNECTIVITY_PROBE_PORTS:
         writer = None
         try:
             _reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(CONNECTIVITY_PROBE_HOST, port),
+                asyncio.open_connection(host, port),
                 timeout,
             )
             return True
@@ -1828,7 +1855,7 @@ async def _probe_direct_connectivity(timeout=CONNECTIVITY_PROBE_TIMEOUT):
 
 async def direct_internet_ok(force=False, timeout=CONNECTIVITY_PROBE_TIMEOUT,
                              max_age=CONNECTIVITY_CACHE_TTL):
-    """直连 baidu 断网验证，结果短暂缓存，避免每条失败连接都多探测一次。"""
+    """多站点直连验证，结果短暂缓存，避免每条失败连接都多探测一次。"""
     now = time.monotonic()
     if (not force and DIRECT_CONNECTIVITY.get("checked")
             and now - DIRECT_CONNECTIVITY.get("at", -1e9) < max_age):
@@ -1850,12 +1877,12 @@ async def direct_internet_ok(force=False, timeout=CONNECTIVITY_PROBE_TIMEOUT,
         if not ok and (not was_checked or previous is not False):
             if not DIRECT_CONNECTIVITY.get("down_since"):
                 DIRECT_CONNECTIVITY["down_since"] = time.time()
-            print(f"[net] 直连 {CONNECTIVITY_PROBE_HOST} 失败，判定本机当前断网，"
+            print(f"[net] 直连多个探测站点失败，判定本机当前断网，"
                   f"暂不自动学习代理", flush=True)
             add_notification(
                 "warning", "network_down",
-                f"本机网络中断：直连 {CONNECTIVITY_PROBE_HOST} 失败",
-                f"直连探测 {CONNECTIVITY_PROBE_HOST}（端口 "
+                f"本机网络中断：直连多个探测站点失败",
+                f"直连探测多个探测站点（端口 "
                 f"{'/'.join(str(p) for p in CONNECTIVITY_PROBE_PORTS)}）失败，"
                 f"判定本机当前断网；代理流量已暂停转发，网络恢复后会自动继续。",
                 dedupe_key="network-down", cooldown=30,
@@ -1865,11 +1892,11 @@ async def direct_internet_ok(force=False, timeout=CONNECTIVITY_PROBE_TIMEOUT,
             elapsed = max(0.0, time.time() - down_since) if down_since else 0.0
             DIRECT_CONNECTIVITY["down_since"] = 0.0
             duration = f"（断网约 {fmt_uptime(elapsed)}）" if elapsed >= 1 else ""
-            print(f"[net] 直连 {CONNECTIVITY_PROBE_HOST} 恢复，继续允许自动学习", flush=True)
+            print(f"[net] 直连多个探测站点恢复，继续允许自动学习", flush=True)
             add_notification(
                 "info", "network_up",
                 "本机网络已恢复",
-                f"直连探测 {CONNECTIVITY_PROBE_HOST} 恢复{duration}，"
+                f"直连探测多个探测站点恢复{duration}，"
                 f"代理流量自动继续转发。",
                 dedupe_key="network-up", cooldown=30,
             )
@@ -1878,6 +1905,8 @@ async def direct_internet_ok(force=False, timeout=CONNECTIVITY_PROBE_TIMEOUT,
 
 async def proxy_traffic_should_drop():
     """本机断网期间丢弃所有代理流量；恢复前每秒最多复核一次直连状态。"""
+    if FORCED.get():
+        return False
     if not (DIRECT_CONNECTIVITY.get("checked") and not DIRECT_CONNECTIVITY.get("ok")):
         return False
     return not await direct_internet_ok(max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE)
@@ -2056,7 +2085,7 @@ async def self_check_auto_rules(probe=True):
     if not await direct_internet_ok(force=True):
         summary["skipped"] = "offline"
         summary["kept_proxy"] = len(candidates)
-        print(f"[selfcheck] 本机直连 {CONNECTIVITY_PROBE_HOST} 失败，"
+        print(f"[selfcheck] 本机直连多个探测站点失败，"
               f"跳过自动规则直连复测（保留现有 {len(candidates)} 条代理规则）",
               flush=True)
         return summary
@@ -2896,11 +2925,10 @@ async def success_counter_flusher():
         await asyncio.sleep(SUCCESS_FLUSH_SECONDS)
         if not SUCCESS_DIRTY and not RULE_TRAFFIC_DIRTY:
             continue
-        SUCCESS_DIRTY.clear()
-        RULE_TRAFFIC_DIRTY.clear()
         try:
-            bump_config_rev()
             save_config(C)
+            SUCCESS_DIRTY.clear()
+            RULE_TRAFFIC_DIRTY.clear()
         except Exception as e:
             print(f"[learn] 成功次数/规则流量时间写入配置失败: {e}", flush=True)
 
@@ -3331,6 +3359,13 @@ async def _open_tunnel_impl(host, port):
     """
     target = normalize_host(host) or host
     ob, meta = select_outbound(target)
+    if FORCED.get() and (meta["reason"] == "fallback" or (meta.get("follow_default") and is_direct_node(ob)) or
+                         (is_auto_direct_rule(meta.get("rule")) and
+                          not _auto_rule_manual_locked(meta["rule"]))):
+        ob = default_proxy_outbound()
+        if not ob:
+            return None, None, None, "强制代理未配置默认代理节点"
+        meta = {"reason": "rule", "follow_default": True}
     _CURRENT_TUNNEL_RULE.set(
         meta.get("rule") if meta.get("reason") == "rule" else None)
 
@@ -3347,7 +3382,7 @@ async def _open_tunnel_impl(host, port):
         # 不走全局「默认出口故障切换」。
         if not follow_default and not is_direct:
             return await _connect_custom_rule(ob, rule, target, port)
-        auto_direct = is_auto_direct_rule(rule)
+        auto_direct = is_auto_direct_rule(rule) and not _auto_rule_manual_locked(rule)
         direct_ob = auto_direct and is_direct
         if not is_direct:
             quota_result = await _connect_default_quota(ob, target, port, context="分流规则")
@@ -3360,7 +3395,7 @@ async def _open_tunnel_impl(host, port):
                 if not await direct_internet_ok(
                         max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE):
                     print(f"[route] {target}:{port} 代理连接失败且 "
-                          f"{CONNECTIVITY_PROBE_HOST} 也不通，判定本机断网，"
+                          "多个探测站点也不通，判定本机断网，"
                           f"丢弃代理流量", flush=True)
                     return None, None, ob, "本机断网，已丢弃代理流量"
                 # 只有「默认代理出口」规则才使用全局自动切换；自定义节点
@@ -3381,7 +3416,7 @@ async def _open_tunnel_impl(host, port):
                 return await _proxy_fallback(
                     ob, target, port,
                     f"直连规则失败（{type(direct_err).__name__}: {direct_err}）")
-            print(f"[route] {target}:{port} 直连失败但 {CONNECTIVITY_PROBE_HOST} "
+            print(f"[route] {target}:{port} 直连失败但多个探测站点"
                   f"也不通，判定本机断网，丢弃代理流量", flush=True)
             return None, None, ob, "本机断网，已丢弃代理流量"
 
@@ -3408,7 +3443,7 @@ async def _open_tunnel_impl(host, port):
                               flush=True)
                         return await _proxy_fallback(ob, target, port, msg)
                     else:
-                        msg = ("直连 TLS 握手失败，但 baidu 直连也不通，"
+                        msg = ("直连 TLS 握手失败，但 多个探测站点直连也不通，"
                                "判定本机断网，丢弃代理流量")
                         print(f"[route] {target}:{port} {msg}", flush=True)
                         return None, None, ob, "本机断网，已丢弃代理流量"
@@ -3423,7 +3458,7 @@ async def _open_tunnel_impl(host, port):
                   f"{type(direct_err).__name__}: {direct_err}", flush=True)
             online = await direct_internet_ok(max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE)
             if not online:
-                print(f"[route] {target}:{port} 直连失败但 {CONNECTIVITY_PROBE_HOST} "
+                print(f"[route] {target}:{port} 直连失败但多个探测站点"
                       f"也不通，判定本机断网，丢弃代理流量", flush=True)
                 return None, None, ob, "本机断网，已丢弃代理流量"
             return await _proxy_fallback(
@@ -3438,7 +3473,7 @@ async def _open_tunnel_impl(host, port):
                 pass
             online = await direct_internet_ok(max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE)
             if not online:
-                msg = ("直连 TLS 握手失败，但 baidu 直连也不通，"
+                msg = ("直连 TLS 握手失败，但 多个探测站点直连也不通，"
                        "判定本机断网，丢弃代理流量")
                 print(f"[route] {target}:{port} {msg}", flush=True)
                 return None, None, ob, "本机断网，已丢弃代理流量"
@@ -3472,6 +3507,10 @@ async def open_tunnel(host, port):
     try:
         r, w, ob, err = await _open_tunnel_impl(host, port)
         if err is None:
+            if FORCED.get() and ob and not is_direct_node(ob):
+                if len(FORCED_SUCCESSES) >= 4096:
+                    del FORCED_SUCCESSES[next(iter(FORCED_SUCCESSES))]
+                FORCED_SUCCESSES[normalize_host(host)] = time.monotonic() + 300
             rule = _CURRENT_TUNNEL_RULE.get()
             if isinstance(rule, dict):
                 # 只有消费者真正建立成功连接才算有流量；失败/断网不算。
@@ -3700,6 +3739,14 @@ async def handle_http(reader, writer, first):
             pass
 
 
+async def handle_forced_proxy(reader, writer):
+    token = FORCED.set(True)
+    try:
+        await handle_proxy(reader, writer)
+    finally:
+        FORCED.reset(token)
+
+
 async def handle_proxy(reader, writer):
     peer = writer.get_extra_info("peername")
     try:
@@ -3743,7 +3790,7 @@ async def send_json(writer, obj, status=200, extra=""):
     body = json.dumps(obj, ensure_ascii=False).encode()
     reason = {
         200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
-        404: "Not Found", 405: "Method Not Allowed", 413: "Payload Too Large",
+        409: "Conflict", 404: "Not Found", 405: "Method Not Allowed", 413: "Payload Too Large",
         429: "Too Many Requests", 500: "Internal Server Error",
     }.get(int(status), "OK")
     writer.write(
@@ -3826,23 +3873,24 @@ def _share_note_failure(peer):
 
 
 async def serve_rule_share(writer, method, path, headers):
-    """只读规则共享接口：密码匹配时返回 direct / proxy 两部分规则。
+    """规则同步及客户端失败事件入口。
 
     这个接口故意不要求控制台 Basic 认证，因为扩展只会配置一个带密码的地址；
     密码本身就是凭据。支持 query（?password=）、Bearer 和 X-Share-Token。
     """
     cors = ("Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
             "Access-Control-Allow-Headers: Authorization, X-Share-Token, "
-            "X-Client-Proxy-Hosts, If-None-Match\r\n"
+            "X-Client-Proxy-Hosts, X-Client-Event-Ids, X-Rule-Version, If-None-Match\r\n"
             "Access-Control-Expose-Headers: ETag\r\n"
             "Access-Control-Allow-Private-Network: true\r\n"
             "Access-Control-Max-Age: 86400\r\n")
     if method == "OPTIONS":
         await send_raw(writer, "204 No Content", "text/plain; charset=utf-8", b"", cors)
         return
-    if method != "GET":
-        await send_json(writer, {"error": "只支持 GET"}, 405, cors)
+    events = path.split("?", 1)[0] == "/api/client/events"
+    if method != ("POST" if events else "GET"):
+        await send_json(writer, {"error": "请求方法不支持"}, 405, cors)
         return
 
     expected = str(C.get("rule_share_token") or "")
@@ -3868,18 +3916,57 @@ async def serve_rule_share(writer, method, path, headers):
     reported = _parse_client_proxy_hosts(headers)
     if reported:
         async with LEARN_LOCK:
-            record_client_direct_failures(reported)
+            ids = headers.get("x-client-event-ids", "").split(",")
+            now = time.monotonic()
+            for key, expiry in list(CLIENT_EVENTS.items()):
+                if expiry <= now:
+                    del CLIENT_EVENTS[key]
+            fresh = []
+            for host, event in zip(reported, ids if len(ids) == len(reported) else [""] * len(reported)):
+                key = (host, event[:80])
+                if key not in CLIENT_EVENTS:
+                    fresh.append(host)
+                    if len(CLIENT_EVENTS) >= 10000:
+                        del CLIENT_EVENTS[next(iter(CLIENT_EVENTS))]
+                    CLIENT_EVENTS[key] = now + (86400 if event else CLIENT_DIRECT_FAILURE_TTL)
+            record_client_direct_failures(fresh)
+        # 只学习本机强制代理近期实际连通过的目标，单独的外部报告不足以添加规则。
+        if C.get("auto_learn", True) and default_proxy_outbound():
+            for host in fresh:
+                if FORCED_SUCCESSES.pop(host, 0) > now:
+                    await learn_route(host)
 
-    payload = build_rule_share_payload()
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
-    etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+    if events:
+        await send_json(writer, {"ok": True}, extra=cors)
+        return
+    v2 = headers.get("x-rule-version") == "2"
+    cached = _share_cache.get(v2)
+    if not cached or cached[0] is not C:
+        payload = build_rule_share_payload()
+        if v2:
+            payload["policy"] = list(client_policy(C, resolve_rule_outbound, is_direct_node))
+            payload["version"] = 2
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+        etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+        _share_cache[v2] = (C, body, etag)
+    else:
+        _, body, etag = cached
     extra = cors + f'ETag: {etag}\r\nCache-Control: no-cache\r\n'
     if headers.get("if-none-match") == etag:
-        # 扩展每秒轮询时带上 If-None-Match 就能拿到 304，省掉重复传输。
+        # 扩展定时轮询时带上 If-None-Match 就能拿到 304，省掉重复传输。
         await send_raw(writer, "304 Not Modified", "application/json; charset=utf-8",
                        b"", extra)
         return
     await send_raw(writer, "200 OK", "application/json; charset=utf-8", body, extra)
+
+
+def config_version():
+    # 统计刷新不应导致正在编辑的配置失效。
+    rules = [{k: v for k, v in r.items() if k not in RUNTIME_FIELDS} for r in C["rules"]]
+    return hashlib.sha256(json.dumps(dict(C, rules=rules), sort_keys=True).encode()).hexdigest()
+
+
+RUNTIME_FIELDS = ("last_traffic_at", "last_success_at", "success_count")
 
 
 async def handle_web(reader, writer):
@@ -3902,13 +3989,16 @@ async def handle_web(reader, writer):
 
         body = b""
         cl = int(headers.get("content-length", 0) or 0)
+        if not 0 <= cl <= 16 * 1024 * 1024:
+            await send_json(writer, {"error": "请求大小超出限制"}, 413)
+            return
         if cl:
-            body = await reader.readexactly(cl)
+            body = await asyncio.wait_for(reader.readexactly(cl), 30)
 
         route = path.split("?", 1)[0]
 
         # 规则共享接口用独立密码鉴权，不走控制台 Basic 认证。
-        if route == RULE_SHARE_PATH:
+        if route in (RULE_SHARE_PATH, "/api/client/events"):
             await serve_rule_share(writer, method, path, headers)
             return
 
@@ -3933,7 +4023,7 @@ async def handle_web(reader, writer):
 
         # ---- 读配置 ----
         if route == "/api/config" and method == "GET":
-            await send_json(writer, C)
+            await send_json(writer, dict(C, _version=config_version()))
             return
 
         # ---- 写配置 ----
@@ -3944,6 +4034,19 @@ async def handle_web(reader, writer):
                 await send_json(writer, {"error": f"JSON 解析失败: {e}"}, 400)
                 return
 
+            if not isinstance(new, dict):
+                await send_json(writer, {"error": "配置必须是对象"}, 400)
+                return
+            version = new.pop("_version", None)
+            if version is not None and version != config_version():
+                await send_json(writer, {"error": "配置已更新，请保留编辑内容并刷新后重试"}, 409)
+                return
+            if version and isinstance(new.get("rules"), list):
+                by_id = {r["id"]: r for r in C["rules"] if r.get("id")}
+                for rule in new["rules"]:
+                    old = by_id.get(str(rule.get("id"))) if isinstance(rule, dict) else None
+                    if old:
+                        rule.update({k: old[k] for k in RUNTIME_FIELDS if k in old})
             # 兼容旧版前端 / 脚本：缺少新字段时补默认值，避免保存时清空绕过列表
             new.setdefault("bypass_domains", list(DEFAULT_BYPASS_DOMAINS))
             new.setdefault("auto_learn", True)
@@ -4010,7 +4113,7 @@ async def handle_web(reader, writer):
             _schedule_node_locations()
             print("[web] 配置已更新并持久化", flush=True)
             await send_json(writer, {"ok": True, "restart_required": restart,
-                                     "config_rev": CONFIG_REV})
+                                     "config_rev": CONFIG_REV, "_version": config_version()})
             return
 
         # ---- 状态 ----
@@ -7355,10 +7458,17 @@ async def main():
     wh, wp = parse_listen(C["web_listen"])
     ph, pp = parse_listen(C["proxy_listen"])
 
-    web_srv = proxy_srv = None
+    web_srv = proxy_srv = forced_srv = None
     try:
         web_srv   = await asyncio.start_server(handle_web,   _bind_addr(wh), wp)
         proxy_srv = await asyncio.start_server(handle_proxy, _bind_addr(ph), pp)
+        if FORCE_LISTEN:
+            try:
+                fh, fp = parse_listen(FORCE_LISTEN)
+                forced_srv = await asyncio.start_server(handle_forced_proxy, _bind_addr(fh), fp)
+                print(f"[main] 强制代理 {FORCE_LISTEN}", flush=True)
+            except (ValueError, OSError) as exc:
+                print(f"[main] 强制代理未启动: {exc}", flush=True)
     except OSError as e:
         print(f"[main] 监听失败：{e}", flush=True)
         print(f"[main] 控制台 {C['web_listen']} / 代理 {C['proxy_listen']}，"
@@ -7438,6 +7548,9 @@ async def main():
         stop_hysteria()
         stop_singbox()
         save_traffic_stats()
+        if forced_srv:
+            forced_srv.close()
+            await forced_srv.wait_closed()
         web_srv.close()
         proxy_srv.close()
         await web_srv.wait_closed()

@@ -10,6 +10,7 @@
 - 旧版只有节点累计的文件可以平滑迁移到代理 / 直连总流量。
 """
 import datetime
+from unittest.mock import patch
 import json
 import os
 import sys
@@ -216,7 +217,8 @@ class TrafficStatsTest(unittest.TestCase):
         main.TRAFFIC_SERIES = {kind: main._traffic_new_series()
                                for kind in main.TRAFFIC_KINDS}
         main.TRAFFIC_SINCE = float(self.t0)
-        main.load_traffic_stats()
+        with patch.object(main.time, "time", return_value=self.minute + 61):
+            main.load_traffic_stats()
         snap = main.traffic_snapshot(now=self.minute + 61)
         self.assertEqual(snap["proxy"]["total_rx"], 1234)
         self.assertEqual(snap["proxy"]["total_tx"], 4321)
