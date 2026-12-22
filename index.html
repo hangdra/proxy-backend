@@ -5960,7 +5960,7 @@ function nodeGroupName(ob) {
 }
 
 // 只有明确选择「默认代理出口（PROXY）」的规则才跟随全局默认出口；
-// 选择具体节点名表示固定使用该节点。
+// 手动规则指定节点后，故障切换成功会保存同组新出口。
 function ruleFollowsDefault(r) {
   return String(r.outbound || '').toUpperCase() === PROXY_ALIAS;
 }
@@ -6727,7 +6727,7 @@ function renderSettings() {
         <input type="checkbox" id="followDefaultChk" ${cfg.follow_default_proxy !== false ? 'checked' : ''}>
         <span>新建规则默认选择「默认代理出口（跟随全局设置）」</span>
       </label>
-      <span class="hint">只影响新建规则的默认选项，不会改写已有规则。选择「默认代理出口」的规则会随全局默认出口切换；选择具体节点的规则固定使用该节点，节点不可用时按该节点自己的「自动切换」和流量上限设置处理。</span>
+      <span class="hint">只影响新建规则的默认选项，不会改写已有规则。选择「默认代理出口」的规则会随全局默认出口切换；手动规则指定的节点不可用或流量超限时，若该节点开启「自动切换」，系统会尝试同组备用节点，连接成功后保存该规则的新出口。</span>
     </div>
 
     <div class="field">

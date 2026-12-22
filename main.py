@@ -3269,6 +3269,28 @@ def _notify_default_quota_drop(ob, target, port):
     )
 
 
+def _save_manual_failover(rule, failed, candidate):
+    """连接期间规则或节点可能已被替换，只提交仍有效的切换。"""
+    name = failed["name"]
+    if (not rule or rule.get("auto") or not rule.get("enabled", True)
+            or rule.get("outbound") != name
+            or not any(r is rule for r in C.get("rules", []))
+            or find_outbound(name) is not failed
+            or find_outbound(candidate["name"]) is not candidate
+            or not failed.get("auto_switch", True)
+            or node_group(failed) != node_group(candidate)):
+        return False
+    rule["outbound"] = candidate["name"]
+    try:
+        save_config(C)
+    except Exception as exc:
+        rule["outbound"] = name
+        print(f"[custom] 保存规则出口失败: {exc}", flush=True)
+        return False
+    bump_config_rev()
+    return True
+
+
 async def _connect_custom_rule(ob, rule, target, port):
     """自定义分流节点的连接：按节点自己的 auto_switch 和流量上限处理。"""
     if await proxy_traffic_should_drop():
@@ -3342,7 +3364,10 @@ async def _connect_custom_rule(ob, rule, target, port):
                 )
                 return None, None, ob, fail_reason
 
-    candidates = _fallback_proxy_candidates(name)
+    if rule and not rule.get("auto"):
+        candidates = rank_failover_candidates(exclude=name, group=node_group(ob))
+    else:
+        candidates = _fallback_proxy_candidates(name)
     attempt_errors = []
     for cand in candidates:
         cand_name = cand.get("name")
@@ -3350,10 +3375,12 @@ async def _connect_custom_rule(ob, rule, target, port):
             return None, None, ob, "本机断网，已丢弃代理流量"
         try:
             r, w = await _connect(cand, target, port)
+            saved = _save_manual_failover(rule, ob, cand)
+            action = "已保存新出口" if saved else "本次连接改走"
             add_notification(
                 "info", "custom_switch",
                 f"自定义节点已自动切换：{name} → {cand_name}",
-                f"原因：{fail_reason}；规则 {rule_text or '—'} 本次连接改走 {cand_name}。",
+                f"原因：{fail_reason}；规则 {rule_text or '—'} {action} {cand_name}。",
                 node=cand_name, rule=rule_text,
                 dedupe_key=f"custom-switch:{name}:{cand_name}",
                 cooldown=120,

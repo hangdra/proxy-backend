@@ -160,6 +160,34 @@ class NodeGroupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(err)
         self.assertEqual(ob["name"], "px")
         self.assertNotIn("px-other", attempted)
+        self.assertEqual(main.C["rules"][0]["outbound"], "px")
+        main.C = main.load_config()
+        self.assertEqual(main.select_outbound("custom.test")[0]["name"], "px")
+
+    async def test_manual_switch_prefers_fast_peer_and_preserves_other_rules(self):
+        main.C["outbounds"].append(dict(main.find_outbound("px"), name="fast"))
+        main.NODE_STATS["fast"] = {"last_kbps": 1000}
+        rule = dict(type="domain-suffix", value="custom.test", outbound="px-same")
+        other = dict(rule, value="other.test")
+        main.C["rules"] = [rule, other]
+        original = main.establish
+
+        async def flaky(ob, host, port):
+            if ob["name"] == "px-same":
+                raise ConnectionError("dead")
+            return asyncio.StreamReader(), FakeWriter()
+
+        main.establish = flaky
+        try:
+            result = await main.open_tunnel("custom.test", 443)
+        finally:
+            main.establish = original
+        self.assertEqual(result[2]["name"], "fast")
+        self.assertFalse(main._save_manual_failover(
+            rule, main.find_outbound("px-same"), main.find_outbound("px")))
+        self.assertEqual(rule["outbound"], "fast")
+        self.assertEqual(other["outbound"], "px-same")
+        self.assertEqual(main.C["final_outbound"], "px")
 
     async def test_custom_rule_without_same_group_peer_drops_with_error(self):
         main.C["rules"] = [{
