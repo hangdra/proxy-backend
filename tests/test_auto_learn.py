@@ -132,6 +132,93 @@ class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
     def rules_for(self, host):
         return [r for r in main.C["rules"] if r.get("value") == host]
 
+    async def test_high_trust_burst_confirmation_and_recovery(self):
+        rule = auto_direct_rule("stable.example")
+        rule.update(success_count=1151, fail_count=2)
+        main.C["rules"] = [rule]
+        self.assertEqual(main.trust_level(rule), 3)
+        main.record_direct_rule_failure(rule)
+        self.assertEqual(rule["fault_level"], 3)
+        self.assertFalse(rule.get("next_probe_at"))
+        main.record_direct_rule_success(rule)
+        self.assertEqual(rule["consecutive_failures"], 0)
+        self.assertEqual(rule["fail_count"], 3)
+        self.assertEqual(main.trust_level(rule), 3)
+        for _ in range(30):
+            main.record_direct_rule_failure(rule)
+        self.assertEqual(rule["consecutive_failures"], 1)
+        self.assertEqual(rule["fail_count"], 33)
+        self.assertEqual(rule["probe_state"], "pending")
+
+        async def only_proxy(ob, host, timeout, label):
+            return http_sig() if label == "代理" else None
+
+        main._https_fetch_signature = only_proxy
+        await main._review_due_rule(rule, rule["value"])
+        self.assertEqual(rule["kind"], "direct")
+        self.assertEqual(rule["probe_state"], "confirm")
+        self.assertEqual(rule["confirm_at"], rule["last_check_at"] + 30)
+        rule["confirm_at"] = time.time() - 1
+        await main._review_due_rule(rule, rule["value"])
+        self.assertEqual(rule["kind"], "proxy")
+        self.assertEqual(rule["fail_count"], 33)
+        self.assertAlmostEqual(rule["next_probe_at"] - rule["demoted_at"], 600, delta=1)
+        for delay in (1800, 7200, 21600):
+            now = rule["next_probe_at"]
+            main._review_result(rule, "proxy", now)
+            self.assertEqual(rule["next_probe_at"], now + delay)
+        main._review_result(rule, "proxy", rule["next_probe_at"])
+        self.assertEqual(rule["next_probe_at"], 0)
+
+    async def test_inconclusive_probe_cancels_temporary_proxy(self):
+        rule = auto_direct_rule("stable.example")
+        rule.update(success_count=10000)
+        main.C["rules"] = [rule]
+        self.assertEqual(main._review_result(rule, "proxy", 100), "wait")
+        self.assertEqual(main._review_result(rule, "invalid", 131), "wait")
+        self.assertEqual(rule["confirm_at"], 0)
+        self.assertEqual(rule["kind"], "direct")
+        self.assertEqual(main._review_result(rule, "proxy", 800), "wait")
+        self.assertEqual(main._review_result(rule, "direct", 831), "direct")
+        self.assertEqual(rule["next_probe_at"], 0)
+
+    async def test_adaptive_tiers_and_trial_extension(self):
+        for level, (success, _, limit) in enumerate(main.TRUST_TIERS):
+            rule = auto_direct_rule("tiers.example")
+            rule.update(success_count=success)
+            main.C["rules"] = [rule]
+            self.assertEqual(main.trust_level(rule), level)
+            for _ in range(limit):
+                rule["last_event_at"] = 0
+                main.record_direct_rule_failure(rule)
+            self.assertEqual(rule["fault_level"], level)
+            self.assertEqual(rule["probe_state"], "pending")
+            self.assertEqual(rule["kind"], "direct")
+        rule = auto_proxy_rule("trial.example")
+        main.C["rules"] = [rule]
+        main._start_auto_direct_trial(rule, "periodic", "test")
+        for i in range(50):
+            if i in (5, 15, 25):
+                main.record_direct_rule_failure(rule)
+            else:
+                main.record_direct_rule_success(rule)
+        self.assertEqual(rule["direct_trial"]["limit"], 100)
+        for _ in range(50):
+            main.record_direct_rule_success(rule)
+        self.assertEqual(rule["last_direct_trial_result"], "passed")
+
+    async def test_shared_probe_and_partial_proxy_success(self):
+        calls = []
+        async def fetch(ob, host, timeout, label):
+            calls.append(label)
+            return http_sig() if label == "代理" and calls.count(label) == 1 else None
+        main._https_fetch_signature = fetch
+        results = await asyncio.gather(*(main.classify_auto_rule_host("partial.example")
+                                         for _ in range(4)))
+        self.assertEqual(results, ["unstable"] * 4)
+        self.assertEqual(calls.count("代理"), 2)
+        self.assertEqual(calls.count("直连"), 3)
+
     async def test_tcp_ok_but_tls_reset_learns_proxy_not_direct(self):
         async def tls_reset(ob, target, timeout=5.0):
             return False
@@ -174,13 +261,12 @@ class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rules[0]["kind"], "proxy")
         self.assertEqual(rules[0]["outbound"], "PROXY")
 
-    async def test_client_reported_failure_demotes_existing_auto_direct_rule(self):
+    async def test_client_reported_failure_preserves_existing_auto_direct_rule(self):
         rule = auto_direct_rule("camo.githubusercontent.com")
         main.C["rules"] = [rule]
         main.record_client_direct_failures(["camo.githubusercontent.com"])
-        self.assertEqual(rule["kind"], "proxy")
-        self.assertEqual(rule["outbound"], "PROXY")
-        self.assertIn("浏览器直连失败", rule["remark"])
+        self.assertEqual(rule["kind"], "direct")
+        self.assertEqual(rule["client_fail_count"], 1)
 
     async def test_upgraded_manual_rule_is_never_auto_modified(self):
         rule = auto_direct_rule("manual-upgrade.test", rid="auto-upgraded")
@@ -210,10 +296,10 @@ class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rule["kind"], "direct")
         self.assertEqual(rule["outbound"], "DIRECT")
         # 但这次失败不能白白丢掉：失败次数要更新，供后续“考核”使用
-        self.assertEqual(rule["fail_count"], 1)
+        self.assertEqual(rule["client_fail_count"], 1)
         self.assertEqual(rule["last_fail_kind"], "client")
 
-    async def test_stable_direct_rule_demotes_after_repeated_client_failures(self):
+    async def test_stable_direct_rule_probes_after_repeated_client_failures(self):
         rule = auto_direct_rule("www.bilibili.com")
         rule["success_count"] = 8
         main.C["rules"] = [rule]
@@ -221,13 +307,11 @@ class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
         main.record_client_direct_failures(["www.bilibili.com"])
         main.record_client_direct_failures(["www.bilibili.com"])
         self.assertEqual(rule["kind"], "direct")
-        self.assertEqual(rule["fail_count"], 2)
+        self.assertEqual(rule["client_fail_count"], 2)
 
-        # 连续失败达到阈值后不再“硬挺着”，降级为代理规则
         main.record_client_direct_failures(["www.bilibili.com"])
-        self.assertEqual(rule["kind"], "proxy")
-        self.assertEqual(rule["outbound"], "PROXY")
-        self.assertIn("浏览器直连失败", rule["remark"])
+        self.assertEqual(rule["kind"], "direct")
+        self.assertEqual(rule["probe_state"], "pending")
 
     async def test_offline_direct_failure_does_not_learn_proxy(self):
         main.DIRECT_CONNECTIVITY.update(
@@ -499,7 +583,7 @@ class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary["changed"], 0)
         self.assertEqual(summary["invalid"], 0)
         self.assertEqual(rule["kind"], "proxy")
-        self.assertEqual(rule["last_check_result"], "ok")
+        self.assertEqual(rule["last_check_result"], "unstable")
 
     async def test_detect_requires_consecutive_direct_successes(self):
         # 现象同 x.com：直连偶尔能完成握手/响应，但随后又超时。
@@ -706,7 +790,7 @@ class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rules[0]["kind"], "proxy")
         self.assertEqual(rules[0]["outbound"], "PROXY")
 
-    async def test_old_bad_direct_rule_is_demoted_on_use(self):
+    async def test_old_bad_direct_rule_uses_temporary_proxy(self):
         rule = auto_direct_rule("bad.test")
         main.C["rules"] = [rule]
 
@@ -717,10 +801,8 @@ class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
         r, w, ob, err = await main.open_tunnel("bad.test", 443)
         self.assertIsNone(err)
         self.assertEqual(ob["name"], "px")
-        self.assertEqual(rule["kind"], "proxy")
-        self.assertEqual(rule["outbound"], "PROXY")
-        self.assertIn("降级", rule["remark"])
-        self.assertEqual(main.auto_rule_count("direct"), 0)
+        self.assertEqual(rule["kind"], "direct")
+        self.assertEqual(rule["consecutive_failures"], 1)
 
     async def test_direct_rule_tls_probe_is_cached(self):
         rule = auto_direct_rule("good.test")

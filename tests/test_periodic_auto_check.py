@@ -178,7 +178,7 @@ class PeriodicAutoCheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rule["outbound"], "PROXY")
         self.assertNotIn("direct_trial", rule)
 
-    async def test_first_consumer_failure_rolls_back_and_notifies(self):
+    async def test_confirmed_failure_rolls_back_and_notifies(self):
         rule = await self.switch_one("fail.example", proxy_rule(
             "fail.example", "p-fail", fail_count=2,
             last_traffic_at=time.time() - 60))
@@ -196,14 +196,22 @@ class PeriodicAutoCheckTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNone(err)
         self.assertEqual(ob["name"], "px")
+        self.assertEqual(rule["kind"], "direct")
+        self.assertEqual(rule["fail_count"], 3)
+        self.assertEqual(rule["direct_trial"]["attempts"], 1)
+        self.assertEqual(len(main.NOTIFICATIONS), switched_notices)
+        async def only_proxy(ob, host, timeout, **kwargs):
+            return {"status": 200} if ob["name"] == "px" else None
+        main._https_fetch_signature = only_proxy
+        main._schedule_probe(rule, time.time())
+        await main._review_due_rule(rule, rule["value"])
         self.assertEqual(rule["kind"], "proxy")
         self.assertEqual(rule["outbound"], "PROXY")
-        self.assertEqual(rule["fail_count"], 2)
+        self.assertEqual(rule["fail_count"], 3)
         self.assertEqual(rule["remark"], original_remark)
         self.assertNotIn("direct_trial", rule)
         self.assertEqual(rule["last_direct_trial_rollback_attempt"], 1)
         self.assertEqual(rule["last_fail_kind"], "connect")
-        # 回滚发生在本轮消费调用中：失败后已立刻改走默认代理出口。
         self.assertEqual(self.connects[-1][0], "px")
 
         rollbacks = [n for n in main.NOTIFICATIONS
@@ -214,7 +222,7 @@ class PeriodicAutoCheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("第 1 次消费者调用失败", rollbacks[0]["message"])
         self.assertEqual(len(main.NOTIFICATIONS), switched_notices + 1)
 
-    async def test_tls_failure_during_trial_rolls_back_immediately(self):
+    async def test_tls_failure_during_trial_keeps_trial(self):
         rule = await self.switch_one("tlsfail.example")
         main.AUTO_DIRECT_VERIFIED.clear()
 
@@ -225,12 +233,9 @@ class PeriodicAutoCheckTests(unittest.IsolatedAsyncioTestCase):
         r, w, ob, err = await main.open_tunnel("tlsfail.example", 443)
         self.assertIsNone(err)
         self.assertEqual(ob["name"], "px")
-        self.assertEqual(rule["kind"], "proxy")
-        self.assertNotIn("direct_trial", rule)
+        self.assertEqual(rule["kind"], "direct")
+        self.assertEqual(rule["direct_trial"]["attempts"], 1)
         self.assertEqual(rule["last_fail_kind"], "tls")
-        self.assertTrue(any(
-            n["category"] == "auto_self_check" and "回滚" in n["title"]
-            for n in main.NOTIFICATIONS))
 
     async def test_fifty_successful_consumer_calls_complete_trial(self):
         rule = proxy_rule("fifty.example", "p-fifty", success_count=5,
@@ -253,12 +258,12 @@ class PeriodicAutoCheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rule["outbound"], "DIRECT")
         self.assertEqual(rule["success_count"], 55)
         self.assertEqual(rule["last_direct_trial_result"], "passed")
-        self.assertTrue(rule["remark"].startswith("自动巡检：前50次连接无失败"))
+        self.assertEqual(rule["remark"], main.AUTO_RULE_PERIODIC_REMARK_CONFIRMED)
         self.assertTrue(any(
             n["category"] == "auto_self_check" and "试用通过" in n["title"]
             for n in main.NOTIFICATIONS))
 
-    async def test_offline_failure_still_rolls_back_trial_immediately(self):
+    async def test_offline_failure_pauses_trial(self):
         rule = await self.switch_one("offline-trial.example")
         main.DIRECT_CONNECTIVITY.update(
             {"checked": True, "ok": False, "at": time.monotonic()})
@@ -271,9 +276,8 @@ class PeriodicAutoCheckTests(unittest.IsolatedAsyncioTestCase):
         main.establish = direct_down
         r, w, ob, err = await main.open_tunnel("offline-trial.example", 443)
         self.assertIn("断网", err or "")
-        self.assertEqual(rule["kind"], "proxy")
-        self.assertNotIn("direct_trial", rule)
-        self.assertEqual(rule["last_direct_trial_rollback_attempt"], 1)
+        self.assertEqual(rule["kind"], "direct")
+        self.assertEqual(rule["direct_trial"]["attempts"], 0)
 
     async def test_consumer_traffic_timestamp_enables_next_check(self):
         rule = proxy_rule("traffic.example", "p-traffic")
@@ -289,13 +293,12 @@ class PeriodicAutoCheckTests(unittest.IsolatedAsyncioTestCase):
         rule["last_traffic_at"] = time.time() - 3 * 86400 - 1
         self.assertFalse(main.auto_rule_has_recent_traffic(rule))
 
-    async def test_browser_failure_during_trial_rolls_back_immediately(self):
+    async def test_browser_failure_during_trial_keeps_trial(self):
         rule = await self.switch_one("browser-fail.example")
         changed = main.record_client_direct_failures(["browser-fail.example"])
-        self.assertEqual(changed, [rule])
-        self.assertEqual(rule["kind"], "proxy")
-        self.assertEqual(rule["outbound"], "PROXY")
-        self.assertNotIn("direct_trial", rule)
+        self.assertEqual(changed, [])
+        self.assertEqual(rule["kind"], "direct")
+        self.assertEqual(rule["client_fail_count"], 1)
 
     async def test_auto_detect_undo_also_clears_direct_trial(self):
         rule = proxy_rule("undo-trial.example", "p-undo-trial",

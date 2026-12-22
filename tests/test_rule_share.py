@@ -139,7 +139,7 @@ class RuleShareTests(unittest.IsolatedAsyncioTestCase):
             headers["X-Client-Event-Ids"] = event
             status, _, _ = await self.request("/api/client/events", "POST", headers)
             self.assertEqual(status, 200)
-        self.assertEqual(rule["fail_count"], 2)
+        self.assertEqual(rule["client_fail_count"], 2)
         _, _, body = await self.request("/api/rule-share", headers={
             "X-Rule-Version": "2", "X-Share-Token": TOKEN})
         policy = json.loads(body)["policy"]
@@ -254,7 +254,7 @@ class RuleShareTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(("domain-suffix", value), direct)
             self.assertNotIn(("domain-suffix", value), proxy)
 
-    async def test_client_reported_direct_failure_demotes_auto_direct_rule(self):
+    async def test_client_reported_direct_failure_preserves_auto_direct_rule(self):
         main.C["rules"].append({
             "id": "auto-avatars", "type": "domain-suffix",
             "value": "avatars.githubusercontent.com", "outbound": "DIRECT",
@@ -268,12 +268,11 @@ class RuleShareTests(unittest.IsolatedAsyncioTestCase):
         data = json.loads(body)
         self.assertNotIn("avatars.githubusercontent.com",
                          {i["value"] for i in data["direct"]})
-        self.assertIn("avatars.githubusercontent.com",
+        self.assertNotIn("avatars.githubusercontent.com",
                       {i["value"] for i in data["proxy"]})
         rule = next(r for r in main.C["rules"] if r["id"] == "auto-avatars")
-        self.assertEqual(rule["kind"], "proxy")
-        self.assertEqual(rule["outbound"], "PROXY")
-        self.assertIn("浏览器直连失败", rule["remark"])
+        self.assertEqual(rule["kind"], "direct")
+        self.assertEqual(rule["client_fail_count"], 1)
 
     async def test_query_password_returns_rules(self):
         status, headers, body = await self.request(

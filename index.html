@@ -734,7 +734,7 @@ select{cursor:pointer;appearance:none;
     <div class="section-head">
       <div>
         <h3>自动学习的分流规则</h3>
-        <p class="hint">直连成功记为「直连规则」；直连失败、默认代理连接成功记为「代理规则」。直连规则同时统计成功/失败次数，按失败率排序——成功多、失败少的说明本来就能直连，不用急着改成代理。点击「升级为手动分流规则」可把它移到上方手动列表，之后自动学习、自检和自动检测都不会再修改它。</p>
+        <p class="hint">直连成功记为「直连规则」；直连失败、默认代理连接成功记为「代理规则」。可信等级越高，连续失败容忍度越高。5 秒内同类失败合并统计为一次故障，达到阈值会复测。近期成功率按最近 100 个有效样本计算。点击「升级为手动分流规则」可把它移到上方手动列表，之后自动学习、自检和自动检测都不会再修改它。</p>
       </div>
       <div class="section-actions">
         <button class="btn sm" id="autoDetectBtn" title="检测可检测的自动规则当前直连 / 代理是否有效，结果写入通知">自动检测</button>
@@ -6072,7 +6072,7 @@ function autoCheckTag(r) {
     return `<span class="tag ok"${at}>检测：代理→直连</span>`;
   }
   if (r.last_check_result === 'invalid') {
-    return `<span class="tag fail"${at}>检测：无效</span>`;
+    return `<span class="tag fail"${at}>直连与代理均不可用</span>`;
   }
   return '';
 }
@@ -6090,14 +6090,43 @@ function autoTrialTag(r) {
   const trial = r.direct_trial;
   const done = Number(trial.attempts) || 0;
   const limit = Number(trial.limit) || 50;
-  return `<span class="tag ok" title="自动巡检改为直连后的消费者调用观察；任意一次失败都会立即回滚">直连观察 ${done}/${limit}</span>`;
+  return `<span class="tag ok" title="自动巡检改为直连后的消费者调用观察；允许偶发失败，复测确认后才回滚">直连观察 ${done}/${limit}</span>`;
+}
+
+function autoHealthTags(r, succ, total) {
+  const recent = r.recent_results || '';
+  const ratio = recent.length ? recent.split('1').length - 1 : succ;
+  const rate = ratio / (recent.length || total || 1);
+  const trustRate = recent.length >= 20 ? rate : succ / (total || 1);
+  const tiers = [[0,0,2,'新学习'], [10,.90,3,'普通'], [100,.95,5,'稳定'],
+                 [1000,.98,8,'高度稳定'], [10000,.99,12,'极稳定']];
+  const level = tiers[r.fault_level] ? Number(r.fault_level)
+    : tiers.findLastIndex(([min, target]) => succ >= min && trustRate >= target);
+  const tags = [];
+  if (autoKind(r) === 'direct') {
+    tags.push('L' + level + ' ' + tiers[level][3],
+              '连续失败 ' + (Number(r.consecutive_failures)||0) + '/' + tiers[level][2]);
+    if (recent) tags.push('近期成功率 ' + (rate * 100).toFixed(2) + '%');
+    const reason = {connect:'连接失败', dns:'DNS 解析失败', tls:'HTTPS 复核失败',
+                    http:'HTTP 响应异常', client:'浏览器反馈'}[r.last_fail_kind];
+    if (reason && r.last_fail_at) tags.push('最近失败原因 ' + reason);
+    if (r.client_fail_count) tags.push('浏览器反馈 ' + r.client_fail_count + ' 次');
+  } else if (r.demote_reason) {
+    tags.push(r.demote_reason, '历史直连成功 ' + succ + ' 次');
+  }
+  const state = {pending:'等待复测',confirm:'临时代理，等待二次确认',unstable:'线路不稳定',
+                 limited:'请求受限',server:'服务端异常',direct:'直连正常'}[r.probe_state];
+  if (state) tags.push(state);
+  if ((r.cooldown_until || 0) > Date.now()/1000 && (r.switch_history || []).length >= 3) tags.push('频繁切换，冷却中');
+  if (r.next_probe_at) tags.push('复测 ' + fmtRuleTime(r.next_probe_at));
+  return tags.map(t => '<span class="tag">' + esc(String(t)) + '</span>').join('');
 }
 
 function autoRuleCard(r, i, kind) {
   const fails = Number(r.fail_count) || 0;
   const succ = Number(r.success_count) || 0;
   const total = fails + succ;
-  const rate = total ? Math.round(fails / total * 100) : 0;
+  const rate = total ? Number((fails / total * 100).toFixed(2)) : 0;
   const added = r.created_at ? `添加于 ${fmtRuleTime(r.created_at)}` : '';
   const lastFail = kind === 'direct' && r.last_fail_at
     ? ` · 最近失败 ${fmtRuleTime(r.last_fail_at)}` : '';
@@ -6117,6 +6146,7 @@ function autoRuleCard(r, i, kind) {
           <strong>${esc(r.value || '—')}</strong>
           <span class="tag">${esc(r.type)}</span>
           ${stats}
+          ${autoHealthTags(r, succ, total)}
           ${autoCheckTag(r)}
           ${autoTrialTag(r)}
           ${r.enabled ? '' : '<span class="tag">已停用</span>'}
@@ -6386,6 +6416,7 @@ async function pollAutoDetect() {
     const invalid = Number(s.invalid) || 0;
     if (changed) toast(`检测完成：${changed} 条规则已切换出口`, 'ok');
     else if (invalid) toast(`检测完成：${invalid} 条规则无效`, 'error');
+    else if (s.waiting) toast(`检测完成：${s.waiting} 条结果待确认，保留原出口`);
     else toast('检测完成：未发现需要切换的规则', 'ok');
   } catch {
     setAutoDetectBusy(false);

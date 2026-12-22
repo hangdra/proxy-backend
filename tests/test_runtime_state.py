@@ -21,6 +21,16 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(changed["success_count"], 0)
             self.assertNotIn("attempts", new_trial["direct_trial"])
 
+    def test_pending_confirmation_survives_restart(self):
+        base = dict(auto=True, id="stable", type="domain", value="stable.test")
+        saved = dict(base, success_count=1151, fail_count=7, fault_level=3,
+                     recent_results="11100", consecutive_failures=2,
+                     confirm_at=12345, next_probe_at=12345, probe_state="confirm")
+        with tempfile.TemporaryDirectory() as directory:
+            save_counters(directory, [saved])
+            restore_counters(directory, [base])
+        self.assertEqual(base, saved)
+
     def test_records_are_bounded_and_expire(self):
         recent = RecentRoutes(capacity=1, ttl=300)
         with patch("runtime_state.time.monotonic", return_value=100):
