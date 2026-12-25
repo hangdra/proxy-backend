@@ -17,7 +17,7 @@ from runtime_state import RUNTIME_FIELDS, RecentRoutes, restore_counters, save_c
 from routing_support import RouteIndex, network, client_policy
 from singbox_support import parse_node_config, build_config as build_singbox_config
 from node_formats import (DEFAULT_NODE_GROUP, MAX_IMPORT_TEXT_BYTES, IMPORT_LINK_RE,
-                          build_share_link, node_to_export_outbound, _normalize_import_text,
+                          build_share_link, node_to_export_outbound, grouped_node_export, MAX_BUNDLE_NODES, _normalize_import_text,
                           _fetch_subscription_text, _subscription_label, _clean_import_link,
                           _import_source_is_subscription, _parse_import_source, _node_from_outbound_json)
 
@@ -329,6 +329,13 @@ def normalize_node_group(ob):
     if isinstance(ob, dict):
         ob["group"] = node_group(ob)
     return ob
+
+
+def group_caption(number):
+    """Presentation only; routing continues to compare the numeric group ID."""
+    raw = (C.get("group_names") or {}).get(str(number), "")
+    name = str(raw or "").strip()
+    return f"第 {number} 组" + (f" · {name}" if name and name != str(number) else "")
 
 
 def normalize_group_names(value):
@@ -3858,11 +3865,11 @@ async def _connect_custom_rule(ob, rule, target, port):
     group_no = node_group(ob)
     if candidates:
         title = f"自定义节点不可用且同分组备用节点均失败：{name}"
-        detail = (f"同分组（第 {group_no} 组）备用节点尝试失败："
+        detail = (f"同分组（{group_caption(group_no)}）备用节点尝试失败："
                   f"{'、'.join(attempt_errors)}")
     else:
         title = f"自定义节点不可用且同分组没有其他可用代理：{name}"
-        detail = f"同分组（第 {group_no} 组）内没有其他可用代理节点可切换"
+        detail = f"同分组（{group_caption(group_no)}）内没有其他可用代理节点可切换"
     add_notification(
         "warning", "custom_drop",
         title,
@@ -3872,7 +3879,7 @@ async def _connect_custom_rule(ob, rule, target, port):
         cooldown=300,
     )
     return None, None, ob, (f"自定义节点不可用，连接已丢弃（{fail_reason}；"
-                            f"同分组（第 {group_no} 组）没有可用备用节点）")
+                            f"同分组（{group_caption(group_no)}）没有可用备用节点）")
 
 
 async def _connect_default_quota(ob, target, port, context="默认代理"):
@@ -4816,7 +4823,11 @@ async def handle_web(reader, writer):
             for ob in C.get("outbounds", []) or []:
                 if isinstance(ob, dict):
                     by_name[str(ob.get("name") or "")] = ob
-            out, skipped, seen = [], [], set()
+            grouped = isinstance(req, dict) and req.get("include_groups") is True
+            if grouped and len(names) > MAX_BUNDLE_NODES:
+                await send_json(writer, {"error": f"每个节点包最多 {MAX_BUNDLE_NODES} 个节点，请分批导出"}, 400)
+                return
+            out, group_rows, skipped, seen = [], [], [], set()
             for raw_name in names[:2000]:
                 name = str(raw_name or "").strip()
                 if not name or name in seen:
@@ -4827,10 +4838,17 @@ async def handle_web(reader, writer):
                     skipped.append({"name": name, "reason": "节点不存在"})
                     continue
                 try:
-                    out.append(node_to_export_outbound(ob))
+                    exported = node_to_export_outbound(ob)
+                    out.append(exported)
+                    if grouped:
+                        group_rows.append((exported, node_group(ob)))
                 except Exception as e:
                     skipped.append({"name": name, "reason": str(e)})
-            text = json.dumps(out, ensure_ascii=False, indent=2) if out else ""
+            payload = grouped_node_export(group_rows, normalize_group_names(C.get("group_names"))) if grouped else out
+            text = json.dumps(payload, ensure_ascii=False, indent=2) if out else ""
+            if grouped and len(text.encode("utf-8")) > MAX_IMPORT_TEXT_BYTES:
+                await send_json(writer, {"error": "节点包超过 2MB，请分批导出"}, 400)
+                return
             await send_json(writer, {
                 "text": text,
                 "count": len(out),
@@ -6049,7 +6067,7 @@ async def _failover_default_proxy(failed_name, host=None, port=0, reason=""):
                     f"默认代理节点不可用：{failed_name}",
                     f"原因：{reason or '连接失败'}；探测 "
                     f"{target['host']}:{target['port']} 确认该节点不可用，"
-                    f"且同分组（第 {group_no} 组）内没有其他代理节点可切换。",
+                    f"且同分组（{group_caption(group_no)}）内没有其他代理节点可切换。",
                     node=failed_name,
                     dedupe_key=f"default-unavailable:{failed_name}",
                     cooldown=300,
@@ -7050,6 +7068,8 @@ def _finalize_import_nodes(items, errors):
     seen = set()
     skipped = 0
     for node, source in items:
+        group = node.pop("_import_group", None)
+        node.pop("_import_bundle", None)
         content = node_content_fingerprint(node)
         if content in seen:
             skipped += 1
@@ -7064,7 +7084,10 @@ def _finalize_import_nodes(items, errors):
         else:
             node["name"] = _unique_import_name(node.get("name"), used)
         used.add(node["name"].casefold())
-        out.append({"node": node, "duplicate": duplicate, "source": source})
+        row = {"node": node, "duplicate": duplicate, "source": source}
+        if group is not None:
+            row["source_group"] = group
+        out.append(row)
     if skipped:
         errors.append({"line": 0, "source": "",
                        "message": f"已自动跳过 {skipped} 个批次内重复的节点"})
@@ -7085,6 +7108,9 @@ async def parse_node_import(raw_text, force_subscription=False):
     if force_subscription:
         body = await asyncio.to_thread(_fetch_subscription_text, text)
         sources.append((_subscription_label(text), body))
+    elif text.lstrip().startswith(("{", "[")):
+        # JSON strings (including group labels) are data, not subscription URLs.
+        sources.append(("粘贴内容", text))
     else:
         subs = []
         for m in IMPORT_LINK_RE.finditer(text):
@@ -7116,10 +7142,11 @@ async def parse_node_import(raw_text, force_subscription=False):
         items.extend(_parse_import_source(source, raw, errors))
     if not items and not errors:
         errors.append({"line": 0, "source": "", "message": "没有识别到可导入的节点"})
-    if len(items) > MAX_IMPORT_NODES:
+    limit = MAX_BUNDLE_NODES if items and all(n.get("_import_bundle") for n, _ in items) else MAX_IMPORT_NODES
+    if len(items) > limit:
         errors.append({"line": 0, "source": "",
-                       "message": f"一次最多导入 {MAX_IMPORT_NODES} 个节点，多出的部分已忽略"})
-        items = items[:MAX_IMPORT_NODES]
+                       "message": f"一次最多导入 {limit} 个节点，多出的部分已忽略"})
+        items = items[:limit]
     nodes = _finalize_import_nodes(items, errors)
     return {
         "nodes": nodes,

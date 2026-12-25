@@ -431,6 +431,55 @@ def _node_from_outbound_json(ob):
     raise ValueError(f"暂不支持出站类型 {t}")
 
 
+NODE_BUNDLE_FORMAT = "proxyconsole.nodes"
+MAX_BUNDLE_NODES = 2000
+
+
+def grouped_node_export(pairs, group_names):
+    """Only selected nodes and their group labels; never export other configuration."""
+    rows = []
+    labels = {}
+    for outbound, group in pairs:
+        rows.append({"group": group, "outbound": outbound})
+        name = group_names.get(str(group), "")
+        if name:
+            labels[str(group)] = name
+    return {"format": NODE_BUNDLE_FORMAT, "version": 1, "group_names": labels, "nodes": rows}
+
+
+def _parse_grouped_export(data, source, errors):
+    """Validate the envelope atomically. Metadata stays outside connection fingerprints."""
+    def reject(message):
+        errors.append({"line": 1, "source": source, "message": "ProxyConsole 节点包：" + message})
+        return []
+    if type(data.get("version")) is not int or data["version"] != 1:
+        return reject("不支持的版本")
+    rows, labels = data.get("nodes"), data.get("group_names", {})
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_BUNDLE_NODES or not isinstance(labels, dict):
+        return reject("节点数量或分组格式无效")
+    if any(not re.fullmatch(r"[1-9][0-9]{0,15}", k) or int(k) > 2**53-1
+           or not isinstance(v, str) or len(v.strip()) > 80 for k, v in labels.items()):
+        return reject("分组序号或名称无效")
+    result = []
+    for i, row in enumerate(rows, 1):
+        if not isinstance(row, dict) or not isinstance(row.get("outbound"), dict):
+            return reject(f"第 {i} 条节点格式无效")
+        group = row.get("group")
+        if group is not None and (type(group) is not int or not 1 <= group <= 2**53-1):
+            return reject(f"第 {i} 条分组序号无效")
+        try:
+            node = _node_from_outbound_json(row["outbound"])
+        except (TypeError, ValueError, KeyError):
+            node = None
+        if not node:
+            return reject(f"第 {i} 条节点无法导入")
+        node["_import_bundle"] = True
+        if group is not None:
+            node["_import_group"] = {"id": group, "name": labels.get(str(group), "").strip()}
+        result.append((node, source))
+    return result
+
+
 def _json_import_nodes(text, source, errors):
     try:
         data = json.loads(text)
@@ -438,6 +487,8 @@ def _json_import_nodes(text, source, errors):
         errors.append({"line": 1, "source": source,
                        "message": f"JSON 解析失败：{e}"})
         return []
+    if isinstance(data, dict) and data.get("format") == NODE_BUNDLE_FORMAT:
+        return _parse_grouped_export(data, source, errors)
     if isinstance(data, dict) and isinstance(data.get("outbounds"), list):
         items, single = data["outbounds"], False
     elif isinstance(data, list):
@@ -470,6 +521,9 @@ def _parse_import_source(source, raw, errors):
     text = _decode_base64_text(_normalize_import_text(raw))
     if not text.strip():
         return []
+    stripped = text.lstrip()
+    if stripped.startswith(("{", "[")):
+        return _json_import_nodes(text, source, errors)
     low_head = text[:2000].lower()
     if "<!doctype html" in low_head or "<html" in low_head:
         errors.append({"line": 1, "source": source,
@@ -479,9 +533,6 @@ def _parse_import_source(source, raw, errors):
         errors.append({"line": 1, "source": source,
                        "message": "该内容是 Clash / YAML 格式，暂不支持；请使用分享链接或 sing-box JSON 订阅"})
         return []
-    stripped = text.lstrip()
-    if stripped.startswith(("{", "[")):
-        return _json_import_nodes(text, source, errors)
 
     nodes = []
     found = False

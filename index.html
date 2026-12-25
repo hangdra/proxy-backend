@@ -206,7 +206,11 @@ main{padding:clamp(22px, 1.8vw, 38px) clamp(16px, 1.6vw, 34px) 80px;max-width:va
 .tag.custom{background:#2a2f3d;color:#9fb4d8}
 .tag.group{background:#1f2a22;color:#9fd0a8}
 .tag.idx{background:transparent;border:1px solid #2b3340;color:var(--muted);min-width:2.1em;text-align:center}
-.group-picks{display:flex;flex-wrap:wrap;gap:.5em}
+.group-picks{display:flex;flex-wrap:wrap;gap:.5em;max-height:13em;overflow:auto}
+.import-group-box{padding:.75em;border:1px solid var(--line);border-radius:8px;margin:.8em 0}
+.import-group-box[hidden],.import-group-box [hidden]{display:none!important}
+.import-group-box select,.import-group-box input{min-width:0;max-width:100%}
+@media(max-width:520px){.import-group-box .import-sub-row{flex-wrap:wrap}}
 .group-picks .btn.active{background:#1d2c47;border-color:#3d5a86;color:#cfe0ff}
 /* ---------- 节点国家 / 地区定位 + 筛选 ---------- */
 .node-loc{display:flex;align-items:center;gap:.42em;flex-wrap:wrap;margin-top:.32em;font-size:var(--fs-xs);color:var(--muted)}
@@ -3871,7 +3875,7 @@ function nodeMatchesFilter(ob) {
   if (nodeFilter.regions.size &&
       !nodeFilter.regions.has(nodeLocField(ob, 'region'))) return false;
   if (nodeFilter.groups.size &&
-      !nodeFilter.groups.has(nodeGroupName(ob))) return false;
+      !nodeFilter.groups.has(String(nodeGroup(ob)))) return false;
   return true;
 }
 
@@ -3899,10 +3903,11 @@ function nodeFilterOptions() {
     if (!regions.has(r)) regions.set(r, { value: r, count: 0 });
     regions.get(r).count++;
     const gName = nodeGroupName(ob);
-    if (!groups.has(gName)) {
-      groups.set(gName, { value: gName, count: 0, group: nodeGroup(ob) });
+    const groupKey = String(nodeGroup(ob));
+    if (!groups.has(groupKey)) {
+      groups.set(groupKey, {value:groupKey, label:gName === groupKey ? groupKey : groupKey+' · '+gName, count:0, group:nodeGroup(ob)});
     }
-    const ge = groups.get(gName);
+    const ge = groups.get(groupKey);
     ge.count++;
     if (!isDirectOutbound(ob)) {
       ge.total = (ge.total || 0) + 1;
@@ -3952,7 +3957,7 @@ function renderNodeFilter() {
     return `<button type="button" class="filter-chip${active ? ' active' : ''}"
       data-filter-kind="${kind}" data-filter-value="${esc(item.value)}"
       aria-pressed="${active ? 'true' : 'false'}"
-      title="按${label}筛选：${esc(item.value)}${hint}">${flag}${esc(item.value)}<b>${value}</b></button>`;
+      title="按${label}筛选：${esc(item.label || item.value)}${hint}">${flag}${esc(item.label || item.value)}<b>${value}</b></button>`;
   };
   cEl.innerHTML = opts.countries.length
     ? opts.countries.map(x => chip('country', x)).join('')
@@ -4101,6 +4106,47 @@ function importErrorsHTML(errors) {
   }).join('') + '</div>';
 }
 
+// Resolve all selected rows together. Do not rename occupied destination groups.
+function localNodeGroups() {
+  const groups = new Map((cfg.outbounds || []).map(ob => [nodeGroup(ob), storedGroupName(nodeGroup(ob))]));
+  for (const k of Object.keys(cfg.group_names || {})) {
+    const id = Number(k);
+    if (Number.isSafeInteger(id) && id > 0) groups.set(id, storedGroupName(id));
+  }
+  return groups;
+}
+function firstFreeGroup(groups) {
+  let id = 1; while (groups.has(id)) id++;
+  return id;
+}
+function importDateLabel() {
+  const d = new Date();
+  const pad = v => String(v).padStart(2,'0');
+  return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())+' '+pad(d.getHours())+':'+pad(d.getMinutes())+':'+pad(d.getSeconds());
+}
+function importGroupPlan(rows) {
+  const groups = localNodeGroups(), assigned = new Map(), reserved = new Set(), ids = new Map();
+  const key = g => JSON.stringify([g.id, g.name]);
+  const inbound = [...new Map(rows.filter(x => x.source_group)
+    .map(x => [key(x.source_group), x.source_group])).values()];
+  // Reserve compatible original numbers first; a remap must not consume another source group.
+  for (const g of inbound) {
+    if (!reserved.has(g.id) && (!groups.has(g.id) || groups.get(g.id) === g.name)) {
+      assigned.set(key(g), g.id); reserved.add(g.id); groups.set(g.id, g.name);
+    }
+  }
+  for (const g of inbound) {
+    if (assigned.has(key(g))) continue;
+    const matches = [...groups].filter(([id,n]) => g.name && n === g.name && !reserved.has(id));
+    const id = matches.length === 1 ? matches[0][0] : firstFreeGroup(groups);
+    assigned.set(key(g),id); reserved.add(id); groups.set(id,g.name);
+  }
+  for (const x of rows) {
+    if (x.source_group) ids.set(x, assigned.get(key(x.source_group)));
+  }
+  return {groups, ids};
+}
+
 async function openImportModal() {
   if (dirty || saving) await flushSave();
   const body = `
@@ -4133,6 +4179,12 @@ async function openImportModal() {
       </div>
       <p class="hint" style="margin-top:.7em">由后端代替浏览器请求订阅地址，支持 base64 订阅、分享链接列表和 sing-box JSON；暂不支持 Clash / YAML 订阅。</p>
     </div>
+    <div class="field import-group-box" id="importGrouping" hidden>
+      <label for="importTargetGroup">无分组信息的节点加入</label>
+      <div class="import-sub-row"><select id="importTargetGroup"></select>
+        <input id="importNewGroupName" maxlength="80" aria-label="新分组名称" placeholder="新分组名称"></div>
+      <span class="hint">下方勾选要导入的节点。无分组信息的选中节点加入这里指定的组；自带分组的节点保留来源分组。取消不会修改配置。</span>
+    </div>
     <div class="import-preview" id="importPreview">
       <div class="import-empty">粘贴内容后点「解析预览」，或把二维码图片拖进来。</div>
     </div>`;
@@ -4142,7 +4194,7 @@ async function openImportModal() {
     <button class="btn" id="importParseBtn">解析预览</button>
     <button class="btn primary" id="importConfirmBtn" disabled>导入选中 (0)</button>`;
 
-  let parsed = [];
+  let parsed = [], groupSnapshot = '';
   let busy = false;
   let mode = 'links';
   const shell = openModalShell('节点导入', body, foot, true,
@@ -4153,6 +4205,19 @@ async function openImportModal() {
   const confirmBtn = $('#importConfirmBtn', mask);
   const parseBtn = $('#importParseBtn', mask);
 
+  const grouping = $('#importGrouping', mask), target = $('#importTargetGroup', mask), newName = $('#importNewGroupName', mask);
+  function resetTarget() {
+    const rows = parsed.filter(x => !x.duplicate);
+    groupSnapshot = JSON.stringify([...localNodeGroups()].sort((a,b)=>a[0]-b[0]));
+    const plan = importGroupPlan(rows);
+    const next = firstFreeGroup(plan.groups);
+    target.innerHTML = '<option value="new">新建分组 '+next+'（未占用）</option>' +
+      [...localNodeGroups().keys()].sort((a,b)=>a-b).map(g =>
+        '<option value="'+g+'">已有分组 '+esc(groupDisplay(g))+'</option>').join('');
+    newName.value = importDateLabel(); newName.hidden = false;
+    grouping.hidden = !rows.some(x => !x.source_group);
+  }
+  target.addEventListener('change', () => { newName.hidden = target.value !== 'new'; });
   function setBusy(on) {
     busy = on;
     parseBtn.disabled = on;
@@ -4179,6 +4244,8 @@ async function openImportModal() {
 
   function renderPreview(result) {
     parsed = (result.nodes || []).map(x => ({ ...x, checked: !x.duplicate }));
+    resetTarget();
+    const plan = importGroupPlan(parsed.filter(x => !x.duplicate));
     if (!parsed.length) {
       preview.innerHTML = '<div class="import-empty">没有解析到可导入的节点</div>' +
         importErrorsHTML(result.errors);
@@ -4199,6 +4266,9 @@ async function openImportModal() {
               <span class="tag">${esc(ob.type || 'node')}</span>
               <span>${esc(nodeEndpoint(ob))}</span>
               ${x.source ? `<span>· ${esc(x.source)}</span>` : ''}
+              ${!x.duplicate ? (x.source_group
+                ? `<span class="tag">来源组 ${esc(groupDisplay(x.source_group.id,x.source_group.name))} → 本地组 ${esc(groupDisplay(plan.ids.get(x), x.source_group.name))}</span>`
+                : '<span class="tag">无来源分组 · 使用上方目标</span>') : ''}
               ${x.duplicate ? '<span class="tag">已在当前列表</span>' : ''}
             </div>
           </div>
@@ -4220,7 +4290,7 @@ async function openImportModal() {
       toast(subscription ? '请填写订阅地址' : '请先粘贴分享链接或节点文本', 'error');
       return;
     }
-    parsed = [];
+    parsed = []; grouping.hidden = true;
     updateCount();
     setBusy(true);
     preview.innerHTML = '<div class="import-empty">正在解析…</div>';
@@ -4298,7 +4368,7 @@ async function openImportModal() {
       }
     }
     const active = document.activeElement;
-    if (active === textEl || active === $('#importSubUrl', mask)) return;
+    if (active && (active.matches('input,textarea,select') || active.isContentEditable)) return;
     const text = e.clipboardData && e.clipboardData.getData('text');
     if (text && text.trim()) {
       e.preventDefault();
@@ -4331,7 +4401,7 @@ async function openImportModal() {
 
   $('#importClear', mask).addEventListener('click', () => {
     textEl.value = '';
-    parsed = [];
+    parsed = []; grouping.hidden = true;
     preview.innerHTML = '<div class="import-empty">粘贴内容后点「解析预览」，或把二维码图片拖进来。</div>';
     updateCount();
     textEl.focus();
@@ -4378,10 +4448,34 @@ async function openImportModal() {
     // 内容已在当前列表里的节点始终跳过，即使通过全选也不能把它们重复导入
     const chosen = parsed.filter(x => x.checked && !x.duplicate);
     if (!chosen.length) { toast('请先勾选要导入的节点', 'error'); return; }
-    const added = addNodesToConfig(chosen.map(x => x.node));
+    if (JSON.stringify([...localNodeGroups()].sort((a,b)=>a[0]-b[0])) !== groupSnapshot) {
+      toast('本地分组已变更，请重新解析后确认', 'error'); return;
+    }
+    // Keep the IDs shown in preview stable even if some rows are unchecked.
+    const plan = importGroupPlan(parsed.filter(x => !x.duplicate));
+    let fallback;
+    if (chosen.some(x => !x.source_group)) {
+      if (target.value === 'new') {
+        const name = newName.value.trim();
+        if (!name || name.length > 80) { toast('请输入 1–80 字的新分组名称，或选择已有组', 'error'); newName.focus(); return; }
+        fallback = firstFreeGroup(plan.groups);
+        plan.groups.set(fallback,name);
+      } else {
+        fallback = Number(target.value);
+        if (!localNodeGroups().has(fallback)) { toast('目标分组已变更，请重新解析', 'error'); return; }
+      }
+    }
+    const names = ensureGroupNames();
+    const nodes = chosen.map(x => {
+      const group = x.source_group ? plan.ids.get(x) : fallback;
+      const label = plan.groups.get(group);
+      if (label && label !== String(group) && !storedGroupName(group)) names[String(group)] = label;
+      return {...x.node, group};
+    });
+    const added = addNodesToConfig(nodes);
     if (!added.length) { toast('没有可导入的节点', 'error'); return; }
     shell.close();
-    toast(`已导入 ${added.length} 个节点，已自动勾选，可直接测试延迟或视频测速`, 'ok');
+    toast(`已添加 ${added.length} 个节点并勾选，正在保存配置`, 'ok');
   });
 
   setMode('links');
@@ -4445,7 +4539,8 @@ function exportFileName() {
 /* 节点导出：生成能被「节点导入」直接接收的 sing-box 出站 JSON */
 async function openExportModal() {
   if (dirty || saving) await flushSave();
-  const all = (cfg.outbounds || []).filter(ob => (ob.type || 'direct') !== 'direct');
+  const outside = new Set(selectedBatchNames());
+  const all = testableOutbounds().sort((a,b) => Number(outside.has(b.name)) - Number(outside.has(a.name)));
   if (!all.length) {
     toast('没有可导出的代理节点（DIRECT 直连节点不参与导出）', 'error');
     return;
@@ -4454,10 +4549,11 @@ async function openExportModal() {
     <div class="export-toolbar">
       <label class="pick-all" title="全选 / 取消全选当前可导出的节点"><input type="checkbox" id="exportAll">全选</label>
       <label class="switch" style="font-size:var(--fs-sm)" title="关闭时自动排除最近一次延迟测试全部失败的节点"><input type="checkbox" id="exportIncludeFailed">包含失效节点</label>
+      <label class="switch" title="勾选导出 ProxyConsole 专用节点包；不勾选导出通用 sing-box JSON"><input type="checkbox" id="exportIncludeGroups">包含组信息</label>
       <span class="hint" id="exportSummary"></span>
     </div>
     <div class="import-list export-list" id="exportList"></div>
-    <p class="hint" style="margin:.8em 0 0">失效判定：最近一次延迟测试中，配置的多个连通性测试目标一个也访问不到；没有测试数据的节点默认不算失效。DIRECT 直连节点不参与导出。导出的 JSON 可直接粘贴到「节点导入」，重复节点会自动跳过。</p>`;
+    <p class="hint" style="margin:.8em 0 0">失效判定：最近一次延迟测试中，配置的多个连通性测试目标一个也访问不到；没有测试数据的节点默认不算失效。DIRECT 直连节点不参与导出。默认勾选并置顶主列表选中的可导出节点。若其中有最近测速失效的节点，同步打开「包含失效节点」，可手动取消。包含组信息使用 ProxyConsole 专用格式；未勾选保持通用 JSON。文件可能含节点凭据，请妥善保存。</p>`;
   const foot = `
     <button class="btn" data-close>取消</button>
     <button class="btn count-btn" id="exportCopyBtn" disabled>复制导出</button>
@@ -4469,11 +4565,13 @@ async function openExportModal() {
   const allCb = $('#exportAll', mask);
   const includeCb = $('#exportIncludeFailed', mask);
   const summaryEl = $('#exportSummary', mask);
+  const groupsCb = $('#exportIncludeGroups', mask);
   const copyBtn = $('#exportCopyBtn', mask);
   const downBtn = $('#exportDownloadBtn', mask);
-  const states = new Map(all.map(ob => [ob.name, nodeLatencyState(ob.name)]));
-  let selected = new Set(all.filter(ob => !states.get(ob.name).failed).map(ob => ob.name));
-  let includeFailed = false;
+  const states = new Map(all.map(ob => [ob.name, nodeHealthInvalid(ob.name) ? {state:'failed', failed:true, detail:'健康检测已标记失效'} : nodeLatencyState(ob.name)]));
+  const selected = new Set(outside);
+  let includeFailed = all.some(ob => outside.has(ob.name) && states.get(ob.name).failed);
+  includeCb.checked = includeFailed;
   let busy = false;
 
   function eligibleNodes() {
@@ -4520,7 +4618,7 @@ async function openExportModal() {
             <div class="import-meta">
               <span class="tag">${esc(ob.type || 'node')}</span>
               <span>${esc(nodeEndpoint(ob))}</span>
-              <span>· 分组 ${esc(String(nodeGroup(ob)))}</span>
+              <span>· 分组 ${esc(groupDisplay(nodeGroup(ob)))}</span>
               ${status}
               ${st.failed ? `<span class="export-state-note">${esc(st.detail)}</span>` : ''}
             </div>
@@ -4533,14 +4631,16 @@ async function openExportModal() {
   async function buildExport() {
     const names = exportNames();
     if (!names.length) { toast('请先勾选要导出的节点', 'error'); return null; }
-    busy = true;
+    const grouped = groupsCb.checked;
+    busy = true; groupsCb.disabled = true;
     updateSummary();
     try {
       const r = await api('/api/nodes/export', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ names })
+        body: JSON.stringify({ names, include_groups: grouped })
       });
+      if (grouped && r?.text && JSON.parse(r.text)?.format !== 'proxyconsole.nodes') throw new Error('后台版本尚未更新，请重启服务后再导出含组节点包');
       if (!r || !r.count || !r.text) {
         toast('没有可导出的节点', 'error');
         return null;
@@ -4554,7 +4654,7 @@ async function openExportModal() {
       toast('导出失败：' + e.message, 'error');
       return null;
     } finally {
-      busy = false;
+      busy = false; groupsCb.disabled = false;
       updateSummary();
     }
   }
@@ -4567,9 +4667,7 @@ async function openExportModal() {
   });
   includeCb.addEventListener('change', () => {
     includeFailed = includeCb.checked;
-    const failedNames = all.filter(ob => states.get(ob.name).failed).map(ob => ob.name);
-    if (includeFailed) failedNames.forEach(n => selected.add(n));
-    else failedNames.forEach(n => selected.delete(n));
+    // Including failures makes them eligible, not implicitly selected.
     renderList();
   });
   listEl.addEventListener('change', e => {
@@ -6494,6 +6592,9 @@ function groupNameForNumber(group) {
   return storedGroupName(g) || String(g);
 }
 
+function groupDisplay(group, name = storedGroupName(group)) {
+  return name && name !== String(group) ? group + ' · ' + name : String(group);
+}
 function nodeGroupName(ob) {
   return groupNameForNumber(nodeGroup(ob));
 }
@@ -6766,7 +6867,7 @@ function manualRuleOutboundModal() {
   const directOpt = `<option value="${DIRECT_ALIAS}">直连（DIRECT）</option>`;
   const customOpts = (cfg.outbounds || [])
     .filter(o => ![PROXY_ALIAS, DIRECT_ALIAS].includes(String(o.name || '').toUpperCase()))
-    .map(o => `<option value="${esc(o.name)}">${esc(o.name)}（${esc(o.type || 'direct')} · 分组 ${nodeGroup(o)}）</option>`)
+    .map(o => `<option value="${esc(o.name)}">${esc(o.name)}（${esc(o.type || 'direct')} · 分组 ${esc(groupDisplay(nodeGroup(o)))}）</option>`)
     .join('');
   const outOpts = proxyOpt + directOpt +
     (customOpts ? `<optgroup label="自定义节点">${customOpts}</optgroup>` : '');
@@ -7548,7 +7649,7 @@ function nodeModal(index) {
     </div>
 
     <div class="field">
-      <label>分组序号</label>
+      <label>分组序号 <span id="f-group-hint" class="hint">${esc(groupDisplay(nodeGroup(ob)))}</span></label>
       <input id="f-group" type="number" min="1" step="1" value="${nodeGroup(ob)}">
       <span class="hint">默认所有节点都在分组 1；自动切换只会在同分组内选择出口，不会跨组切换。分组名称在节点卡片的「分组」按钮里编辑。</span>
     </div>
@@ -7840,6 +7941,9 @@ function nodeModal(index) {
   sel.addEventListener('change', toggle);
   toggle();
 
+  $('#f-group', mask).addEventListener('input', e => {
+    const id = Number(e.target.value); $('#f-group-hint', mask).textContent = Number.isSafeInteger(id) && id>0 ? groupDisplay(id) : '';
+  });
   const geoBtn = $('#f-geolocate', mask);
   geoBtn.addEventListener('click', async () => {
     const t = $('#f-type', mask).value;
@@ -7888,8 +7992,9 @@ function openGroupSettingsModal(nodes, opts = {}) {
     (max, item) => Math.max(max, nodeGroup(item)), current);
   // 最多展示 48 个快捷序号，更大的分组号可直接在下方输入框填写。
   const pickCount = Math.min(Math.max(maxGroup + 2, 12), 48);
-  const picks = Array.from({ length: pickCount }, (_, i) => i + 1).map(g =>
-    `<button type="button" class="btn sm group-pick${g === current ? ' active' : ''}" data-group="${g}">${g}</button>`
+  const quickGroups = new Set([...Array.from({length:pickCount}, (_,i)=>i+1), ...localNodeGroups().keys(), current]);
+  const picks = [...quickGroups].sort((a,b)=>a-b).map(g =>
+    `<button type="button" class="btn sm group-pick${g === current ? ' active' : ''}" data-group="${g}">${esc(groupDisplay(g))}</button>`
   ).join('');
   const html = `
     ${opts.subjectHtml || `<div class="field"><label>节点：${esc(items[0].name)}</label></div>`}
