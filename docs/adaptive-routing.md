@@ -148,3 +148,45 @@ flowchart TD
 | 试用、通过与回滚 | `_start_auto_direct_trial`、`_trial_sample`、`_complete_auto_direct_trial`、`_rollback_auto_direct_trial` |
 
 相关回归测试见 [自动学习](../tests/test_auto_learn.py)、[巡检与试用](../tests/test_periodic_auto_check.py)、[浏览器规则共享](../tests/test_rule_share.py) 和 [统计恢复](../tests/test_runtime_state.py)。
+
+## 出站节点：如何读失败占比
+
+分组名称与国家 / 地区标签使用同一份实际故障切换观测：**失败节点数 / 当前代理节点总数 · 百分比**。15 个节点中，前 6 个失败，第 7 个成功，其余没试，显示 **6/15 · 40%**，不是 6/7。0/15 不表示全部测试通过。直连不是代理节点；仅有直连时显示 0/0 · —。
+
+1. 默认出口复测、同组候选探测、规则故障切换及配额切换中实际尝试备用连接：失败记入集合，重复失败只算一次。跳过、超额本身或未尝试不计。
+2. 同一节点后来成功连接或故障复测成功就移出；其他节点成功不抹掉它的失败记录。因此这是本次服务运行中各节点最近一次观测的状态，不是请求失败率，也不是对所有网站可用性的保证。
+3. 更换节点连接参数、移动分组或移除节点后清掉过时观测；国家标签按当前所属国家聚合。重启后无历史失败。无需新增探测。
+4. 实现：`main.py::_observe_failover` 与 `_prune_failover_observations` 维护状态，`GET /api/status` 仅返回失败的节点名称；`index.html::nodeFilterOptions/renderNodeFilter` 随原有状态轮询更新标签。回归入口：`tests/test_observed_failover.py`、`node tests/test_observed_failover_ui.js`。
+
+### 节点健康检测
+`GET /api/node-health` 读取最近七天实际失败且尚未成功的节点；以节点名和连接内容指纹作为 ID，失败历史与失效标记持久存于 `data/node_health.json`。此前未记录的实际失败不补造。成功连接或已有延迟测试成功清除待检记录。POST 同一路径支持 test / cancel / restore。节点串行，按现有配置的全部测试目标检测；每节点内最多 8 个目标并发，每目标限时 14 秒。部分成功保留；全部明确失败且本机网络正常才失效，测试器错误、配置变化、取消或当前默认出口不失效。失效节点保留配置，排除自动切换；指定失效节点时遵循原规则自动切换或丢弃连接，不回退直连。恢复显式撤销标记。回归：tests/test_node_health.py。
+
+#### 旧版失败历史一次性恢复
+旧版通知文件保留自动切换、实际不可用、部分自定义备用节点的失败及切换到成功出口的时间，但版本旧、仅名称而无稳定连接指纹。启动时只读迁移最近七天明确实际失败且无后续成功的当前唯一同名节点；明确配额达到、普通测速失败、名字缺失/冲突、旧配置明确不同连接身份及后续实际成功均排除。默认所有候选失败的通知只有数量不列名称，无法恢复未记名候选。结果标记 source=history（历史待核实）；实时失败标记 source=live。只新建/更新 node_health.json 的缺失记录，已有实时/已成功清除的记录及失效标记优先，一次性标记保证不复活。旧 notifications.json/node_stats.json/备份均不改。不得根据历史直接失效，必须用户测试并满足全目标明确失败。
+
+#### 如何区分「网站失败」与「检测器没测到」
+
+```text
+勾选历史待检节点 → 当前默认出口？是 → 保护，跳过
+    ↓ 否
+    选定的原生 HTTP/SOCKS5 节点 → 直接向该代理发起握手（不走自动路由）
+    sing-box / Hysteria 节点   → 为该节点启动一个临时检测客户端
+        ├─ 监听冲突 → 使用新端口重试，含首次最多 3 次
+        ├─ 未能启动、配置不合法、身份不符 → 未检测，不标失效
+        └─ 确认本次进程及临时 SOCKS 身份 → 同一进程测试全部配置目标
+    结果
+        ├─ 任一目标通过 → 保留节点，清除待检测失败记录
+        ├─ 全部实际尝试且明确失败 → 确认本机有网，复查节点/默认出口未变 → 标为失效
+        └─ 含不确定项 / 本机断网 / 节点变更 / 已取消 → 不因本轮检测标失效
+```
+
+- **`bind: Only one usage ...`** 表示本地端口占用，不是五个网站分别拒绝。sing-box 使用端口 `0`，由本次进程直接向操作系统申请并绑定；只从该进程的新日志取实际端口，逐连接强制一次性 SOCKS 认证。旧版 Hysteria 不报告内核分配的实际端口，使用临时端口、有界重试和正反两次认证验证。每个节点仅一个测试会话，不使用生产的 1080 或按序分配的 128xx 客户端；结束或取消只回收自己创建的进程和临时文件。
+- **`SOCKS5 CONNECT code=1`** 是代理端的通用连接失败，只能证明这次未建立目标隧道，不是目标网站的 HTTP 401 或 403。实际返回 HTTP 状态时单独记录；健康检测发送 GET，只读取响应状态，2xx/3xx 通过，4xx/5xx 失败。HTTPS 需要 TLS/证书验证通过；未指定协议且非 80/443 的目标仅测隧道连接。这是配置目标的连通性判据，不是对任意网站、视频内容或节点永久失效的保证。
+- 结果字段：行级 `attempted_count` 是实际尝试数；`error_kind/error` 是节点级说明。每站 `attempted:false` 表示未测，不算失败；`confirmed_failure:true` 才是明确失败。UI 不必复制五份相同启动错误。日志和 API 不返回节点密钥或临时凭据。老版历史检测结果不会自动重写或撤销。
+- 入口：`main.py::_health_request → _health_run → _health_probe → _health_target`；独立进程、绑定与身份：`health_probe.py::private_client / _wait_ready / PrivateSocks`。Windows 离线回归：`runtime\python.exe -B -m unittest discover -s tests -p test_health_private_client.py -v`。使用本机自带二进制、假代理和 HTTP API 验证占用端口重试、五站均拒绝、一站 200、全部 401、本机断网、取消、无直连回退；不使用或失效真实节点。
+
+#### 界面展示与回归
+
+- `index.html`：`openNodeHealth()`（约 6105 行）打开独立弹窗，摘要显示待核实、已勾选、当前所有失效节点数量；`renderNodeHealthModal()`（约 5944 行）分开渲染待核实名单 / 本轮检测结果。候选支持按名称、地区、协议搜索及来源筛选。全选仅改变当前筛选结果，筛选外的已选项保留并提示数量；提交检测时发送全部已选 ID。空名单、请求错误、运行、取消、结束均有对应状态；关闭弹窗不取消后台检测。
+- `nodeHealthResult()`（约 5870 行）严格使用 API 的 `status/attempted/confirmed_failure/error_kind`，未测不显示为连接失败，不依据错误文本猜测失效。就绪的检测器可以显示启动尝试次数；逐站显示成功延迟及实际返回的 HTTP 状态，同一节点重复错误汇总一次，可展开查看并选择复制。列表独立滚动、固定表头及底部操作；窄屏自动重排，不横向溢出。运行时 1.5 秒轮询、空闲弹窗 5 秒轮询，内容未变化不重建列表。
+- 回归：`node tests/test_node_health_ui.js`；`node tests/test_node_health_browser.js`（真实 Chromium + 隔离 HTTP 模拟，36 条候选，1440×900 和 390×844 视觉、筛选、勾选、滚动、错误、停止及恢复）；`runtime\python.exe -B tests/test_node_health_backend_browser.py`（真实 `main.handle_web` 随机回环端口和检测判定逻辑，隔离传输夹具，验证成功保留、SOCKS5 code=1 已失效、端口冲突未标记及恢复，不启动正式代理）。

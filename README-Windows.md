@@ -18,6 +18,7 @@ ProxyConsole-Windows-x86_x64\
 ├─ runtime_state.py     # 规则统计和近期出口
 ├─ node_formats.py      # 节点导入导出
 ├─ routing_support.py   # 路由索引和扩展分流策略
+├─ health_probe.py      # 节点健康检测专用临时客户端；与生产监听端口隔离
 ├─ singbox_support.py   # 分享链接 -> sing-box 出站配置
 ├─ index.html           # Web 控制台
 ├─ bin\

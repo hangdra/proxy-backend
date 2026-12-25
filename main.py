@@ -12,6 +12,7 @@ import urllib.request
 from email.message import EmailMessage
 from collections import deque
 from urllib.parse import urlparse, urljoin, quote, unquote, parse_qs
+from health_probe import ProbeSetupError, TargetRefused, private_client, confirmed_network_error
 from runtime_state import RUNTIME_FIELDS, RecentRoutes, restore_counters, save_counters
 from routing_support import RouteIndex, network, client_policy
 from singbox_support import parse_node_config, build_config as build_singbox_config
@@ -1386,7 +1387,7 @@ def find_direct_outbound():
 def default_proxy_outbound():
     """默认代理出口；未配置或指向 direct 时返回 None（自动学习不可用）。"""
     ob = find_outbound(C.get("final_outbound"))
-    if not ob or (ob.get("type") or "direct") == "direct":
+    if not ob or (ob.get("type") or "direct") == "direct" or node_invalid(ob):
         return None
     return ob
 
@@ -1401,6 +1402,8 @@ def resolve_rule_outbound(value):
     """
     name = str(value or "").strip()
     if name.upper() == PROXY_ALIAS:
+        if node_invalid(find_outbound(C.get("final_outbound"))):
+            return None
         return default_proxy_outbound() or find_direct_outbound()
     if name.upper() == DIRECT_ALIAS:
         return find_direct_outbound()
@@ -3163,8 +3166,468 @@ async def establish(ob, host, port):
     return r, w
 
 
+# Latest actual failover observations (never publish connection parameters).
+_FAILED_OUTBOUNDS = {}
+_HEALTH = None
+_HEALTH_TASK = None
+_HEALTH_ID_CACHE = {}
+_HEALTH_PROGRESS = dict(running=False,total=0,done=0,results=[],cancelled=False)
+def _health_id(ob):
+    return hashlib.sha256((str(ob.get("name"))+"|"+node_content_fingerprint(ob)).encode()).hexdigest()
+def _health_store():
+    global _HEALTH
+    if _HEALTH is None:
+        try:
+            with open(os.path.join(DATA_DIR,"node_health.json"),encoding="utf8") as f:
+                _HEALTH = json.load(f)
+            if not isinstance(_HEALTH,dict):
+                _HEALTH = {}
+        except (OSError,ValueError):
+            _HEALTH = {}
+    return _HEALTH
+def _health_save():
+    path = os.path.join(DATA_DIR,"node_health.json")
+    os.makedirs(DATA_DIR,exist_ok=True)
+    with open(path+".tmp","w",encoding="utf8") as f:
+        json.dump(_health_store(),f)
+    os.replace(path+".tmp",path)
+def _legacy_health_candidates(events, stats, outbounds, now, snapshots=()):
+    """Conservative migration: only explicit route/failover events, not speed failures.
+
+    Historical logs identify nodes by name, not by connection fingerprint.
+    A unique current name is a candidate for *verification*, not proof of
+    current unavailability. Later explicit success supersedes the failure.
+    """
+    by_name = {}
+    duplicate = set()
+    for ob in outbounds:
+        if is_direct_node(ob) or not ob.get("name"):
+            continue
+        name = ob["name"]
+        if name in by_name:
+            duplicate.add(name)
+        by_name[name] = ob
+    for name in duplicate:
+        by_name.pop(name, None)
+    failure, success = {}, {}
+    def stamp(table, name, at):
+        if name in by_name:
+            table[name] = max(table.get(name, 0.), at)
+    for e in events:
+        if not isinstance(e,dict):
+            continue
+        try:
+            at = float(e.get("at") or 0)
+        except (TypeError,ValueError):
+            continue
+        if not now-7*86400 <= at <= now+60:
+            continue
+        cat, name = e.get("category"), e.get("node")
+        title, msg = str(e.get("title") or ""), str(e.get("message") or "")
+        # Quota events do not mean connection failure.
+        reason = msg.split("；",1)[0]
+        quota = "流量已达上限" in reason or "quota" in reason.lower()
+        if cat in ("custom_switch","default_switch"):
+            stamp(success,name,at)
+            old = None
+            if cat == "default_switch":
+                undo = e.get("undo") or {}
+                if isinstance(undo,dict) and undo.get("after") == name:
+                    old = undo.get("before")
+            prefix = ("默认代理已自动切换：" if cat=="default_switch" else "自定义节点已自动切换：")
+            suffix = " → " + str(name)
+            if old is None and title.startswith(prefix) and title.endswith(suffix):
+                old = title[len(prefix):-len(suffix)]
+            if not quota:
+                stamp(failure,old,at)
+        elif cat in ("custom_unavailable","default_unavailable","default_switch_failed") and not quota:
+            stamp(failure,name,at)
+        elif cat=="custom_drop" and title.startswith("自定义节点不可用且"):
+            if not quota:
+                stamp(failure,name,at)
+            # Older custom drop messages explicitly list failed candidate names.
+            # The default-switch failure summary records only a count, not names.
+            marker = "备用节点尝试失败："
+            if marker in msg:
+                detail = msg.split(marker,1)[1].split("；规则",1)[0]
+                for candidate in by_name:
+                    if detail.startswith(candidate+"（") or ("、"+candidate+"（") in detail:
+                        stamp(failure,candidate,at)
+    # Success in old positive-speed measurements is an explicit connectivity
+    # observation. Negative speed measurements are not proxy-failover events.
+    for name, item in stats.items():
+        if isinstance(item, dict):
+            try:
+                stamp(success,name,float(item.get("last_ok_at") or 0))
+            except (TypeError,ValueError):
+                pass
+    result={}
+    for name, at in failure.items():
+        if success.get(name,0)>=at:
+            continue
+        ob = by_name[name]
+        ident = _health_id(ob)
+        # Last snapshot before or at the event can prove a same-name identity
+        # conflict, but only when the current node was updated after the event.
+        # A missing snapshot is not treated as evidence of a conflict.
+        prior = [(t, identities[name]) for t, identities in snapshots if t<=at and name in identities]
+        updated = ob.get("updated_at")
+        if prior and _valid_node_timestamp(updated) and updated>at:
+            if max(prior,key=lambda x:x[0])[1] != ident:
+                continue
+        result[ident] = {"failed_at":at,"source":"history"}
+    return result
+
+
+def _migrate_legacy_health():
+    store = _health_store()
+    if store.get("_legacy_v1"):
+        return
+    snapshots=[]
+    for path in _backup_candidates():
+        try:
+            with open(path,encoding="utf8") as f:
+                cfg=json.load(f)
+            if not isinstance(cfg,dict):
+                continue
+            identities={}
+            duplicates=set()
+            for ob in cfg.get("outbounds",[]):
+                if not isinstance(ob,dict) or is_direct_node(ob) or not ob.get("name"):
+                    continue
+                name=ob["name"]
+                if name in identities:
+                    duplicates.add(name)
+                identities[name]=_health_id(ob)
+            for name in duplicates:
+                identities.pop(name,None)
+            snapshots.append((os.path.getmtime(path),identities))
+        except (OSError,ValueError,TypeError):
+            continue
+    imported=_legacy_health_candidates(NOTIFICATIONS,NODE_STATS,C.get("outbounds",[]),time.time(),snapshots)
+    # Any existing record (including the empty tombstone from a live success)
+    # takes precedence over name-only historical evidence.
+    added=0
+    for ident,row in imported.items():
+        if ident not in store:
+            store[ident]=row
+            added+=1
+    store["_legacy_v1"]={"at":time.time(),"imported":added}
+    try:
+        _health_save()
+    except OSError as e:
+        # Keep source files untouched and retry on next process startup.
+        print(f"[health] legacy migration not persisted: {e}",flush=True)
+    print(f"[health] historical candidates imported: {added}",flush=True)
+
+
+def _health_live_id(ob):
+    # Config PUT swaps objects; rev also guards in-place configuration updates.
+    name=ob.get("name")
+    cached=_HEALTH_ID_CACHE.get(name)
+    if cached and cached[0] is ob and cached[1]==CONFIG_REV:
+        return cached[2]
+    ident=_health_id(ob)
+    _HEALTH_ID_CACHE[name]=(ob,CONFIG_REV,ident)
+    return ident
+def node_invalid(ob):
+    return bool(ob and not is_direct_node(ob) and _health_store().get(_health_live_id(ob),{}).get("disabled_at"))
+def _health_observe(ob,ok):
+    if not ob or is_direct_node(ob):
+        return
+    current = find_outbound(ob.get("name"))
+    if current is None or (current is not ob and _health_id(current)!=_health_id(ob)):
+        return
+    ident = _health_live_id(ob)
+    rec = _health_store().get(ident)
+    if ok and not (rec and rec.get("failed_at")):
+        return
+    rec = _health_store().setdefault(ident,{})
+    if rec.get("disabled_at"):
+        return
+    if ok:
+        rec.pop("failed_at",None)
+    else:
+        now=time.time()
+        if now-float(rec.get("failed_at",0))<1:
+            return
+        rec["failed_at"]=now
+        rec["source"]="live"
+    try:
+        _health_save()
+    except OSError as e:
+        print(f"[health] write failed: {e}",flush=True)
+def _health_list(now=None):
+    now=time.time() if now is None else now
+    candidates,invalid=[],[]
+    for ob in C.get("outbounds",[]):
+        if is_direct_node(ob):
+            continue
+        ident=_health_id(ob)
+        rec=_health_store().get(ident,{})
+        item=dict(name=ob["name"],id=ident,failed_at=rec.get("failed_at",0),
+                  source=rec.get("source","live"))
+        if rec.get("disabled_at"):
+            invalid.append(dict(item,disabled_at=rec["disabled_at"]))
+        elif item["failed_at"] and item["failed_at"]>=now-7*86400:
+            candidates.append(item)
+    return dict(candidates=sorted(candidates,key=lambda x:-x["failed_at"]),invalid=invalid,task=_HEALTH_PROGRESS)
+def _health_error_results(lines, kind, message):
+    return dict(error_kind=kind, error=message, results=[
+        dict(target=line, ok=False, confirmed_failure=False, attempted=False) for line in lines])
+
+
+def _private_health_config(ob, port, user, pw):
+    if ob["type"] == "singbox":
+        outbound = parse_node_config(ob.get("config"))
+        # Only the selected outbound may serve CONNECT. Composite routes cannot
+        # prove which candidate was tested. Never import a direct fallback.
+        if (outbound.get("type") in ("direct","block","selector","urltest","dns","group")
+                or outbound.get("detour") or not outbound.get("server")):
+            raise ValueError("not a dedicated outbound")
+        if HOST_ALIAS:
+            outbound["server"] = resolve_host(outbound["server"])
+        cfg = build_singbox_config(outbound, port)
+        cfg["log"] = {"level":"info","timestamp":False}
+        cfg["inbounds"][0].update(tag="health-in",users=[dict(username=user,password=pw)])
+        cfg["outbounds"] = [outbound]
+        return cfg
+    cfg = json.loads(build_hysteria_config(ob, port))
+    cfg["lazy_start"] = True
+    cfg["socks5"].update(user=user, password=pw)
+    return cfg
+
+
+async def _health_target(ob, line, target, session):
+    t0 = time.monotonic()
+    row = dict(target=line, ok=False, attempted=False, confirmed_failure=False)
+    async def run():
+        w = None
+        try:
+            row["attempted"] = True
+            if session:
+                r, w = await session.connect(target)
+            else:
+                # Only validated native HTTP/SOCKS proxies reach this branch.
+                r, w = await asyncio.open_connection(resolve_host(ob["server"]),int(ob["port"]))
+                handshake = socks5_handshake if ob["type"] == "socks5" else http_connect_handshake
+                await handshake(r,w,target["host"],target["port"],ob.get("username",""),ob.get("password",""))
+            if target.get("scheme"):
+                # GET, not HEAD (some working sites refuse HEAD). Only read the
+                # status line; do not download the response body or follow redirects.
+                code = await _http_status_probe(r, w, target, method="GET", verify=True)
+                row["http_status"] = code
+                if not 200 <= code < 400:
+                    row.update(error=f"目标返回 HTTP {code}", confirmed_failure=True)
+                    return
+            row["ok"] = True
+        finally:
+            if w:
+                w.close()
+    try:
+        await asyncio.wait_for(run(), 14)
+    except ProbeSetupError as exc:
+        row.update(attempted=False,error_kind=exc.kind,error=str(exc))
+    except (asyncio.TimeoutError, TimeoutError):
+        row.update(error="经该节点访问目标超时",confirmed_failure=True)
+    except ssl.SSLError:
+        row.update(error="目标 TLS 握手或证书验证失败",confirmed_failure=True)
+    except Exception as exc:
+        confirmed = confirmed_network_error(exc)
+        if isinstance(exc, TargetRefused):
+            msg = str(exc)
+        elif isinstance(exc, asyncio.IncompleteReadError):
+            msg = "代理或目标在响应前断开"
+        elif isinstance(exc, ConnectionError):
+            msg = "代理或目标连接被拒绝或断开"
+        else:
+            msg = "经该节点访问目标失败" if confirmed else "本地检测发生异常"
+        row.update(error=msg,confirmed_failure=confirmed)
+        if not confirmed:
+            row["error_kind"] = "unknown"
+    if session and not session.alive():
+        row.update(ok=False, confirmed_failure=False, error_kind="tester_error", error="本地检测客户端提前退出")
+    row["latency_ms"] = round((time.monotonic() - t0) * 1000)
+    return row
+
+
+_HEALTH_SITE_CONCURRENCY = 8
+
+
+async def _health_probe(ob, lines):
+    targets = [parse_target(line) for line in lines]
+    if not lines or len(lines) > MAX_TEST_TARGETS or not all(targets):
+        return _health_error_results(lines, "config_error", "检测目标格式或数量不合法")
+    kind = ob.get("type")
+    if kind not in ("singbox", "hysteria", "http", "socks5"):
+        return _health_error_results(lines, "config_error", "该类型不能作为独立待检代理")
+    if kind in ("http", "socks5"):
+        try:
+            if not ob.get("server") or not 1 <= int(ob["port"]) <= 65535:
+                raise ValueError()
+        except (ValueError, KeyError, TypeError):
+            return _health_error_results(lines,"config_error","节点地址或端口不合法")
+
+    async def probe(session):
+        sem = asyncio.Semaphore(_HEALTH_SITE_CONCURRENCY)
+        async def one(line,target):
+            async with sem:
+                return await _health_target(ob,line,target,session)
+        results = await asyncio.gather(*(one(line,t) for line,t in zip(lines,targets)))
+        resp = dict(results=results)
+        if session:
+            resp["tester"] = dict(ready=True, start_attempts=session.attempt)
+        problem = next((r for r in results if r.get("error_kind")),None)
+        if problem:
+            resp.update(error_kind=problem["error_kind"],error=problem["error"])
+        return resp
+
+    if kind in ("http","socks5"):
+        return await probe(None)
+    def config(port,user,pw):
+        try:
+            return _private_health_config(ob,port,user,pw)
+        except Exception as exc:
+            raise ProbeSetupError("config_error","节点配置无法生成独立检测客户端") from exc
+    try:
+        async with private_client(kind,config,SB_BIN if kind=="singbox" else HY_BIN,popen_kwargs) as session:
+            return await probe(session)
+    except ProbeSetupError as exc:
+        return _health_error_results(lines,exc.kind,str(exc))
+    except OSError:
+        return _health_error_results(lines,"tester_error","无法创建本次检测的本地客户端或临时文件")
+
+
+async def _health_run(ids):
+    try:
+        for ident in ids:
+            ob=next((o for o in C.get("outbounds",[]) if _health_id(o)==ident),None)
+            name=ob.get("name") if ob else ""
+            row=dict(name=name,id=ident,status="unknown",results=[],attempted_count=0)
+            if ob and not node_invalid(ob):
+                if name==C.get("final_outbound"):
+                    row["status"]="protected"
+                else:
+                    try:
+                        lines=test_target_lines(C.get("test_target") or os.environ.get("TEST_TARGET") or DEFAULT_TEST_TARGET) or [DEFAULT_TEST_TARGET]
+                        response=await _health_probe(ob,lines)
+                        row.update(response)
+                        results=row["results"]
+                        row["attempted_count"]=sum(r.get("attempted") is True for r in results)
+                        if find_outbound(name) is not ob or _health_id(ob)!=ident:
+                            row.update(error_kind="config_changed",error="检测期间节点配置已变化")
+                        elif any(r.get("attempted") and r.get("ok") is True for r in results):
+                            row["status"]="healthy"
+                            _observe_failover(ob,True)
+                        elif (not row.get("error_kind") and [r.get("target") for r in results]==lines and
+                              all(r.get("attempted") is True and r.get("confirmed_failure") is True for r in results)):
+                            if not await direct_internet_ok(max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE):
+                                row.update(error_kind="local_network",error="本机联网对照也失败，未判定节点失效")
+                            elif (name!=C.get("final_outbound") and find_outbound(name) is ob and
+                                  _health_id(ob)==ident and _health_store().get(ident,{}).get("failed_at")):
+                                old=dict(_health_store()[ident])
+                                _health_store()[ident]["disabled_at"]=time.time()
+                                try:
+                                    _health_save()
+                                except OSError:
+                                    _health_store()[ident]=old
+                                    raise
+                                row["status"]="invalid"
+                                bump_config_rev()
+                            else:
+                                row.update(error_kind="state_changed",error="检测期间节点状态已变化")
+                    except Exception:
+                        row.update(error_kind="unknown",error="未完整取得或保存检测结果")
+            _HEALTH_PROGRESS["results"].append(row)
+            _HEALTH_PROGRESS["done"]+=1
+    except asyncio.CancelledError:
+        _HEALTH_PROGRESS["cancelled"]=True
+    finally:
+        _HEALTH_PROGRESS["running"]=False
+
+async def _health_request(req):
+    global _HEALTH_TASK
+    action,ids=req.get("action"),req.get("ids",[])
+    if action=="cancel":
+        if _HEALTH_TASK and not _HEALTH_TASK.done():
+            _HEALTH_TASK.cancel()
+            await asyncio.gather(_HEALTH_TASK,return_exceptions=True)
+        _HEALTH_PROGRESS.update(running=False,cancelled=True)
+        return _health_list(),200
+    if _HEALTH_PROGRESS["running"]:
+        return {"error":"health task running"},409
+    if not isinstance(ids,list) or not all(isinstance(i,str) for i in ids):
+        return {"error":"invalid ids"},400
+    ids=list(dict.fromkeys(ids))
+    if action=="restore":
+        valid={x["id"] for x in _health_list()["invalid"]}
+        previous={}
+        for ident in set(ids)&valid:
+            previous[ident]=_health_store()[ident].pop("disabled_at")
+        try:
+            _health_save()
+        except OSError:
+            for ident,stamp in previous.items():
+                _health_store()[ident]["disabled_at"]=stamp
+            raise
+        bump_config_rev()
+    elif action=="test":
+        candidates={x["id"] for x in _health_list()["candidates"]}
+        if not ids or not set(ids)<=candidates:
+            return {"error":"stale health selection"},409
+        _HEALTH_PROGRESS.update(running=True,total=len(ids),done=0,results=[],cancelled=False)
+        _HEALTH_TASK=asyncio.create_task(_health_run(ids))
+    else:
+        return {"error":"invalid action"},400
+    return _health_list(),200
+
+
+def _fail_identity(ob):
+    return node_group(ob), node_content_fingerprint(ob)
+
+def _observe_failover(ob, ok):
+    name = ob.get("name")
+    if node_invalid(ob):
+        return
+    _health_observe(ob, ok)
+    if not name or ob.get("type", "direct") == "direct" or (ok and name not in _FAILED_OUTBOUNDS):
+        return
+    current = find_outbound(name)
+    identity = _fail_identity(ob)
+    if current is None or (current is not ob and _fail_identity(current) != identity):
+        return
+    if ok:
+        _FAILED_OUTBOUNDS.pop(name, None)
+    else:
+        _FAILED_OUTBOUNDS[name] = identity
+
+def _prune_failover_observations():
+    current = {ob.get("name"): ob for ob in C.get("outbounds", ())}
+    _HEALTH_ID_CACHE.clear()
+    for name, identity in list(_FAILED_OUTBOUNDS.items()):
+        if name not in current or _fail_identity(current[name]) != identity:
+            del _FAILED_OUTBOUNDS[name]
+
+async def _connect_candidate(ob, host, port):
+    try:
+        streams = await _connect(ob, host, port)
+    except Exception:
+        _observe_failover(ob, False)
+        raise
+    _observe_failover(ob, True)
+    return streams
+
 async def _connect(ob, host, port, timeout=15):
-    return await asyncio.wait_for(establish(ob, host, port), timeout)
+    if node_invalid(ob):
+        raise ConnectionError("disabled outbound")
+    try:
+        streams = await asyncio.wait_for(establish(ob, host, port), timeout)
+    except Exception:
+        if DIRECT_CONNECTIVITY.get("ok"):
+            _health_observe(ob, False)
+        raise
+    _observe_failover(ob, True)
+    return streams
 
 
 async def _proxy_fallback(ob, target, port, err_msg, learn_proxy=False):
@@ -3344,6 +3807,8 @@ async def _connect_custom_rule(ob, rule, target, port):
             if not await direct_internet_ok(
                     max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE):
                 return None, None, ob, "本机断网，已丢弃代理流量"
+            if auto_switch:
+                _observe_failover(ob, False)
             fail_reason = f"{type(e).__name__}: {e}"
             add_notification(
                 "warning", "custom_unavailable",
@@ -3374,7 +3839,7 @@ async def _connect_custom_rule(ob, rule, target, port):
         if await proxy_traffic_should_drop():
             return None, None, ob, "本机断网，已丢弃代理流量"
         try:
-            r, w = await _connect(cand, target, port)
+            r, w = await _connect_candidate(cand, target, port)
             saved = _save_manual_failover(rule, ob, cand)
             action = "已保存新出口" if saved else "本次连接改走"
             add_notification(
@@ -3427,7 +3892,7 @@ async def _connect_default_quota(ob, target, port, context="默认代理"):
         if await proxy_traffic_should_drop():
             return None, None, ob, "本机断网，已丢弃代理流量"
         try:
-            r, w = await _connect(cand, target, port)
+            r, w = await _connect_candidate(cand, target, port)
             if _switch_default_proxy(name, cand_name, {"host": target, "port": port}):
                 add_notification(
                     "info", "default_switch",
@@ -4181,6 +4646,10 @@ async def handle_web(reader, writer):
             # 跟着默认代理的模式下统一归一化为 PROXY 别名再校验和保存。
             normalize_rule_outbounds(new)
 
+            final = next((o for o in new.get("outbounds", []) if isinstance(o,dict) and o.get("name")==new.get("final_outbound")),None)
+            if node_invalid(final):
+                await send_json(writer,{"error":"恢复失效节点后才可设为默认出口"},409)
+                return
             err = validate_config(new)
             if err:
                 await send_json(writer, {"error": err}, 400)
@@ -4217,6 +4686,7 @@ async def handle_web(reader, writer):
                 return
 
             C = new
+            _prune_failover_observations()
             AUTO_DIRECT_VERIFIED.clear()  # 规则可能被替换，旧的 TLS 校验结果作废
             bump_config_rev()
             reconcile_hysteria()
@@ -4234,6 +4704,8 @@ async def handle_web(reader, writer):
                 "running": True,
                 "proxy_listen": C.get("proxy_listen"),
                 "web_listen": C.get("web_listen"),
+                "failover_failed_nodes": sorted(name for name in _FAILED_OUTBOUNDS if not node_invalid(find_outbound(name))),
+                "node_health_invalid": _health_list()["invalid"],
                 "connections": STATS["active"],
                 "total_connections": STATS["total"],
                 "uptime": fmt_uptime(time.time() - START_TIME),
@@ -4297,6 +4769,18 @@ async def handle_web(reader, writer):
         # ---- 出站节点流量统计（代理/直连分开，累计 + 近期均速 + 最近 2 天 1 分钟序列）----
         if route == "/api/traffic-stats" and method == "GET":
             await send_json(writer, traffic_snapshot())
+            return
+
+        if route == "/api/node-health" and method in ("GET","POST"):
+            if method=="GET":
+                await send_json(writer,_health_list())
+            else:
+                try:
+                    req=json.loads(body.decode("utf8") or "{}")
+                    result,code=await _health_request(req)
+                except Exception as e:
+                    result,code={"error":str(e)},400
+                await send_json(writer,result,code)
             return
 
         # ---- 连通性测试 ----
@@ -4741,7 +5225,7 @@ def _is_ip(host):
         return False
 
 
-async def _http_status_probe(reader, writer, target, timeout=8):
+async def _http_status_probe(reader, writer, target, timeout=8, *, method="HEAD", verify=False):
     """在已建立的隧道里做一次真实的 HTTP(S) 请求，返回状态码。
 
     仅测试 TCP 连接会产生误报：很多代理会先返回连接成功，等真正转发时才断开。
@@ -4752,7 +5236,7 @@ async def _http_status_probe(reader, writer, target, timeout=8):
     host_disp = f"[{host}]" if ":" in host else host
     host_header = host_disp if port in (80, 443) else f"{host_disp}:{port}"
     req = (
-        f"HEAD {path} HTTP/1.1\r\n"
+        f"{method} {path} HTTP/1.1\r\n"
         f"Host: {host_header}\r\n"
         "User-Agent: ProxyConsole-Test\r\n"
         "Accept: */*\r\n"
@@ -4780,12 +5264,13 @@ async def _http_status_probe(reader, writer, target, timeout=8):
 
     # 在已有的 asyncio 隧道上手工完成 TLS 握手，不校验证书（只验证链路是否真的能通）
     ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    if not verify:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
     incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
     sslobj = ctx.wrap_bio(
         incoming, outgoing, server_side=False,
-        server_hostname=None if _is_ip(host) else host,
+        server_hostname=host if verify or not _is_ip(host) else None,
     )
 
     async def flush_out():
@@ -4919,6 +5404,7 @@ async def _test_one_target(ob, target, managed):
             "port": target["port"],
             "latency_ms": int((time.time() - t0) * 1000),
             "error": describe_test_error(ob, e),
+            "confirmed_failure": isinstance(e,(ConnectionError,OSError,asyncio.TimeoutError)) and (not managed or _managed_alive(ob)),
         }
     finally:
         if w:
@@ -4964,6 +5450,8 @@ async def test_outbound(name):
         "results": results,
         "latency_ms": int((time.time() - t0) * 1000),
     }
+    if any(r.get("ok") for r in results):
+        _observe_failover(ob, True)
     # 单目标时保留旧版字段，兼容已有调用方
     if len(results) == 1:
         r0 = results[0]
@@ -5378,7 +5866,7 @@ def rank_failover_candidates(exclude=None, group=None):
     scored = []
     for index, ob in enumerate(C.get("outbounds", [])):
         name = (ob.get("name") or "").strip()
-        if not name or name == exclude or (ob.get("type") or "direct") == "direct":
+        if not name or name == exclude or (ob.get("type") or "direct") == "direct" or node_invalid(ob):
             continue
         if group is not None and node_group(ob) != group:
             continue
@@ -5444,6 +5932,8 @@ async def _quick_probe_outbound(ob, target, timeout=FAILOVER_PROBE_TIMEOUT):
 async def _pick_failover_candidate(candidates, target):
     """按历史速度顺序探测候选，返回第一个连通的节点；都失败返回 None。"""
     for ob in candidates[:FAILOVER_MAX_CANDIDATES]:
+        if node_invalid(ob):
+            continue
         cand = ob.get("name")
         st = NODE_STATS.get(cand) or {}
         speed = float(st.get("last_kbps") or 0)
@@ -5451,6 +5941,7 @@ async def _pick_failover_candidate(candidates, target):
         print(f"[failover] 测试候选 {cand}{hint}"
               f"（{target['host']}:{target['port']}）...", flush=True)
         ok, res = await _quick_probe_outbound(ob, target)
+        _observe_failover(ob, ok)
         if ok:
             return ob
         print(f"[failover] 候选 {cand} 不可用: {res.get('error', '')}", flush=True)
@@ -5473,6 +5964,8 @@ def _switch_default_proxy(failed_name, cand, target):
         print(f"[failover] 拒绝跨分组切换：{failed_name}（分组 "
               f"{node_group(failed_ob)}）→ {cand}（分组 {node_group(cand_ob)}）",
               flush=True)
+        return False
+    if node_invalid(cand_ob):
         return False
     C["final_outbound"] = cand
     bump_config_rev()
@@ -5537,6 +6030,7 @@ async def _failover_default_proxy(failed_name, host=None, port=0, reason=""):
 
             target = _failover_probe_target(host, port)
             ok, _ = await _quick_probe_outbound(old, target)
+            _observe_failover(old, ok)
             if ok:
                 FAILOVER_STATE.update({"at_mono": now, "at": time.time(), "ok": True,
                                        "from": failed_name, "to": failed_name})
@@ -5571,6 +6065,7 @@ async def _failover_default_proxy(failed_name, host=None, port=0, reason=""):
                                 (target["host"], target["port"])
                 if not same_endpoint:
                     ok, _ = await _quick_probe_outbound(old, neutral)
+                    _observe_failover(old, ok)
                     if ok:
                         FAILOVER_STATE.update({"at_mono": time.monotonic(),
                                                "at": time.time(), "ok": True,
@@ -7104,6 +7599,7 @@ async def main():
     load_node_stats()
     load_traffic_stats()
     load_notifications()
+    _migrate_legacy_health()
     wh, wp = parse_listen(C["web_listen"])
     ph, pp = parse_listen(C["proxy_listen"])
 

@@ -147,6 +147,10 @@ main{padding:clamp(22px, 1.8vw, 38px) clamp(16px, 1.6vw, 34px) 80px;max-width:va
 .pane-head h2{margin:0 0 .25em;font-size:var(--fs-lg);font-weight:600}
 .pane-head .hint{margin:0;color:var(--muted);font-size:var(--fs-sm);line-height:1.65}
 .pane-head > div:first-child{flex:1}
+#pane-nodes > .pane-head{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+#pane-nodes > .pane-head > div:first-child{min-width:0}
+#pane-nodes > .pane-head .head-actions{min-width:0;justify-content:flex-start;flex-wrap:wrap}
+#pane-nodes > .pane-head .hint{overflow-wrap:anywhere}
 
 /* ---------- 卡片 ---------- */
 .list{display:flex;flex-direction:column;gap:clamp(8px, .7vw, 14px)}
@@ -566,6 +570,126 @@ select{cursor:pointer;appearance:none;
   .notif-btn > span:not(.notif-badge){display:none}
   .notif-btn{padding:.5em .65em}
 }
+/* ---------- 节点健康检测 ---------- */
+.node-health-panel{padding:.7em 1em;border:1px solid var(--line);border-radius:.75em;background:var(--panel)}
+.node-health-panel summary{cursor:pointer;color:var(--muted);font-size:var(--fs-md);font-weight:500}
+.node-health-panel[open] summary{margin-bottom:.7em}
+.node-health-panel .hint{color:var(--muted);font-size:var(--fs-xs)}
+.node-health-invalid-list{margin:.6em 0 0;max-height:40vh;overflow:auto}
+.node-health-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:1em;padding:.75em 0;border-top:1px solid var(--line)}
+.node-health-row strong{font-size:var(--fs-md);font-weight:500;min-width:0;overflow-wrap:anywhere}
+.modal.node-health-dialog{max-width:min(1080px,100%);max-height:92vh;max-height:92dvh}
+.node-health-dialog [hidden]{display:none!important}
+.node-health-dialog .modal-head{font-size:var(--fs-lg);padding:1em 1.35em}
+.node-health-dialog .modal-body{display:flex;flex-direction:column;padding:1.12em 1.35em;min-width:0;min-height:0;overscroll-behavior:contain}
+.node-health-dialog .modal-body>*:not(.node-health-table-wrap){flex-shrink:0}
+.node-health-dialog .modal-foot{padding:.9em 1.35em;align-items:center;flex-wrap:wrap;flex-shrink:0}
+.node-health-description{margin:0 0 .85em;font-size:var(--fs-sm);line-height:1.65;color:var(--muted)}
+.node-health-description strong{font-weight:500;color:var(--text)}
+.node-health-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;border:1px solid var(--line);background:#12161d;border-radius:.68em;margin-bottom:1em}
+.node-health-stat{padding:.72em .92em;min-width:0}
+.node-health-stat+.node-health-stat{border-left:1px solid var(--line)}
+.node-health-stat span{display:block;color:var(--muted);font-size:var(--fs-xs)}
+.node-health-stat b{display:block;font-size:1.55em;line-height:1.3;font-weight:600;font-variant-numeric:tabular-nums}
+.node-health-stat.selected b{color:#9dbdff}
+.node-health-stat.invalid b{color:#ff8b96}
+.node-health-views{display:flex;gap:.2em;border-bottom:1px solid var(--line);margin-bottom:.85em}
+.node-health-views button{margin:0 0 -1px;background:none;border:0;border-bottom:2px solid transparent;padding:.58em .75em;color:var(--muted);cursor:pointer;font:inherit;font-size:var(--fs-md);white-space:nowrap}
+.node-health-views button[aria-pressed="true"]{color:var(--text);border-color:var(--accent);font-weight:500}
+.node-health-views button:hover{color:var(--text)}
+.node-health-views button:focus-visible,.node-health-dialog input[type="checkbox"]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.node-health-views .view-count{color:var(--muted);font-size:.82em;font-variant-numeric:tabular-nums;margin-left:.35em}
+.node-health-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:.65em .8em;margin-bottom:.65em;font-size:var(--fs-sm)}
+.node-health-toolbar label{display:inline-flex;align-items:center;gap:.5em;cursor:pointer}
+.node-health-dialog input[type="checkbox"]{width:1.1em;height:1.1em;min-width:1.1em;padding:0;margin:0;accent-color:var(--accent);cursor:pointer;box-shadow:none}
+.node-health-dialog input[type="checkbox"]:disabled{cursor:not-allowed}
+.node-health-search{flex:1;min-width:min(100%,12em);position:relative}
+.node-health-search svg{position:absolute;left:.8em;top:50%;transform:translateY(-50%);width:1em;height:1em;color:var(--muted);pointer-events:none}
+.node-health-search input{height:2.5em;padding:.48em .7em .48em 2.4em}
+.node-health-toolbar select{width:auto;max-width:100%;min-width:9em;padding:.48em 2.5em .48em .7em}
+.node-health-list-meta{color:var(--muted);font-size:var(--fs-xs);padding:0 0 .5em;font-variant-numeric:tabular-nums}
+.node-health-table-wrap{flex:0 1 auto;min-height:6em;max-height:min(46vh,520px);overflow:auto;overscroll-behavior:contain;min-width:0;border:1px solid var(--line);border-radius:.65em;background:#12161d;scrollbar-gutter:stable}
+.node-health-table{width:100%;border-collapse:separate;border-spacing:0;table-layout:fixed;font-size:var(--fs-sm)}
+.node-health-table th,.node-health-table td{text-align:left;padding:.7em .85em;vertical-align:middle;overflow-wrap:anywhere}
+.node-health-table th{position:sticky;top:0;z-index:1;color:var(--muted);background:#1c212a;font-weight:500;font-size:var(--fs-xs);border-bottom:1px solid #323a47}
+.node-health-table td{border-bottom:1px solid var(--line)}
+.node-health-table tr:last-child td{border-bottom:0}
+.node-health-table tbody tr:hover{background:#1a212b}
+.node-health-table tbody tr.is-picked{background:#18253a}
+.node-health-table .health-check{width:3em;text-align:center;padding:.7em .3em}
+.node-health-candidates .health-name{width:42%}
+.node-health-candidates .health-time{width:27%}
+.node-health-results .health-name{width:29%}
+.node-health-results .health-outcome{width:27%}
+.node-health-name{display:block;min-width:0;font-weight:600;line-height:1.45;overflow-wrap:anywhere}
+.node-health-sub{display:block;color:var(--muted);font-size:var(--fs-xs);margin-top:.2em;line-height:1.55;overflow-wrap:anywhere}
+.node-health-time{color:var(--text);font-size:var(--fs-xs);font-variant-numeric:tabular-nums}
+.node-health-badge{display:inline-flex;align-items:center;gap:.42em;color:var(--muted);font-size:var(--fs-xs);line-height:1.45;font-weight:500;overflow-wrap:anywhere}
+.node-health-badge::before{content:'';width:.55em;height:.55em;border-radius:50%;background:currentColor;flex-shrink:0}
+.node-health-badge.history,.node-health-badge.unknown{color:var(--orange)}
+.node-health-badge.healthy{color:var(--green)}
+.node-health-badge.invalid{color:#ff8b96}
+.node-health-badge.live{color:#a4bff9}
+.node-health-site{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:.15em .65em;line-height:1.45}
+.node-health-site+.node-health-site{margin-top:.48em;padding-top:.48em;border-top:1px dashed var(--line)}
+.node-health-site-name{min-width:0;font-size:var(--fs-xs);color:var(--text);overflow-wrap:anywhere}
+.node-health-site-value{white-space:nowrap;font-size:var(--fs-xs);color:var(--muted);font-variant-numeric:tabular-nums}
+.node-health-site-value.healthy{color:var(--green)}
+.node-health-site-value.invalid{color:#ff8b96}
+.node-health-site-value.unknown{color:var(--orange)}
+.node-health-site-error{grid-column:1/-1;color:var(--muted);font-size:var(--fs-xs);overflow-wrap:anywhere}
+.node-health-status{display:flex;flex-direction:column;gap:.4em;font-size:var(--fs-sm);margin-bottom:.8em}
+.node-health-task{border:1px solid #2b3b55;background:#151e2b;border-radius:.62em;padding:.65em .8em}
+.node-health-task-head{display:flex;align-items:baseline;justify-content:space-between;gap:.5em;color:#b5cfff;font-variant-numeric:tabular-nums}
+.node-health-task-head strong{font-weight:500}
+.node-health-task progress{display:block;width:100%;height:.45em;margin:.55em 0 .3em;appearance:none;border:0;border-radius:1em;overflow:hidden;background:#293345;accent-color:var(--accent)}
+.node-health-task progress::-webkit-progress-bar{background:#293345;border-radius:1em}
+.node-health-task progress::-webkit-progress-value{background:var(--accent);border-radius:1em}
+.node-health-task-detail{color:var(--muted);font-size:var(--fs-xs);line-height:1.45}
+.node-health-error{display:flex;align-items:center;justify-content:space-between;gap:.7em;background:#261e24;border:1px solid #59343e;border-radius:.62em;color:#ff9ba5;padding:.65em .85em;overflow-wrap:anywhere}
+.node-health-error button{flex-shrink:0}
+.node-health-empty{display:grid;place-items:center;text-align:center;min-height:9em;padding:1.4em;color:var(--muted);font-size:var(--fs-sm);line-height:1.65}
+.node-health-empty strong{display:block;font-size:var(--fs-md);font-weight:500;color:var(--text)}
+.node-health-footnote{margin-right:auto;color:var(--muted);font-size:var(--fs-xs);line-height:1.45;flex:1;min-width:12em}
+.node-health-dialog .modal-foot .btn.danger:not(:disabled){border-color:#6b3946;background:#31212a;color:#ff9ca6}
+.node-health-dialog .modal-foot .btn.danger:not(:disabled):hover{background:#42252e}
+@media (max-width:660px){
+  .modal.node-health-dialog{max-height:96vh;max-height:96dvh}
+  .node-health-dialog .modal-head,.node-health-dialog .modal-body,.node-health-dialog .modal-foot{padding:.85em}
+  .node-health-table-wrap{max-height:43vh}
+  .node-health-table,.node-health-table tbody{display:block}
+  .node-health-table thead{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip-path:inset(50%)}
+  .node-health-table tr{display:grid;grid-template-columns:1.6em minmax(0,1fr) minmax(0,1fr);gap:.3em .65em;padding:.7em .65em;border-bottom:1px solid var(--line)}
+  .node-health-table tr:last-child{border-bottom:0}
+  .node-health-table td,.node-health-table .health-check{display:block;width:auto;padding:0;border:0;min-width:0}
+  .node-health-candidates .health-check{grid-row:1/3;align-self:center}
+  .node-health-candidates .health-name{grid-column:2/4}
+  .node-health-candidates .health-time{grid-column:2}
+  .node-health-results tr{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+  .node-health-results .health-sites{grid-column:1/-1;padding-top:.45em;margin-top:.1em;border-top:1px dashed var(--line)}
+  .node-health-stat{padding:.55em .6em}
+  .node-health-stat b{font-size:1.4em}
+  .node-health-footnote{flex-basis:100%}
+  .node-health-dialog .modal-foot .btn{padding:.5em .7em}
+  .node-health-row{gap:.45em;grid-template-columns:minmax(0,1fr) auto}
+  .node-health-row strong{grid-column:1}
+  .node-health-row .hint{grid-row:2;grid-column:1}
+  .node-health-row button{grid-column:2;grid-row:1/3}
+}
+.node-health-dialog input[type="checkbox"]{color-scheme:dark}
+body:has(.node-health-dialog){overflow:hidden}
+.node-health-error-details{margin-top:.65em;padding-top:.55em;border-top:1px dashed var(--line);font-size:var(--fs-xs)}
+.node-health-error-details summary{color:#a4bff9;cursor:pointer}
+.node-health-error-group{margin-top:.55em;min-width:0}
+.node-health-error-msg{color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;user-select:text;max-height:14em;overflow:auto}
+@media(max-width:660px){
+  .node-health-candidates .health-name,.node-health-candidates .health-time,.node-health-results .health-name,.node-health-results .health-outcome{width:auto}
+  .node-health-toolbar{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.55em}
+  .node-health-search{grid-column:1/-1;grid-row:1;min-width:0}
+  .node-health-toolbar select{grid-column:2;grid-row:2;min-width:0;max-width:10em;font-size:var(--fs-sm)}
+  .node-health-toolbar [data-health-select-tools]{grid-column:1;grid-row:2}
+  .node-health-toolbar:has([data-health-select-tools][hidden]) select{grid-column:1/-1;justify-self:end;grid-row:2}
+}
 </style>
 </head>
 <body>
@@ -613,6 +737,7 @@ select{cursor:pointer;appearance:none;
       </div>
       <div class="head-actions">
         <label class="pick-all" title="全选 / 取消全选：只作用于当前筛选后的节点"><input type="checkbox" id="pickAll">全选</label>
+        <button class="btn" id="nodeHealthBtn" type="button">健康检测</button>
         <button class="btn count-btn" id="speedAllBtn" title="选择测试地址，逐个测试勾选的节点">测试延迟</button>
         <button class="btn count-btn" id="batchGroupBtn" disabled title="批量修改勾选节点所属的分组">修改分组</button>
         <button class="btn count-btn" id="videoTestBtn" title="用真实 YouTube 视频流测速：能带动多高画质、实际下载多快、首字节延迟多少">视频测速</button>
@@ -3750,15 +3875,25 @@ function nodeMatchesFilter(ob) {
   return true;
 }
 
+let failoverFailedNames = new Set();
+let nodeHealth = null;
+let nodeHealthInvalidNames = new Set();
+function nodeHealthInvalid(name) { return nodeHealthInvalidNames.has(name); }
+
 function nodeFilterOptions() {
   const countries = new Map();
   const regions = new Map();
   const groups = new Map();
   for (const ob of cfg.outbounds || []) {
+    if (nodeHealthInvalid(ob.name)) continue;
     const c = nodeLocField(ob, 'country');
     if (!countries.has(c)) countries.set(c, { value: c, count: 0, code: '' });
     const ce = countries.get(c);
     ce.count++;
+    if (!isDirectOutbound(ob)) {
+      ce.total = (ce.total || 0) + 1;
+      ce.failed = (ce.failed || 0) + Number(failoverFailedNames.has(ob.name));
+    }
     if (!ce.code && ob.country_code) ce.code = String(ob.country_code).toUpperCase();
     const r = nodeLocField(ob, 'region');
     if (!regions.has(r)) regions.set(r, { value: r, count: 0 });
@@ -3769,6 +3904,10 @@ function nodeFilterOptions() {
     }
     const ge = groups.get(gName);
     ge.count++;
+    if (!isDirectOutbound(ob)) {
+      ge.total = (ge.total || 0) + 1;
+      ge.failed = (ge.failed || 0) + Number(failoverFailedNames.has(ob.name));
+    }
     ge.group = Math.min(ge.group, nodeGroup(ob));
   }
   const sortOpts = (a, b) => {
@@ -3806,10 +3945,14 @@ function renderNodeFilter() {
       ? `<span class="fc-flag" aria-hidden="true">${flagEmoji(item.code)}</span>` : '';
     const label = kind === 'country' ? '国家 / 地区'
       : kind === 'region' ? '州 / 省 / 区域' : '分组名称';
+    const ratio = kind !== 'region' && item.value !== '本地';
+    const failed = item.failed || 0, total = item.total || 0;
+    const value = ratio ? `${failed}/${total} · ${total ? Number((100 * failed / total).toFixed(1)) + '%' : '—'}` : item.count;
+    const hint = ratio ? '；已观察失败节点 / 代理节点总数。未尝试不算失败，恢复后移除；不含直连。' : '';
     return `<button type="button" class="filter-chip${active ? ' active' : ''}"
       data-filter-kind="${kind}" data-filter-value="${esc(item.value)}"
       aria-pressed="${active ? 'true' : 'false'}"
-      title="按${label}筛选：${esc(item.value)}">${flag}${esc(item.value)}<b>${item.count}</b></button>`;
+      title="按${label}筛选：${esc(item.value)}${hint}">${flag}${esc(item.value)}<b>${value}</b></button>`;
   };
   cEl.innerHTML = opts.countries.length
     ? opts.countries.map(x => chip('country', x)).join('')
@@ -3830,8 +3973,9 @@ function renderNodeFilter() {
       ? '清空所有过滤选择（显示全部节点）'
       : '全部选择（选中全部国家 / 地区、州 / 省和分组名称标签）';
   }
-  const total = (cfg.outbounds || []).length;
-  const shown = (cfg.outbounds || []).filter(nodeMatchesFilter).length;
+  const active = (cfg.outbounds || []).filter(ob => !nodeHealthInvalid(ob.name));
+  const total = active.length;
+  const shown = active.filter(nodeMatchesFilter).length;
   const summary = $('#nodeFilterSummary');
   if (summary) summary.textContent = `显示 ${shown} / ${total} 个节点` + (anySelected ? ' · 已按标签筛选' : '');
 }
@@ -4710,7 +4854,7 @@ function testableOutbounds() {
 // 当前国家 / 地区筛选下可见的节点：顶部「全选」与测速 / 批量删除都只作用于这部分，
 // 不会把被筛选隐藏的节点也悄悄选上。
 function visibleTestableOutbounds() {
-  return testableOutbounds().filter(nodeMatchesFilter);
+  return testableOutbounds().filter(ob => !nodeHealthInvalid(ob.name) && nodeMatchesFilter(ob));
 }
 
 function pickedNames() {
@@ -5665,6 +5809,397 @@ function orderedNodeEntries() {
   });
 }
 
+let nodeHealthModal = null;
+let nodeHealthPending = null;
+let nodeHealthBusy = false;
+let nodeHealthPoll = null;
+let nodeHealthGeneration = 0;
+
+function invalidNodePanel(entries) {
+  if (!entries.length) return '';
+  const open = $('#invalidNodePanel')?.open ? ' open' : '';
+  return `<details class="node-health-panel" id="invalidNodePanel"${open}>
+    <summary>失效节点（${entries.length} 个）</summary>
+    <div class="hint">失效节点不参加代理选路。恢复标记后可重新使用；恢复并不代表已通过连通测试。</div>
+    <div class="node-health-invalid-list">${entries.map(row => `<div class="node-health-row"><strong>${esc(row.name)}</strong>
+      <span class="hint">${row.disabled_at ? '失效于 ' + esc(fmtRuleTime(row.disabled_at)) : ''}</span>
+      <button type="button" class="btn sm" data-health-restore="${esc(row.id)}">恢复</button></div>`).join('')}</div>
+  </details>`;
+}
+
+function nodeHealthMetadata(row, byName) {
+  // 只使用页面已有的非敏感元数据；不要从连接地址、密码或导入链接推断。
+  const ob = byName.get(row.name) || {};
+  return [row.protocol || ob.type, row.country || ob.country, row.region || ob.region]
+    .filter(Boolean).join(' · ');
+}
+
+function nodeHealthName(row, byName) {
+  const meta = nodeHealthMetadata(row, byName);
+  return `<strong class="node-health-name">${esc(row.name || '节点已不存在')}</strong>${meta
+    ? `<span class="node-health-sub">${esc(meta)}</span>` : ''}`;
+}
+
+function nodeHealthFiltered(rows, modal, byName) {
+  const needle = modal.query.trim().toLocaleLowerCase();
+  return rows.filter(row => {
+    if (modal.filter !== 'all') {
+      const value = modal.view === 'results'
+        ? ['healthy','invalid'].includes(row.status) ? row.status : 'unknown'
+        : ['history','live'].includes(row.source) ? row.source : 'unknown';
+      if (value !== modal.filter) return false;
+    }
+    return !needle || [row.name, nodeHealthMetadata(row, byName)].join(' ').toLocaleLowerCase().includes(needle);
+  });
+}
+
+function nodeHealthCandidate(row, modal, locked, byName) {
+  const source = ({history:['history','历史待核实','旧通知，匹配当前节点名称后纳入待核实名单'],
+    live:['live','新版实测','代理实际观测的未恢复失败']})[row.source] ||
+    ['','来源未知','未提供记录来源'];
+  const checked = modal.picked.has(row.id);
+  return `<tr${checked ? ' class="is-picked"' : ''}>
+    <td class="health-check"><input type="checkbox" data-health-id="${esc(row.id)}" aria-label="勾选 ${esc(row.name)}"
+      ${locked ? 'disabled' : ''} ${checked ? 'checked' : ''}></td>
+    <td class="health-name">${nodeHealthName(row, byName)}</td>
+    <td class="health-time"><span class="node-health-time">${row.failed_at ? esc(fmtRuleTime(row.failed_at)) : '未记录'}</span></td>
+    <td class="health-source"><span class="node-health-badge ${source[0]}" title="${source[2]}">${source[1]}</span></td>
+  </tr>`;
+}
+
+function nodeHealthResult(row, byName) {
+  const errorKind = ({
+    port_conflict:'检测器端口冲突',config_error:'检测器配置错误',tester_error:'检测器错误',
+    identity_error:'检测器归属未确认',local_network:'本机网络未确认',
+    config_changed:'节点配置已变化',state_changed:'节点状态已变化',unknown:'检测未完成'
+  })[row.error_kind];
+  const result = ({healthy:['healthy','已保留','有网站可达 · 保留'],
+    invalid:['invalid','已失效','所有测试目标实测连接失败'],
+    unknown:['unknown','未标记',errorKind || '检测不完整 · 未标记'],
+    protected:['','未标记','正在使用或受保护 · 未标记'],
+    cancelled:['','已取消','已取消 · 未标记']})[row.status] ||
+    ['unknown','未标记','结果未知 · 未标记'];
+  const results = Array.isArray(row.results) ? row.results.map((item, i) =>
+    [item?.target || item?.url || item?.label || item?.name || `测试网站 ${i+1}`, item]) : Object.entries(row.results || {});
+  // 同样的启动/连接错误可能由每个目标重复返回；每个节点只显示一次。
+  // 不从错误字符串推断失效判定，严格以后端 status、attempted 和 confirmed_failure 为准。
+  const errors = new Map();
+  const addError = (error, target) => {
+    if (!error) return;
+    const value = String(error);
+    if (!errors.has(value)) errors.set(value, []);
+    if (target) errors.get(value).push(target);
+  };
+  addError(row.error, '');
+  for (const [label,item] of results) addError(item?.error, label);
+  const collapsedErrors = [...errors.entries()].filter(([message,targets]) =>
+    message === row.error || targets.length > 1 || message.length > 95 || /[\r\n]/.test(message) ||
+    results.some(([target,item])=> targets.includes(target) && item?.attempted === false));
+  const collapsed = new Set(collapsedErrors.map(([message])=>message));
+  const errorDetails = collapsedErrors.length ? `<details class="node-health-error-details" data-health-error-id="${esc(row.id)}">
+    <summary>查看错误详情（${collapsedErrors.length} 项）</summary>
+    ${collapsedErrors.map(([message,targets])=>`<div class="node-health-error-group">${targets.length ? `<span class="node-health-sub">涉及 ${targets.length} 个测试目标</span>` : ''}
+      <div class="node-health-error-msg">${esc(message)}</div></div>`).join('')}</details>` : '';
+  return `<tr>
+    <td class="health-name">${nodeHealthName(row, byName)}</td>
+    <td class="health-outcome"><span class="node-health-badge ${result[0]}">${result[1]}</span><span class="node-health-sub">${result[2]}</span>
+      ${row.status === 'unknown' && errorKind && Number.isFinite(row.attempted_count)
+        ? `<span class="node-health-sub">实际检测 ${row.attempted_count} 个目标</span>` : ''}
+      ${row.tester?.ready === true ? `<span class="node-health-sub">检测器已就绪${Number(row.tester.start_attempts)>1 ? ` · 启动尝试 ${Number(row.tester.start_attempts)} 次` : ''}</span>` : ''}</td>
+    <td class="health-sites">${results.length ? results.map(([label, item]) => {
+      const value = typeof item === 'number' ? item : item?.ms ?? item?.latency_ms;
+      const untested = item?.attempted === false;
+      const failed = !untested && item?.ok === false;
+      const uncertain = failed && item.confirmed_failure === false;
+      const measured = value != null && Number.isFinite(Number(value)) && Number(value) >= 0;
+      const kind = untested ? '' : failed ? (uncertain ? 'unknown' : 'invalid') : measured || item?.ok === true ? 'healthy' : '';
+      const detail = untested ? '未检测' : failed ? (uncertain ? '未确认' : '连接失败') : measured ? `${Math.round(Number(value))} ms` :
+        item?.ok === true ? '可达' : '未测得延迟';
+      const error = !untested && item?.error && !collapsed.has(String(item.error)) ? item.error : '';
+      return `<div class="node-health-site"><span class="node-health-site-name">${esc(label)}</span>
+        <span class="node-health-site-value ${kind}"${item?.http_status != null ? ` title="HTTP ${esc(item.http_status)}"` : ''}>${esc(detail)}${!untested && !failed && item?.http_status != null ? ` · HTTP ${esc(item.http_status)}` : ''}</span>
+        ${error ? `<span class="node-health-site-error">${esc(error)}</span>` : ''}</div>`;
+    }).join('') : '<span class="node-health-sub">未返回逐站结果</span>'}${errorDetails}</td>
+  </tr>`;
+}
+
+function nodeHealthEmpty(title, note = '') {
+  return `<div class="node-health-empty"><div><strong>${title}</strong>${note ? `<span>${note}</span>` : ''}</div></div>`;
+}
+
+function setNodeHealthView(modal, view) {
+  if (!modal || modal.view === view) return;
+  modal.view = view;
+  modal.filter = 'all';
+  modal.query = '';
+  $('[data-health-search]', modal.mask).value = '';
+  const filter = $('[data-health-filter]', modal.mask);
+  filter.innerHTML = view === 'results'
+    ? '<option value="all">全部结果</option><option value="healthy">已保留</option><option value="invalid">已失效</option><option value="unknown">未标记</option>'
+    : '<option value="all">全部来源</option><option value="history">历史待核实</option><option value="live">新版实测</option><option value="unknown">来源未知</option>';
+  $('.node-health-table-wrap', modal.mask).scrollTop = 0;
+  renderNodeHealthModal();
+}
+
+function renderNodeHealthModal() {
+  const modal = nodeHealthModal;
+  if (!modal || !modal.mask.isConnected) return;
+  const task = nodeHealth?.task || {};
+  const results = Array.isArray(task.results) ? task.results : [];
+  const rows = Array.isArray(nodeHealth?.candidates) ? nodeHealth.candidates : [];
+  const loaded = Array.isArray(nodeHealth?.candidates);
+  const locked = nodeHealthBusy || task.running || !!modal.error || !loaded;
+  const currentIds = new Set(rows.map(row => row.id));
+  for (const id of modal.picked) if (!currentIds.has(id)) modal.picked.delete(id);
+  const byName = new Map((cfg?.outbounds || []).map(ob => [ob.name, ob]));
+  const isResults = modal.view === 'results';
+  const shown = nodeHealthFiltered(isResults ? results : rows, modal, byName);
+  const visiblePicked = shown.filter(row => modal.picked.has(row.id)).length;
+  const hiddenPicked = Math.max(0, modal.picked.size - visiblePicked);
+  const list = $('.node-health-content', modal.mask);
+  const viewport = $('.node-health-table-wrap', modal.mask);
+  const setText = (sel, value) => {
+    const el = $(sel, modal.mask);
+    if (el.textContent !== String(value)) el.textContent = String(value);
+  };
+  setText('[data-health-total]', loaded ? rows.length : '—');
+  setText('[data-health-selected]', modal.picked.size);
+  setText('[data-health-invalid]', Array.isArray(nodeHealth?.invalid) ? nodeHealth.invalid.length : '—');
+  setText('[data-health-count="candidates"]', loaded ? rows.length : '—');
+  setText('[data-health-count="results"]', results.length);
+  const views = $$('[data-health-view]', modal.mask);
+  for (const button of views) button.setAttribute('aria-pressed', String(button.dataset.healthView === modal.view));
+  $('[data-health-select-tools]', modal.mask).hidden = isResults;
+  $('[data-health-all]', modal.mask).disabled = !!locked || !shown.length;
+  $('[data-health-all]', modal.mask).checked = !!shown.length && visiblePicked === shown.length;
+  $('[data-health-all]', modal.mask).indeterminate = visiblePicked > 0 && visiblePicked < shown.length;
+  $('[data-health-clear-selection]', modal.mask).disabled = !!locked || !modal.picked.size;
+
+  const total = Math.max(0, Number(task.total) || 0);
+  const done = Math.max(0, Number(task.done) || 0);
+  const status = $('[data-health-status]', modal.mask);
+  const statusHtml = `${modal.error ? `<div class="node-health-error" role="alert"><span>${esc(modal.error)}</span>
+      <button class="btn sm" type="button" data-health-refresh>重试</button></div>` : ''}
+    ${task.running || total ? `<div class="node-health-task" role="status">
+      <div class="node-health-task-head"><strong>${task.running ? '检测中' : task.cancelled ? '已取消' : '检测结束'}</strong>
+      <span>${done} / ${total} 节点</span></div>
+      <progress max="${Math.max(1,total)}" value="${done}" aria-label="检测进度"></progress>
+      <div class="node-health-task-detail">${task.running ? '正在依次测试节点，关闭弹窗不会停止检测。' : task.cancelled ? '未检测的节点不会被标记失效。' :
+        `已保留 ${results.filter(r=>r.status==='healthy').length} · 已失效 ${results.filter(r=>r.status==='invalid').length} · 未标记 ${results.filter(r=>!['healthy','invalid'].includes(r.status)).length}`}</div>
+      </div>` : nodeHealthBusy ? '<div class="node-health-task" role="status">正在提交操作…</div>' : ''}`;
+  if (statusHtml !== modal.statusHtml) {
+    status.innerHTML = statusHtml;
+    status.hidden = !statusHtml.trim();
+    modal.statusHtml = statusHtml;
+  }
+
+  setText('[data-health-list-meta]', isResults ? `显示 ${shown.length} / ${results.length} 条结果` :
+    loaded ? `显示 ${shown.length} / ${rows.length} 个节点 · 已选 ${modal.picked.size} 个${hiddenPicked ? `（含 ${hiddenPicked} 个筛选外节点）` : ''}` : '正在读取节点名单…');
+  const html = !loaded && !isResults ? (modal.error ? nodeHealthEmpty('暂时无法读取名单','请点击重试，或等待自动刷新。') :
+      nodeHealthEmpty('正在读取失败记录…')) :
+    !shown.length ? (isResults ? nodeHealthEmpty(results.length ? '没有符合筛选条件的结果' : task.running ? '等待首个节点完成' : '暂无本轮检测结果',
+      results.length ? '调整搜索词或结果筛选。' : task.running ? '完成的节点将陆续显示在这里。' : '在待核实名单勾选节点后开始检测。') :
+      nodeHealthEmpty(rows.length ? '没有符合筛选条件的节点' : '没有符合条件的节点', rows.length ?
+        '调整搜索词或来源筛选。' : '近 7 天没有仍未恢复的失败记录。')) :
+    isResults ? `<table class="node-health-table node-health-results" role="table" aria-label="本轮检测结果">
+      <thead><tr><th class="health-name" scope="col">节点</th><th class="health-outcome" scope="col">判定</th><th scope="col">逐站结果 / 延迟</th></tr></thead>
+      <tbody>${shown.map(row=>nodeHealthResult(row,byName)).join('')}</tbody></table>` :
+      `<table class="node-health-table node-health-candidates" role="table" aria-label="待核实节点">
+      <thead><tr><th class="health-check" scope="col">选</th><th class="health-name" scope="col">节点名称</th><th class="health-time" scope="col">最近失败时间</th><th scope="col">记录来源</th></tr></thead>
+      <tbody>${shown.map(row=>nodeHealthCandidate(row,modal,locked,byName)).join('')}</tbody></table>`;
+  // 轮询或勾选不跳回顶部，也不打断正在操作的复选框。搜索和筛选控件不在重绘范围内。
+  if (html !== modal.html) {
+    const id = document.activeElement?.dataset?.healthId;
+    const scrollTop = viewport.scrollTop;
+    const expandedErrors = new Set($$("[data-health-error-id][open]", list).map(el => el.dataset.healthErrorId));
+    list.innerHTML = html;
+    modal.html = html;
+    for (const el of $$("[data-health-error-id]", list)) if (expandedErrors.has(el.dataset.healthErrorId)) el.open = true;
+    if (id) $$('[data-health-id]', list).find(el => el.dataset.healthId === id)?.focus({preventScroll:true});
+    viewport.scrollTop = scrollTop;
+  }
+  const run = $('[data-health-run]', modal.mask);
+  run.disabled = !!locked || !modal.picked.size || isResults;
+  run.hidden = !!task.running || isResults;
+  run.textContent = modal.picked.size ? `测试并失效（${modal.picked.size}）` : '测试并失效';
+  const cancel = $('[data-health-cancel]', modal.mask);
+  cancel.hidden = !task.running;
+  cancel.disabled = nodeHealthBusy;
+  setText('[data-health-footnote]', task.running ? '检测仍在后台进行。' :
+    '仅在所有配置测试网站均明确失败时，才将节点标为失效。');
+}
+
+function applyNodeHealthInvalid(rows) {
+  if (!Array.isArray(rows) || JSON.stringify(nodeHealth?.invalid) === JSON.stringify(rows)) return;
+  nodeHealth = { ...(nodeHealth || {}), invalid:rows };
+  nodeHealthInvalidNames = new Set(rows.map(row => row.name));
+  if (cfg) {
+    renderNodes();
+    const menu = $('#finalSel');
+    if (menu) menu.querySelectorAll('option').forEach(option => {
+      option.disabled = nodeHealthInvalid(option.value);
+    });
+  }
+}
+
+function scheduleNodeHealthPoll() {
+  clearTimeout(nodeHealthPoll);
+  nodeHealthPoll = null;
+  if (nodeHealth?.task?.running || nodeHealthModal?.mask.isConnected) {
+    nodeHealthPoll = setTimeout(refreshNodeHealth, nodeHealth?.task?.running ? 1500 : 5000);
+  }
+}
+
+async function refreshNodeHealth() {
+  if (nodeHealthPending) return nodeHealthPending;
+  const generation = nodeHealthGeneration;
+  const job = (async () => {
+    try {
+      const data = await api('/api/node-health');
+      if (generation !== nodeHealthGeneration) return;
+      if (!Array.isArray(data?.candidates) || !Array.isArray(data?.invalid)) throw new Error('后端未返回节点状态');
+      applyNodeHealthInvalid(data.invalid);
+      nodeHealth = data;
+      if (nodeHealthModal) nodeHealthModal.error = '';
+    } catch (e) {
+      if (generation === nodeHealthGeneration && nodeHealthModal) {
+        nodeHealthModal.error = `无法读取健康检测状态：${e.message}`;
+      }
+    } finally {
+      renderNodeHealthModal();
+      scheduleNodeHealthPoll();
+    }
+  })();
+  nodeHealthPending = job;
+  try { await job; } finally { if (nodeHealthPending === job) nodeHealthPending = null; }
+}
+
+async function changeNodeHealth(action, ids = []) {
+  if (nodeHealthBusy || (action !== 'cancel' && !ids.length)) return;
+  if (action !== 'cancel' && nodeHealth?.task?.running) return;
+  if (action !== 'cancel' && (dirty || saving)) {
+    toast('请等待当前配置保存完成后再操作。', 'error');
+    return;
+  }
+  nodeHealthBusy = true;
+  renderNodeHealthModal();
+  try {
+    ++nodeHealthGeneration;
+    if (nodeHealthPending) await nodeHealthPending;
+    await api('/api/node-health', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action, ids})});
+    await refreshNodeHealth();
+    if (action === 'test' && nodeHealthModal && !nodeHealthModal.error) setNodeHealthView(nodeHealthModal, 'results');
+    if (action === 'restore' && !ids.some(id => nodeHealth?.invalid?.some(row => row.id === id))) {
+      toast('已恢复节点', 'ok');
+    }
+  } catch (e) {
+    toast(`健康检测操作失败：${e.message}`, 'error');
+    await refreshNodeHealth();
+  } finally {
+    nodeHealthBusy = false;
+    renderNodeHealthModal();
+  }
+}
+
+function openNodeHealth() {
+  if (nodeHealthModal) return;
+  const trigger = $("#nodeHealthBtn");
+  const shell = openModalShell('健康检测',
+    `<p class="node-health-description" id="nodeHealthDescription">最近 <strong>7 天有代理失败</strong>，且最近一次失败后没有成功记录的节点。
+      历史待核实源自旧通知，需重新检测确认；不会因历史记录自动失效。</p>
+      <div class="node-health-stats" aria-label="节点健康概览">
+        <div class="node-health-stat"><span>待核实</span><b data-health-total>—</b></div>
+        <div class="node-health-stat selected"><span>已勾选</span><b data-health-selected>0</b></div>
+        <div class="node-health-stat invalid"><span>已失效（全部）</span><b data-health-invalid>—</b></div>
+      </div>
+      <div class="node-health-views" role="group" aria-label="名单视图">
+        <button type="button" data-health-view="candidates" aria-pressed="true">待核实名单<span class="view-count" data-health-count="candidates">—</span></button>
+        <button type="button" data-health-view="results" aria-pressed="false">本轮检测结果<span class="view-count" data-health-count="results">0</span></button>
+      </div>
+      <div class="node-health-status" data-health-status hidden></div>
+      <div class="node-health-toolbar">
+        <div data-health-select-tools style="display:flex;align-items:center;gap:.65em">
+          <label title="全选当前筛选结果"><input type="checkbox" data-health-all disabled>全选</label>
+          <button class="btn ghost sm" type="button" data-health-clear-selection disabled>清空勾选</button>
+        </div>
+        <div class="node-health-search"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M16 16l5 5"/></svg>
+          <input type="search" aria-label="搜索节点" placeholder="搜索节点名称 / 地区 / 协议" data-health-search autocomplete="off"></div>
+        <select data-health-filter aria-label="筛选记录"><option value="all">全部来源</option><option value="history">历史待核实</option>
+          <option value="live">新版实测</option><option value="unknown">来源未知</option></select>
+      </div>
+      <div class="node-health-list-meta" data-health-list-meta></div>
+      <div class="node-health-table-wrap" role="region" aria-label="健康检测列表" tabindex="0"><div class="node-health-content"></div></div>`,
+    `<div class="node-health-footnote" data-health-footnote></div>
+     <button class="btn" type="button" data-close>关闭</button>
+     <button class="btn danger" type="button" data-health-cancel hidden>停止检测</button>
+     <button class="btn danger" type="button" data-health-run disabled>测试并失效</button>`,
+    true, () => { nodeHealthModal = null; scheduleNodeHealthPoll(); queueMicrotask(() => trigger?.focus()); });
+  const dialog = $('.modal', shell.mask);
+  dialog.classList.add('node-health-dialog');
+  dialog.setAttribute('role', 'dialog');
+  dialog.setAttribute('aria-label', '健康检测');
+  dialog.setAttribute('aria-describedby', 'nodeHealthDescription');
+  dialog.setAttribute('aria-modal', 'true');
+  nodeHealthModal = {mask:shell.mask, picked:new Set(), error:'', html:'', statusHtml:'', view:'candidates', query:'', filter:'all'};
+  if (nodeHealth?.task?.running) setNodeHealthView(nodeHealthModal, 'results');
+  $('[data-health-search]', shell.mask).focus();
+  dialog.addEventListener('keydown', e => {
+    if (e.key !== 'Tab') return;
+    const focusable = $$('button:not(:disabled),input:not(:disabled),select:not(:disabled),[tabindex="0"]', dialog)
+      .filter(el => !el.closest('[hidden]') && el.getClientRects().length);
+    if (!focusable.length) return;
+    const first = focusable[0], last = focusable[focusable.length-1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  });
+  shell.mask.addEventListener('change', e => {
+    const modal = nodeHealthModal;
+    if (!modal || e.currentTarget !== modal.mask) return;
+    if (e.target.hasAttribute('data-health-filter')) {
+      modal.filter = e.target.value;
+      $('.node-health-table-wrap', modal.mask).scrollTop = 0;
+      renderNodeHealthModal();
+      return;
+    }
+    if (nodeHealthBusy || nodeHealth?.task?.running || modal.error) return;
+    if (e.target.hasAttribute('data-health-all')) {
+      const byName = new Map((cfg?.outbounds || []).map(ob => [ob.name, ob]));
+      for (const row of nodeHealthFiltered(nodeHealth?.candidates || [], modal, byName)) {
+        if (e.target.checked) modal.picked.add(row.id);
+        else modal.picked.delete(row.id);
+      }
+    } else if (e.target.dataset.healthId) {
+      if (e.target.checked) modal.picked.add(e.target.dataset.healthId);
+      else modal.picked.delete(e.target.dataset.healthId);
+    } else return;
+    renderNodeHealthModal();
+  });
+  $('[data-health-search]', shell.mask).addEventListener('input', e => {
+    if (!nodeHealthModal) return;
+    nodeHealthModal.query = e.target.value;
+    $('.node-health-table-wrap', shell.mask).scrollTop = 0;
+    renderNodeHealthModal();
+  });
+  shell.mask.addEventListener('click', e => {
+    if (!nodeHealthModal) return;
+    const view = e.target.closest('[data-health-view]');
+    if (view) setNodeHealthView(nodeHealthModal, view.dataset.healthView);
+    else if (e.target.closest('[data-health-clear-selection]')) {
+      if (!nodeHealthBusy && !nodeHealth?.task?.running && !nodeHealthModal.error) {
+        nodeHealthModal.picked.clear(); renderNodeHealthModal();
+      }
+    } else if (e.target.closest('[data-health-refresh]')) refreshNodeHealth();
+  });
+  $('[data-health-run]', shell.mask).addEventListener('click', () => {
+    const picked = nodeHealthModal?.picked;
+    if (picked?.size) changeNodeHealth('test', [...picked]);
+  });
+  $('[data-health-cancel]', shell.mask).addEventListener('click', () => changeNodeHealth('cancel'));
+  renderNodeHealthModal();
+  refreshNodeHealth();
+}
+
 function renderNodes() {
   renderSpeedSummary();
   const list = $('#nodeList');
@@ -5677,10 +6212,12 @@ function renderNodes() {
   }
 
   // 只调整展示顺序，data-i 仍指向配置里的原始下标
-  const ordered = orderedNodeEntries().filter(({ ob }) => nodeMatchesFilter(ob));
+  const invalidNames = new Set(items.filter(ob => !isDirectOutbound(ob)).map(ob => ob.name));
+  const invalidPanel = invalidNodePanel((nodeHealth?.invalid || []).filter(row => invalidNames.has(row.name)));
+  const ordered = orderedNodeEntries().filter(({ ob }) => !nodeHealthInvalid(ob.name) && nodeMatchesFilter(ob));
   if (!ordered.length) {
     list.innerHTML = `<div class="empty">当前筛选条件下没有节点。
-      <button class="btn sm" data-clear-node-filter style="margin-left:.6em">清空筛选</button></div>`;
+      <button class="btn sm" data-clear-node-filter style="margin-left:.6em">清空筛选</button></div>` + invalidPanel;
     updatePickAll();
     updateBatchDeleteButton();
     updateBatchGroupButton();
@@ -5750,7 +6287,7 @@ function renderNodes() {
           ${isDirect ? '' : '<button class="btn sm act-qr" data-act="share" title="生成分享二维码，供 Shadowrocket 等客户端扫码导入；点击卡片任意空白处也能打开">二维码</button>'}
         </div>
       </div>`;
-  }).join('');
+  }).join('') + invalidPanel;
   updatePickAll();
   updateBatchDeleteButton();
   updateBatchGroupButton();
@@ -5789,6 +6326,8 @@ $('#nodeFilter').addEventListener('click', e => {
 
 $('#nodeList').addEventListener('click', e => {
   if (e.target.closest('[data-clear-node-filter]')) clearNodeFilter();
+  const restore = e.target.closest('[data-health-restore]');
+  if (restore) changeNodeHealth('restore', [restore.dataset.healthRestore]);
 });
 
 $('#nodeList').addEventListener('change', e => {
@@ -6675,7 +7214,7 @@ async function handleConfigImportFile(file) {
 
 function renderSettings() {
   const outOpts = (cfg.outbounds || [])
-    .map(o => `<option value="${esc(o.name)}" ${o.name === cfg.final_outbound ? 'selected' : ''}>${esc(o.name)}</option>`)
+    .map(o => `<option value="${esc(o.name)}" ${nodeHealthInvalid(o.name) ? 'disabled' : ''} ${o.name === cfg.final_outbound ? 'selected' : ''}>${esc(o.name)}</option>`)
     .join('');
   const shareToken = cfg.rule_share_token || '';
   const shareUrl = shareToken
@@ -7636,7 +8175,18 @@ async function pollStatus() {
   if (saving) return;
   const job = (async () => {
     try {
+      const generation = nodeHealthGeneration;
       const s = await api('/api/status');
+      if (generation === nodeHealthGeneration && !nodeHealthBusy && !nodeHealth?.task?.running && !nodeHealthModal?.mask.isConnected) {
+        applyNodeHealthInvalid(s.node_health_invalid);
+      }
+      if (Array.isArray(s.failover_failed_nodes)) {
+        const next = new Set(s.failover_failed_nodes);
+        if (next.size !== failoverFailedNames.size || [...next].some(n => !failoverFailedNames.has(n))) {
+          failoverFailedNames = next;
+          if (cfg) renderNodeFilter();
+        }
+      }
       $('#meta').innerHTML = `
         <span class="pill ${s.running ? '' : 'off'}"><i></i>${s.running ? '运行中' : '已停止'}</span>
         <span>入站 <b>${esc(s.proxy_listen)}</b></span>
@@ -7697,6 +8247,7 @@ async function init() {
   syncApiAuth(savedAuth);
   renderAll();
   if (location.hash === '#settings') $('.tab[data-tab="settings"]').click();
+  refreshNodeHealth();
   syncSpeedHistory();
   loadTrafficStats();
   loadNotifications(false);
@@ -7707,6 +8258,7 @@ async function init() {
   setInterval(() => { if (notifOpen) updateNotifAgo(); }, 30000);
 }
 
+$('#nodeHealthBtn').addEventListener('click', openNodeHealth);
 $('#addNodeBtn').addEventListener('click', () => nodeModal(-1));
 $('#exportNodesBtn').addEventListener('click', openExportModal);
 $('#importNodesBtn').addEventListener('click', openImportModal);
