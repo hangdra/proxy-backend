@@ -191,6 +191,18 @@ main{padding:clamp(22px, 1.8vw, 38px) clamp(16px, 1.6vw, 34px) 80px;max-width:va
 .node-actions .act-del{margin-left:clamp(10px, 1.1vw, 20px);margin-right:clamp(10px, 1.1vw, 20px)}
 .pick{display:flex;align-items:center;flex-shrink:0;cursor:pointer}
 .pick input{width:1.1em;height:1.1em;accent-color:var(--accent);cursor:pointer}
+/* 手动规则拖动组仅在本列表强调，不改变其实际布局。 */
+#ruleList > .card{cursor:grab}
+#ruleList > .card input,#ruleList > .card label,#ruleList > .card button:not(.rule-drag-handle),#ruleList > .card a{cursor:pointer}
+#ruleList .rule-drag-handle{cursor:grab;touch-action:none;user-select:none;min-width:3em}
+#ruleList.rule-pointer-dragging,#ruleList.rule-pointer-dragging *{cursor:grabbing!important;user-select:none!important;-webkit-user-select:none!important}
+#ruleList .rule-drag-handle:active{cursor:grabbing}
+#ruleList .rule-drag-handle:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#ruleList .rule-picked{border-color:#365779}
+#ruleList .rule-drag-moving{opacity:.44}
+#ruleList .rule-drop-before{box-shadow:0 -3px 0 var(--accent)}
+#ruleList .rule-drop-after{box-shadow:0 3px 0 var(--accent)}
+.rule-drag-ghost{z-index:10001;position:fixed;left:-10000px;top:0;padding:10px 14px;border:1px solid var(--accent);background:var(--panel);border-radius:8px;color:var(--text);white-space:nowrap;pointer-events:none}
 .pick-all{display:flex;align-items:center;gap:.5em;color:var(--muted);font-size:var(--fs-sm);cursor:pointer;user-select:none}
 .pick-all input{width:1.05em;height:1.05em;accent-color:var(--accent);cursor:pointer}
 .dot{width:.6em;height:.6em;border-radius:50%;background:var(--green);flex-shrink:0}
@@ -206,6 +218,11 @@ main{padding:clamp(22px, 1.8vw, 38px) clamp(16px, 1.6vw, 34px) 80px;max-width:va
 .tag.custom{background:#2a2f3d;color:#9fb4d8}
 .tag.group{background:#1f2a22;color:#9fd0a8}
 .tag.idx{background:transparent;border:1px solid #2b3340;color:var(--muted);min-width:2.1em;text-align:center}
+.rule-traffic{display:flex;gap:.4em 1.25em;flex-wrap:wrap;margin-top:.45em;font-size:var(--fs-sm);font-variant-numeric:tabular-nums}
+.rule-traffic-period{display:inline-flex;align-items:baseline;flex-wrap:wrap;gap:.3em .65em;color:var(--muted);max-width:100%;white-space:nowrap}
+.rule-traffic-rx,.rule-traffic-tx{display:inline-flex;gap:.25em;min-width:0}
+.rule-traffic-rx b,.rule-traffic-tx b{font-weight:600;color:var(--text)}
+@media(max-width:600px){.rule-traffic{flex-direction:column;gap:.28em}.rule-traffic-period{font-size:.94em}}
 .group-picks{display:flex;flex-wrap:wrap;gap:.5em;max-height:13em;overflow:auto}
 .import-group-box{padding:.75em;border:1px solid var(--line);border-radius:8px;margin:.8em 0}
 .import-group-box[hidden],.import-group-box [hidden]{display:none!important}
@@ -241,6 +258,7 @@ main{padding:clamp(22px, 1.8vw, 38px) clamp(16px, 1.6vw, 34px) 80px;max-width:va
 .filter-chip .fc-flag{font-size:1.1em;line-height:1}
 .node-filter-actions{align-items:center}
 .node-filter-actions .hint{font-size:var(--fs-xs);color:var(--muted-2)}
+#managedRuntimeSummary{font-size:var(--fs-xs);color:var(--muted-2);line-height:1.6;overflow-wrap:anywhere}
 .node-filter-empty{color:var(--muted-2);font-size:var(--fs-xs);padding:.3em 0}
 .speed-line{display:flex;align-items:center;gap:.6em;margin-top:.4em;font-size:var(--fs-sm);flex-wrap:wrap}
 .speed-line .tag{text-transform:none;letter-spacing:0;font-size:var(--fs-xs);padding:.16em .66em}
@@ -771,6 +789,7 @@ body:has(.node-health-dialog){overflow:hidden}
         <span class="hint" id="nodeFilterSummary"></span>
         <span class="hint" style="margin-left:auto">标签可多选 · 清空后显示全部节点 · 再点「全选」选中全部标签</span>
       </div>
+      <div class="hint" id="managedRuntimeSummary" hidden title="真实流量按需启动；活跃连接不会因空闲回收中断。测速使用独立临时客户端。"></div>
     </div>
     <div class="traffic-summary" id="trafficSummary" hidden>
       <div class="traffic-block proxy">
@@ -828,6 +847,7 @@ body:has(.node-health-dialog){overflow:hidden}
     <div class="pane-head">
       <div>
         <h2>分流规则</h2>
+        <p class="hint" id="ruleTrafficNotice">规则流量：仅统计本服务实际经代理转发的字节；直连、检测及未匹配无归属的流量不计。近 7 天为北京时间今日及前 6 个自然日。</p>
         <p class="hint">自上而下逐条匹配，命中第一条即生效。全部未命中时一律直连；直连成功会记为直连规则，直连失败且开启了自动学习则改走默认代理出口并记为代理规则。使用代理的规则默认跟随全局的「默认代理出口」，切换默认出口后无需逐条修改。</p>
       </div>
       <button class="btn" id="addRuleBtn">+ 新建规则</button>
@@ -851,7 +871,7 @@ body:has(.node-health-dialog){overflow:hidden}
     <div class="section-head">
       <div>
         <h3>手动分流规则</h3>
-        <p class="hint">按顺序匹配，可用上下箭头调整顺序；从自动学习升级而来的规则也会固定在这里，不再被自动修改。勾选多条规则后点右侧「更改出口」，可只统一修改这些规则的出口节点。自动学习的规则单独显示在下方。</p>
+        <p class="hint">按顺序匹配，可拖动 ↕ 或用上下箭头调整顺序。勾选多条后拖动任一选中规则，按最上方选中规则整体移动，组内原顺序不变。点「更改出口」可只统一修改勾选规则。从自动学习升级而来的规则也会固定在这里，不再被自动修改。自动学习的规则单独显示在下方。</p>
       </div>
       <div class="section-actions">
         <span class="hint" id="manualRulePickHint"></span>
@@ -3641,6 +3661,7 @@ async function flushSave(manual = false) {
 $$('.tab').forEach(t => t.addEventListener('click', () => {
   $$('.tab').forEach(x => x.classList.toggle('active', x === t));
   $$('.pane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + t.dataset.tab));
+  if (t.dataset.tab === 'rules') loadRuleTraffic();
 }));
 
 /* ============================================================
@@ -5036,6 +5057,57 @@ function fmtBytes(n) {
   if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
   if (n >= 1024) return Math.round(n / 1024) + ' KB';
   return n + ' B';
+}
+
+let ruleTrafficRows = null, ruleTrafficLoading = false;
+const RULE_TRAFFIC_FIELDS = ['rx','tx','rx7','tx7'];
+
+function ruleTrafficBytes(n) {
+  const v = Number(n);
+  if (n == null || !Number.isFinite(v) || v < 0) return '—';
+  const units = ['B','KiB','MiB','GiB','TiB'];
+  let i=0, x=v;
+  while (x>=1024 && i<units.length-1) {x/=1024;i++;}
+  return (i ? x.toFixed(x>=100?0:2) : String(v))+' '+units[i];
+}
+function ruleTrafficValues(id) {
+  return ruleTrafficRows?.get(String(id));
+}
+function ruleTrafficHtml(rule) {
+  const id = String(rule.id || '');
+  const row = ruleTrafficValues(id);
+  const val = f => '<b data-rule-byte="'+f+'">'+esc(ruleTrafficBytes(row?.[f]))+'</b>';
+  return `<div class="rule-traffic" data-rule-traffic-id="${esc(id)}" aria-label="实际代理流量">
+    <span class="rule-traffic-period">历史累计 <span class="rule-traffic-rx">↓ ${val('rx')}</span><span class="rule-traffic-tx">↑ ${val('tx')}</span></span>
+    <span class="rule-traffic-period">近 7 天 <span class="rule-traffic-rx">↓ ${val('rx7')}</span><span class="rule-traffic-tx">↑ ${val('tx7')}</span></span>
+  </div>`;
+}
+async function loadRuleTraffic() {
+  if (!document.querySelector('#pane-rules.active') || ruleTrafficLoading) return;
+  ruleTrafficLoading = true;
+  const notice = $('#ruleTrafficNotice');
+  const base = '仅统计本服务实际代理转发，直连不计；近 7 天为北京时间今日及前 6 个自然日。↓ 下载 / ↑ 上传。';
+  try {
+    const r = await api('/api/rule-traffic');
+    if (!r || !r.rules || r.window !== 'calendar-7days') throw new Error('统计接口未启用');
+    ruleTrafficRows = new Map(Object.entries(r.rules));
+    const since = new Date(r.started_at*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
+    notice.textContent = base + ' 累计自 '+since+' 起（旧流量不回填）。' +
+      (r.persist_ok ? '' : ' ⚠ '+(r.error||'尚未持久化'));
+  } catch {
+    notice.textContent = base + (ruleTrafficRows ? ' 统计刷新失败，保留上一份数据。' : ' 暂无统计数据，等待后台支持。');
+  } finally {
+    // Only update amount text, never replace cards or change selections/order.
+    for (const el of document.querySelectorAll('[data-rule-traffic-id]')) {
+      const row = ruleTrafficValues(el.dataset.ruleTrafficId);
+      for (const f of RULE_TRAFFIC_FIELDS) {
+        const cell = el.querySelector('[data-rule-byte="'+f+'"]');
+        const value = ruleTrafficBytes(row?.[f]);
+        if (cell && cell.textContent !== value) cell.textContent = value;
+      }
+    }
+    ruleTrafficLoading = false;
+  }
 }
 
 function fmtSpeed(kbps) {
@@ -6636,6 +6708,17 @@ function manualRuleEntries() {
 }
 
 const manualRuleSelection = new Set();
+let manualRuleDrag = null;
+let manualRuleOrderBusy = false;
+let manualRuleRefreshNeeded = false;
+function manualSelectedObjects() {
+  return manualRuleEntries().filter(x=>manualRuleSelection.has(ruleSelectKey(x.r,x.i))).map(x=>x.r);
+}
+function restoreManualRuleSelection(selected) {
+  manualRuleSelection.clear();
+  const objects=new Set(selected);
+  for(const x of manualRuleEntries())if(objects.has(x.r))manualRuleSelection.add(ruleSelectKey(x.r,x.i));
+}
 
 function ruleSelectKey(r, i) {
   return r && r.id ? `id:${r.id}` : `idx:${i}`;
@@ -6645,10 +6728,16 @@ function updateManualRuleSelectionUI() {
   const btn = $('#manualRuleOutboundBtn');
   if (!btn) return;
   const count = manualRuleSelection.size;
-  btn.disabled = count === 0;
+  btn.disabled = count === 0 || manualRuleOrderBusy || !!manualRuleDrag;
   btn.textContent = count ? `更改出口（${count}）` : '更改出口';
   const hint = $('#manualRulePickHint');
-  if (hint) hint.textContent = count ? `已勾选 ${count} 条` : '';
+  if (hint) hint.textContent = manualRuleOrderBusy?'正在保存顺序…':
+      manualRuleDrag?`正在拖动 ${manualRuleDrag.moving.length} 条`:
+      count ? `已勾选 ${count} 条 · 拖动任意已选卡片即可整体移动` : '按住卡片空白处或拖动按钮调整顺序';
+  for(const row of document.querySelectorAll('#ruleList > .card')){
+    const pick=row.querySelector('[data-rule-pick]');
+    row.classList.toggle('rule-picked',!!pick?.checked);
+  }
 }
 
 function isAutoGeneratedRemark(remark) {
@@ -6675,8 +6764,8 @@ function manualRuleCard(x, pos, total) {
   const r = x.r;
   const key = ruleSelectKey(r, x.i);
   return `
-    <div class="card has-pick ${r.enabled ? '' : 'off'}" data-i="${x.i}">
-      <label class="pick" title="勾选后可统一更改出口节点"><input type="checkbox" data-rule-pick="${esc(key)}" ${manualRuleSelection.has(key) ? 'checked' : ''}></label>
+    <div class="card has-pick ${r.enabled ? '' : 'off'} ${manualRuleSelection.has(key)?'rule-picked':''}" data-i="${x.i}">
+      <label class="pick" title="勾选后可整体拖动或统一更改出口"><input type="checkbox" data-rule-pick="${esc(key)}" ${manualRuleSelection.has(key) ? 'checked' : ''}></label>
       <span class="tag idx">${pos + 1}</span>
       <div class="card-body">
         <div class="card-title">
@@ -6687,8 +6776,11 @@ function manualRuleCard(x, pos, total) {
           ${r.enabled ? '' : '<span class="tag">已停用</span>'}
         </div>
         <div class="card-sub">${esc(RULE_LABEL[r.type] || r.type)} → 出口 <b>${esc(ruleOutboundText(r))}</b>${r.remark ? ' · ' + esc(r.remark) : ''}</div>
+        ${ruleTrafficHtml(r)}
       </div>
       <div class="card-actions">
+        <button class="btn sm ghost rule-drag-handle" type="button" data-rule-drag
+          aria-label="拖动规则；上下方向键移动选中组" title="拖动卡片或此按钮排序；已勾选时整体移动，也可按上下方向键">↕ 拖动</button>
         <button class="btn sm ghost" data-act="up"   ${pos === 0 ? 'disabled' : ''}>↑</button>
         <button class="btn sm ghost" data-act="down" ${pos === total - 1 ? 'disabled' : ''}>↓</button>
         <button class="btn sm" data-act="toggle">${r.enabled ? '停用' : '启用'}</button>
@@ -6792,6 +6884,7 @@ function autoRuleCard(r, i, kind) {
           ${r.enabled ? '' : '<span class="tag">已停用</span>'}
         </div>
         <div class="card-sub">出口 <b>${esc(ruleOutboundText(r))}</b>${added ? ' · ' + added : ''}${lastSucc}${lastFail}</div>
+        ${ruleTrafficHtml(r)}
       </div>
       <div class="card-actions">
         <button class="btn sm" data-act="toggle">${r.enabled ? '停用' : '启用'}</button>
@@ -6830,6 +6923,7 @@ function renderAutoRules() {
 
 let lastRuleCounts = '';
 function renderRules() {
+  if(manualRuleDrag)return; // Pointer drag owns this list until release/cancel.
   const counts = JSON.stringify([...nodeRuleCounts()]);
   if (counts !== lastRuleCounts) {
     lastRuleCounts = counts;
@@ -6851,10 +6945,266 @@ function renderRules() {
 $('#ruleList').addEventListener('change', e => {
   const cb = e.target.closest('input[data-rule-pick]');
   if (!cb) return;
+  if(manualRuleDrag||manualRuleOrderBusy){cb.checked=manualRuleSelection.has(cb.dataset.rulePick);return;}
   if (cb.checked) manualRuleSelection.add(cb.dataset.rulePick);
   else manualRuleSelection.delete(cb.dataset.rulePick);
   updateManualRuleSelectionUI();
 });
+
+// MANUAL_RULE_ORDER_BEGIN
+function manualRuleMoveOrder(slots,moving,boundary) {
+  const picked=new Set(moving),rest=slots.filter(i=>!picked.has(i));
+  const ordered=slots.filter(i=>picked.has(i));
+  boundary=Math.max(0,Math.min(rest.length,boundary));
+  return [...rest.slice(0,boundary),...ordered,...rest.slice(boundary)];
+}
+function manualRuleMoving(index,slots){
+  const r=cfg.rules[index],key=ruleSelectKey(r,index);
+  return manualRuleSelection.has(key)?slots.filter(i=>manualRuleSelection.has(ruleSelectKey(cfg.rules[i],i))):[index];
+}
+function manualRuleSnapshot(index){
+  if(dirty||saving||manualRuleOrderBusy||!cfg?._version){
+    toast('请等待当前配置保存完成，再拖动规则','error');return null;
+  }
+  const slots=manualRuleEntries().map(x=>x.i);
+  if(!slots.includes(index))return null;
+  const moving=manualRuleMoving(index,slots);
+  return {slots,moving,version:cfg._version,rules:cfg.rules.slice(),selected:manualSelectedObjects(),boundary:null,ghost:null};
+}
+function manualRuleBoundary(drag,y){
+  // renderRules cannot replace rows during a drag. Cache geometry references,
+  // not rectangles: only log2(N) live measurements after an edge scroll.
+  if(!drag.restRows){
+    const rows=new Map([...$('#ruleList').querySelectorAll('.card[data-i]')].map(row=>[Number(row.dataset.i),row]));
+    const picked=new Set(drag.moving);
+    drag.restRows=drag.slots.filter(i=>!picked.has(i)).map(i=>rows.get(i)).filter(Boolean);
+    drag.allRows=[...rows.values()];
+  }
+  let lo=0,hi=drag.restRows.length;
+  while(lo<hi){
+    const mid=(lo+hi)>>1,rect=drag.restRows[mid].getBoundingClientRect();
+    if(y<rect.top+rect.height/2)hi=mid;else lo=mid+1;
+  }
+  return lo;
+}
+function manualRuleShowBoundary(drag,pos){
+  if(drag.boundary===pos)return;
+  drag.marker?.classList.remove('rule-drop-before','rule-drop-after');
+  const rest=drag.restRows||[];
+  if(rest.length){
+    drag.marker=pos<rest.length?rest[pos]:rest[rest.length-1];
+    drag.marker.classList.add(pos<rest.length?'rule-drop-before':'rule-drop-after');
+  }
+  drag.boundary=pos;
+}
+function manualRuleClearDrag(){
+  if(!manualRuleDrag)return null;
+  const drag=manualRuleDrag;manualRuleDrag=null;drag.ghost?.remove();
+  cancelAnimationFrame(drag.scrollFrame||0);
+  $('#ruleList').classList.remove('rule-pointer-dragging');
+  if(drag.pointerId!=null&&$('#ruleList').hasPointerCapture(drag.pointerId))$('#ruleList').releasePointerCapture(drag.pointerId);
+  for(const row of $('#ruleList').querySelectorAll('.rule-drag-moving,.rule-drop-before,.rule-drop-after'))
+    row.classList.remove('rule-drag-moving','rule-drop-before','rule-drop-after');
+  updateManualRuleSelectionUI();return drag;
+}
+async function persistManualRuleOrder(drag,order){
+  if(!drag||dirty||saving||manualRuleOrderBusy||cfg._version!==drag.version||
+    cfg.rules.length!==drag.rules.length||!cfg.rules.every((r,i)=>r===drag.rules[i])){
+    toast('规则已变化，本次拖动未保存；请重新选择','error');return false;
+  }
+  if(order.every((i,pos)=>i===drag.slots[pos])){
+    if(manualRuleRefreshNeeded&&!dirty&&!saving){manualRuleRefreshNeeded=false;await refreshLearnedConfig();}
+    return true;
+  }
+  // Optimistic ordering uses identical objects and the same manual slots.
+  // Dedicated endpoint writes only this permutation; no other config field.
+  const old=drag.rules.slice(),reordered=old.slice();
+  drag.slots.forEach((slot,pos)=>{reordered[slot]=old[order[pos]];});
+  cfg.rules=reordered;restoreManualRuleSelection(drag.selected);
+  manualRuleOrderBusy=true;saving=true;renderRules();
+  setSaveState('saving','保存顺序…','正在写入手动规则顺序');
+  const rev=saveRev;
+  let success=false,conflict=false;
+  savePromise=(async()=>{
+    const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),10000);
+    try{
+      const result=await api('/api/rules/manual-order',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({_version:drag.version,order}),signal:controller.signal});
+      cfg._version=result._version;configRev=result.config_rev;success=true;
+      setSaveState('saved','已保存 '+saveTimeText(),'手动规则顺序已即时生效');
+      clearTimeout(saveHintTimer);
+      saveHintTimer=setTimeout(()=>{if(!dirty&&!saving)setSaveState('idle',SAVE_IDLE_TEXT,SAVE_IDLE_TIP);},2200);
+      toast(`已移动 ${drag.moving.length} 条手动规则`,'ok');
+    }catch(error){
+      conflict=error.status===409;
+      // The rule controls are locked during this short operation; preserve
+      // any unrelated new local edits without silently overwriting them.
+      // Restore only the existing manual objects, even if another control
+      // added/deleted/edited a rule while the request was on the wire.
+      const originals=new Set(old.filter(r=>!r.auto));
+      const remaining=new Set(cfg.rules.filter(r=>originals.has(r)&&!r.auto));
+      const desired=old.filter(r=>remaining.has(r));
+      let pos=0;
+      cfg.rules=cfg.rules.map(r=>remaining.has(r)?desired[pos++]:r);
+      restoreManualRuleSelection(drag.selected);
+      setSaveState('error','顺序未保存','排序未确认；请重新选择');
+      toast(conflict?'配置已变化，本次排序未保存，已保留原规则':'排序未确认：'+error.message,'error');
+    }finally{
+      clearTimeout(timer);
+      manualRuleOrderBusy=false;saving=false;savePromise=null;
+      if(!dirty&&(conflict||!success||manualRuleRefreshNeeded)){
+        manualRuleRefreshNeeded=false;await refreshLearnedConfig();
+      }else if(dirty&&saveRev!==rev){
+        // Another config control was used after drop. Save only against
+        // the authoritative returned version; a stale failure remains dirty.
+        if(success)scheduleAutoSave(150);
+      }
+      renderRules();
+      if(drag.keyboard){
+        const anchor=cfg.rules.indexOf(drag.rules[drag.moving[0]]);
+        if(anchor>=0)$('#ruleList').querySelector('.card[data-i="'+anchor+'"] [data-rule-drag]')?.focus({preventScroll:true});
+      }
+    }
+    return success;
+  })();
+  return savePromise;
+}
+// Pointer events are used rather than HTML5 native drag: macOS WebKit and
+// Chromium agree on pointer capture, including drags over card bodies.
+function manualPointerPaint(drag){
+  if(drag.ghost){
+    drag.ghost.style.left=Math.max(4,Math.min(innerWidth-drag.ghost.offsetWidth-4,drag.x+10))+'px';
+    drag.ghost.style.top=Math.max(4,Math.min(innerHeight-drag.ghost.offsetHeight-4,drag.y+12))+'px';
+  }
+  manualRuleShowBoundary(drag,manualRuleBoundary(drag,drag.y));
+}
+// Document scrolling is behind sticky toolbars; the real visible upper
+// limit is the lower edge of those bars, not clientY=0. Nested clipping
+// scrollports further constrain the visible rules area.
+function manualPointerScrollports(){
+  const root=document.scrollingElement,ports=[];
+  for(let el=$('#ruleList');el&&el!==document.body&&el!==document.documentElement;el=el.parentElement){
+    if(/auto|scroll|overlay/.test(getComputedStyle(el).overflowY))ports.push(el);
+  }
+  if(root)ports.push(root);
+  return ports;
+}
+function manualPointerViewport(port){
+  const root=document.scrollingElement;
+  let top=0,bottom=innerHeight,left=0,right=innerWidth;
+  for(const bar of document.querySelectorAll('.topbar,.tabs')){
+    const rect=bar.getBoundingClientRect();
+    if(rect.width&&rect.height&&rect.top<bottom&&rect.bottom>top&&getComputedStyle(bar).position==='sticky')top=Math.max(top,rect.bottom);
+  }
+  for(let el=port;el&&el!==root&&el!==document.body&&el!==document.documentElement;el=el.parentElement){
+    if(el!==port&&!/auto|scroll|overlay|hidden|clip/.test(getComputedStyle(el).overflowY))continue;
+    const r=el.getBoundingClientRect();
+    top=Math.max(top,r.top+el.clientTop);bottom=Math.min(bottom,r.top+el.clientTop+el.clientHeight);
+    left=Math.max(left,r.left+el.clientLeft);right=Math.min(right,r.left+el.clientLeft+el.clientWidth);
+  }
+  return {top,bottom,left,right};
+}
+function manualPointerAutoscroll(drag,time=performance.now()){
+  if(manualRuleDrag!==drag||!drag.started)return;
+  if(!drag.scrollports)drag.scrollports=manualPointerScrollports();
+  const dt=Math.min(40,Math.max(1,time-(drag.lastScrollTime??time-16)));
+  drag.lastScrollTime=time;
+  if(!drag.allRows)manualPointerPaint(drag);
+  const first=drag.allRows?.[0],last=drag.allRows?.at(-1);
+  const listRect=$('#ruleList').getBoundingClientRect();
+  if(first&&last&&drag.x>=listRect.left&&drag.x<=listRect.right&&drag.y>=0&&drag.y<=innerHeight){
+    for(const port of drag.scrollports){
+      const v=manualPointerViewport(port),height=v.bottom-v.top;
+      if(height<=0||drag.x<v.left||drag.x>v.right)continue;
+      const band=Math.min(110,Math.max(30,height*.2));
+      const ratio=drag.y<v.top+band?-Math.min(1,(v.top+band-drag.y)/band):
+        drag.y>v.bottom-band?Math.min(1,(drag.y-v.bottom+band)/band):0;
+      if(!ratio)continue;
+      // Stop once the first/last rule is exposed rather than scrolling into
+      // automatic-rule sections. If an inner port is exhausted, try outer.
+      const distance=ratio<0?first.getBoundingClientRect().top-v.top-10:
+        last.getBoundingClientRect().bottom-v.bottom+10;
+      const limit=ratio<0?Math.max(0,-distance):Math.max(0,distance);
+      if(limit<.5)continue;
+      const speed=280+2300*Math.abs(ratio)**2;
+      const maxScroll=Math.max(0,port.scrollHeight-port.clientHeight);
+      const before=port.scrollTop;
+      const delta=Math.sign(ratio)*Math.min(limit,speed*dt/1000);
+      const target=Math.max(0,Math.min(maxScroll,before+delta));
+      if(Math.abs(target-before)<.5)continue;
+      port.scrollTop=target;
+      if(Math.abs(port.scrollTop-before)>.1){manualPointerPaint(drag);break;}
+    }
+  }
+  drag.scrollFrame=requestAnimationFrame(t=>manualPointerAutoscroll(drag,t));
+}
+function cancelManualPointer(){
+  manualRuleClearDrag();
+  if(manualRuleRefreshNeeded&&!dirty&&!saving){manualRuleRefreshNeeded=false;refreshLearnedConfig();}
+}
+$('#ruleList').addEventListener('pointerdown',e=>{
+  if(!e.isPrimary||e.button!==0||manualRuleDrag||e.altKey||e.shiftKey||e.ctrlKey||e.metaKey)return;
+  const handle=e.target.closest('[data-rule-drag]');
+  if(!handle&&e.target.closest('input,label,button,a,select,textarea,[contenteditable],[role="button"]'))return;
+  if(e.pointerType==='touch'&&!handle)return; // Body swipe still scrolls on touch screens.
+  const row=e.target.closest('.card[data-i]');
+  if(!row||!$('#ruleList').contains(row))return;
+  const drag=manualRuleSnapshot(Number(row.dataset.i));if(!drag)return;
+  Object.assign(drag,{pointerId:e.pointerId,x:e.clientX,y:e.clientY,startX:e.clientX,startY:e.clientY,started:false});
+  manualRuleDrag=drag;
+  // Delay capture until the threshold is reached: ordinary clicks remain clicks.
+});
+document.addEventListener('pointermove',e=>{
+  const drag=manualRuleDrag;if(!drag||drag.pointerId!==e.pointerId)return;
+  drag.x=e.clientX;drag.y=e.clientY;
+  if(!drag.started){
+    if(Math.hypot(drag.x-drag.startX,drag.y-drag.startY)<6)return;
+    drag.started=true;
+    $('#ruleList').setPointerCapture(e.pointerId);
+    $('#ruleList').classList.add('rule-pointer-dragging');
+    window.getSelection()?.removeAllRanges();
+    const anchor=$('#ruleList').querySelector('.card[data-i="'+drag.moving[0]+'"]');
+    const ghost=document.createElement('div');ghost.className='rule-drag-ghost';
+    const label=anchor?.querySelector('.card-title strong')?.textContent||'规则';
+    ghost.textContent=label+(drag.moving.length>1?` · 共 ${drag.moving.length} 条（保持顺序）`:'');
+    document.body.appendChild(ghost);drag.ghost=ghost;
+    for(const i of drag.moving)$('#ruleList').querySelector('.card[data-i="'+i+'"]')?.classList.add('rule-drag-moving');
+    updateManualRuleSelectionUI();manualPointerAutoscroll(drag);
+  }
+  e.preventDefault();manualPointerPaint(drag);
+},{passive:false});
+document.addEventListener('pointerup',e=>{
+  const drag=manualRuleDrag;if(!drag||drag.pointerId!==e.pointerId)return;
+  const rect=$('#ruleList').getBoundingClientRect();
+  const viewport=manualPointerViewport(drag.scrollports?.[0]||document.scrollingElement);
+  const xInside=e.clientX>=Math.max(rect.left,viewport.left)&&e.clientX<=Math.min(rect.right,viewport.right);
+  const y=Math.max(viewport.top,Math.min(viewport.bottom,e.clientY));
+  const inside=e.clientY>=0&&e.clientY<=innerHeight&&y>=rect.top&&y<=rect.bottom;
+  // At the actual beginning/end an edge hold reveals the terminal row;
+  // releasing in the narrow edge zone still drops before/after that row.
+  const first=drag.allRows?.[0]?.getBoundingClientRect(),last=drag.allRows?.at(-1)?.getBoundingClientRect();
+  const edgeTop=first&&e.clientY<=viewport.top+110&&first.top>=viewport.top-1&&e.clientY<=first.top+first.height/2;
+  const edgeBottom=last&&e.clientY>=viewport.bottom-110&&last.bottom<=viewport.bottom+1&&e.clientY>=last.top+last.height/2;
+  if(!drag.started||!xInside||!(inside||edgeTop||edgeBottom)){cancelManualPointer();return;}
+  e.preventDefault();
+  const boundary=edgeTop?0:edgeBottom?drag.restRows.length:manualRuleBoundary(drag,y);manualRuleClearDrag();
+  persistManualRuleOrder(drag,manualRuleMoveOrder(drag.slots,drag.moving,boundary));
+});
+document.addEventListener('pointercancel',e=>{if(manualRuleDrag?.pointerId===e.pointerId)cancelManualPointer();});
+$('#ruleList').addEventListener('lostpointercapture',e=>{if(e.target===$('#ruleList')&&manualRuleDrag?.pointerId===e.pointerId)cancelManualPointer();});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&manualRuleDrag){e.preventDefault();cancelManualPointer();}});
+window.addEventListener('blur',()=>{if(manualRuleDrag)cancelManualPointer();});
+$('#ruleList').addEventListener('keydown',e=>{
+  const handle=e.target.closest('[data-rule-drag]');
+  if(!handle||!['ArrowUp','ArrowDown'].includes(e.key))return;
+  e.preventDefault();e.stopPropagation();
+  const drag=manualRuleSnapshot(Number(handle.closest('.card').dataset.i));if(!drag)return;
+  drag.keyboard=true;
+  const top=drag.slots.indexOf(drag.moving[0]);
+  const boundary=drag.slots.slice(0,top).filter(i=>!drag.moving.includes(i)).length+(e.key==='ArrowDown'?1:-1);
+  persistManualRuleOrder(drag,manualRuleMoveOrder(drag.slots,drag.moving,boundary));
+});
+// MANUAL_RULE_ORDER_END
 
 function manualRuleOutboundModal() {
   const entries = manualRuleEntries().filter(
@@ -6905,10 +7255,11 @@ $('#manualRuleOutboundBtn').addEventListener('click', manualRuleOutboundModal);
 
 $('#ruleList').addEventListener('click', e => {
   const btn = e.target.closest('button[data-act]');
-  if (!btn || btn.disabled) return;
+  if (!btn || btn.disabled || manualRuleDrag || manualRuleOrderBusy) return;
   const i = +btn.closest('.card').dataset.i;
   const act = btn.dataset.act;
   const rules = cfg.rules;
+  const selected=manualSelectedObjects();
 
   if (act === 'up') {
     let j = i - 1;
@@ -6927,11 +7278,13 @@ $('#ruleList').addEventListener('click', e => {
   } else {
     return;
   }
+  restoreManualRuleSelection(selected);
   markDirty(150);
   renderRules();
 });
 
 function onAutoRuleClick(e) {
+  if(manualRuleDrag||manualRuleOrderBusy)return;
   const btn = e.target.closest('button[data-act]');
   if (!btn || btn.disabled) return;
   const i = +btn.closest('.card').dataset.i;
@@ -7013,6 +7366,7 @@ $('#resetBypassBtn').addEventListener('click', () => {
   renderBypass();
 });
 $('#clearAutoRulesBtn').addEventListener('click', () => {
+  if(manualRuleDrag||manualRuleOrderBusy)return;
   const auto = (cfg.rules || []).filter(r => r.auto).length;
   if (!auto) return;
   if (!confirm(`确定删除 ${auto} 条自动学习的分流规则吗？`)) return;
@@ -8254,12 +8608,17 @@ $('#saveBtn').addEventListener('click', () => {
  *  状态轮询
  * ============================================================ */
 async function refreshLearnedConfig() {
+  if(manualRuleDrag||manualRuleOrderBusy){manualRuleRefreshNeeded=true;return false;}
   try {
     const fresh = await api('/api/config');
+    if(manualRuleDrag||manualRuleOrderBusy){manualRuleRefreshNeeded=true;return false;}
     if (dirty || saving) return false;
     const finalChanged = !!(cfg && fresh.final_outbound !== cfg.final_outbound);
     const locBefore = nodeLocationSignature();
     const groupNamesBefore = groupNamesSignature();
+    // Legacy rules without IDs cannot safely preserve checkbox indices
+    // across a server-side structural reorder. Keep stable IDs only.
+    for(const key of [...manualRuleSelection])if(key.startsWith('idx:'))manualRuleSelection.delete(key);
     cfg = fresh;
     const locationsChanged = locBefore !== nodeLocationSignature();
     const groupNamesChanged = groupNamesBefore !== groupNamesSignature();
@@ -8282,6 +8641,14 @@ async function pollStatus() {
     try {
       const generation = nodeHealthGeneration;
       const s = await api('/api/status');
+      const managedSummary=$('#managedRuntimeSummary');
+      if (managedSummary && s.managed_clients) {
+        const m=[s.managed_clients.singbox,s.managed_clients.hysteria].filter(Boolean);
+        const total=k=>m.reduce((n,x)=>n+(Number(x[k])||0),0);
+        managedSummary.hidden=false;
+        managedSummary.textContent=`规则/默认代理节点 ${Number(s.managed_clients.rule_proxy_nodes)||0} · 子进程暖保留上限 ${total('warm_eligible')} · 驻留 ${total('running')}/${total('configured')} · 活跃 ${total('active')} · 空闲 ${total('idle')} · 检测任务 ${Number(s.managed_clients.test_tasks)||0}`;
+        managedSummary.title=`手动/自动学习的启用代理规则及默认出口去重，直连和失效节点不计入。仅需独立客户端的 sing-box/Hysteria 节点属于暖保留上限；其空闲 ${m[0]?.idle_ttl_seconds || 180} 秒回收，未被规则引用的临时转发客户端在最后连接关闭后立即回收。活跃连接不受上限限制，检测任务（含等待）以独立临时客户端执行，结束即关闭。`;
+      }
       if (generation === nodeHealthGeneration && !nodeHealthBusy && !nodeHealth?.task?.running && !nodeHealthModal?.mask.isConnected) {
         applyNodeHealthInvalid(s.node_health_invalid);
       }
@@ -8360,6 +8727,7 @@ async function init() {
   resumeAutoDetect();
   setInterval(pollStatus, 5000);
   setInterval(loadTrafficStats, 10000);
+  setInterval(loadRuleTraffic, 10000);
   setInterval(() => { if (notifOpen) updateNotifAgo(); }, 30000);
 }
 

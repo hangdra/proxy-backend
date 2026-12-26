@@ -187,10 +187,10 @@ def _stop_owned(proc):
 
 
 @asynccontextmanager
-async def private_client(kind, cfg_factory, binary, popen_kwargs):
+async def private_client(kind, cfg_factory, binary, popen_kwargs, *, prefix="proxy-health-"):
     # A single owned process is shared by every target for this candidate.
     for attempt in range(1, 4):
-        with tempfile.TemporaryDirectory(prefix="proxy-health-") as folder:
+        with tempfile.TemporaryDirectory(prefix=prefix) as folder:
             cfg, log = Path(folder) / "client.json", Path(folder) / "startup.log"
             proc = None
             try:
@@ -200,7 +200,7 @@ async def private_client(kind, cfg_factory, binary, popen_kwargs):
                 cfg.write_text(json.dumps(config, ensure_ascii=False), encoding="utf8")
                 args = ([binary, "run", "-c", str(cfg)] if kind == "singbox" else
                         [binary, "-config", str(cfg), "client"])
-                with log.open("wb") as stream:
+                with log.open("ab") as stream:
                     proc = subprocess.Popen(args, **popen_kwargs(stream))
                 try:
                     session = await _wait_ready(proc, log, kind, port, user, pw, attempt)
@@ -208,6 +208,7 @@ async def private_client(kind, cfg_factory, binary, popen_kwargs):
                     if exc.kind == "port_conflict" and attempt < 3:
                         continue
                     raise
+                session.log_path = log
                 yield session
                 return
             finally:

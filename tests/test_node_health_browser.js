@@ -46,7 +46,7 @@ const server = http.createServer(async(req,res)=>{
   res.setHeader('Content-Type','application/json');
   const json=(v,code=200)=>{res.statusCode=code;res.end(JSON.stringify(v));};
   if(url.pathname==='/api/config') return json(cfg);
-  if(url.pathname==='/api/status') return json({running:false,proxy_listen:'fixture',connections:0,total_connections:0,uptime:'0s',node_health_invalid:invalid});
+  if(url.pathname==='/api/status') return json({running:false,proxy_listen:'fixture',connections:0,total_connections:0,uptime:'0s',node_health_invalid:invalid,managed_clients:{rule_proxy_nodes:8,singbox:{configured:72,warm_eligible:6,running:6,active:2,idle:4,idle_ttl_seconds:180},hysteria:{configured:2,warm_eligible:1,running:1,active:1,idle:0},test_tasks:2}});
   if(url.pathname==='/api/node-health') {
     if(unavailable) return json({error:'fixture offline'},503);
     if(req.method==='POST') {
@@ -109,6 +109,13 @@ let child,ws,profile;
   await cdp('Runtime.enable');await cdp('Page.enable');await resize(1440,900);
   await cdp('Page.navigate',{url:origin});
   await until(()=>js('document.querySelectorAll("#nodeList .card").length>1'),'shipped initial page rendered');
+  if (!backendUrl) {
+    await until(()=>text('#managedRuntimeSummary').then(t=>t.includes('规则/默认代理节点 8')),'dynamic managed rule count rendered');
+    const runtime=await text('#managedRuntimeSummary');
+    assert.match(runtime,/子进程暖保留上限 7/);assert.match(runtime,/驻留 7\/74/);assert.match(runtime,/活跃 3/);assert.match(runtime,/空闲 4/);assert.match(runtime,/检测任务 2/);
+    assert.match(await js("document.querySelector('#managedRuntimeSummary').title"),/活跃连接不受上限限制/);
+    assert.equal(await js("(()=>{let e=document.querySelector('#managedRuntimeSummary');return e.scrollWidth<=e.clientWidth+1;})()"),true);
+  }
   await click('#nodeHealthBtn');
   if (backendUrl) {
     await until(()=>count('.node-health-candidates tbody tr').then(n=>n===3),'three real API fixture candidates');

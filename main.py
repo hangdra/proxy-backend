@@ -10,12 +10,16 @@ Proxy Console 后端
 import asyncio, base64, contextvars, datetime, hashlib, ipaddress, json, os, re, secrets, shutil, signal, smtplib, socket, ssl, struct, subprocess, sys, time
 import urllib.request
 from email.message import EmailMessage
+from contextlib import asynccontextmanager
+import weakref
+from managed_clients import ManagedPool
 from collections import deque
 from urllib.parse import urlparse, urljoin, quote, unquote, parse_qs
 from health_probe import ProbeSetupError, TargetRefused, private_client, confirmed_network_error
 from runtime_state import RUNTIME_FIELDS, RecentRoutes, restore_counters, save_counters
 from routing_support import RouteIndex, network, client_policy
 from singbox_support import parse_node_config, build_config as build_singbox_config
+from rule_traffic import RuleTraffic, assign_rule_identities, FLUSH_SECONDS as RULE_BYTES_FLUSH_SECONDS
 from node_formats import (DEFAULT_NODE_GROUP, MAX_IMPORT_TEXT_BYTES, IMPORT_LINK_RE,
                           build_share_link, node_to_export_outbound, grouped_node_export, MAX_BUNDLE_NODES, _normalize_import_text,
                           _fetch_subscription_text, _subscription_label, _clean_import_link,
@@ -26,6 +30,8 @@ BASE_DIR    = os.path.dirname(os.path.abspath(__file__))
 # 默认把数据放在程序目录下的 data/，Windows / macOS / Linux 都适用；
 # 容器里仍由环境变量 DATA_DIR=/data 覆盖。
 DATA_DIR    = os.environ.get("DATA_DIR") or os.path.join(BASE_DIR, "data")
+RULE_BYTES = RuleTraffic(DATA_DIR)
+PROXY_TASKS = set()
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 NODE_STATS_PATH = os.path.join(DATA_DIR, "node_stats.json")
 # 出站节点流量统计：代理 / 直连累计、节点近期均速、最近 2 天 1 分钟速度序列都在这个文件里。
@@ -125,6 +131,7 @@ RULE_TRAFFIC_DIRTY = set()
 # 当前异步任务本次命中（或刚学会）的规则；open_tunnel 成功返回后据此记录流量。
 _CURRENT_TUNNEL_RULE = contextvars.ContextVar(
     "proxy_console_current_tunnel_rule", default=None)
+_FORCED_MATCHED_RULE = contextvars.ContextVar("rule_traffic_forced_match", default=None)
 # 通知撤回：记录自动检测改过的规则字段，撤回时只恢复这些字段。
 AUTO_RULE_UNDO_FIELDS = (
     "outbound", "kind", "remark", "demoted_at",
@@ -262,20 +269,16 @@ def popen_kwargs(log_file):
 HY_BIN      = resolve_bin("HYSTERIA_BIN", "hysteria")
 WIN_CTRL_HANDLER = None                 # Windows 控制台事件回调，需保持引用
 HY_DIR      = os.path.join(DATA_DIR, "hysteria")
-HY_BASE_PORT = 12700                    # 每节点本机 SOCKS5 端口起始值
-HY_RESTART_INTERVAL = 10                # 秒：客户端重新拉起的最小间隔
-hy_procs    = {}                        # node name -> subprocess.Popen
-HY_LOCAL    = {}                        # node name -> 本机 SOCKS5 端口
-hy_last_start = {}                      # node name -> 上次启动时间戳
+HY_BASE_PORT = 12700                    # 旧版兼容测试常量；新版使用私有随机端口
+HY_RESTART_INTERVAL = 10
+HY_LOCAL = {}                          # 旧版健康检测隔离回归兼容，运行时不使用
 
 # sing-box 客户端（VLESS / VMess / Hysteria2 / Trojan / Shadowsocks 等）
 SB_BIN      = resolve_bin("SINGBOX_BIN", "sing-box")
 SB_DIR      = os.path.join(DATA_DIR, "singbox")
-SB_BASE_PORT = 12800                    # 每节点本机 SOCKS5 端口起始值
-SB_RESTART_INTERVAL = 10                # 秒：sing-box 重新拉起的最小间隔
-sb_procs    = {}                        # node name -> subprocess.Popen
-SB_LOCAL    = {}                        # node name -> 本机 SOCKS5 端口
-sb_last_start = {}                      # node name -> 上次启动时间戳
+SB_BASE_PORT = 12800                    # 旧版兼容测试常量；新版使用私有随机端口
+SB_RESTART_INTERVAL = 10
+SB_LOCAL = {}                          # 旧版健康检测隔离回归兼容，运行时不使用
 
 # 容器内把节点里的 127.0.0.1 / localhost 映射到宿主机别名（默认关闭）
 HOST_ALIAS  = os.environ.get("HOST_ALIAS", "").strip()
@@ -673,7 +676,8 @@ def load_config():
             restore_counters(DATA_DIR, cfg.get("rules", []))
             changed = normalize_rule_outbounds(cfg)
             metadata_fixed = normalize_auto_rule_metadata(cfg)
-            if changed or metadata_fixed:
+            ids_fixed = assign_rule_identities(cfg.get("rules", []))
+            if changed or metadata_fixed or ids_fixed:
                 try:
                     save_config(cfg)
                     if changed:
@@ -694,6 +698,7 @@ def load_config():
             normalize_node_location(ob)
             normalize_node_group(ob)
     ensure_node_timestamps(cfg, time.time())
+    assign_rule_identities(cfg.get("rules", []))
     return cfg
 
 
@@ -1041,279 +1046,182 @@ def build_hysteria_config(ob, local_port):
     return json.dumps(cfg, ensure_ascii=False, indent=2)
 
 
-def _start_hysteria(name, ob, local_port):
-    os.makedirs(HY_DIR, exist_ok=True)
-    cfg_text = build_hysteria_config(ob, local_port)
-    safe = _safe_name(name)
-    cfg_path = os.path.join(HY_DIR, safe + ".json")
-    log_path = os.path.join(HY_DIR, safe + ".log")
-
-    # 内容未变且进程存活则复用
+def _managed_env_int(name, default, low, high):
     try:
-        with open(cfg_path, encoding="utf-8") as f:
-            if f.read() == cfg_text:
-                proc = hy_procs.get(name)
-                if proc and proc.poll() is None:
-                    return
-    except FileNotFoundError:
-        pass
+        return max(low,min(high,int(os.environ.get(name,default))))
+    except (TypeError,ValueError):
+        return default
 
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        f.write(cfg_text)
 
-    old = hy_procs.get(name)
-    if old and old.poll() is None:
+MANAGED_IDLE_TTL = _managed_env_int("PROXY_MANAGED_IDLE_TTL",180,15,3600)
+_MANAGED_TEST_CONTEXT = contextvars.ContextVar("managed_test_context",default=None)
+_TUNNEL_STREAM_GUARD = contextvars.ContextVar("tunnel_stream_guard",default=None)
+_MANAGED_TEST_TASKS = set()
+_MANAGED_TEST_ENDING = False
+_MANAGED_TEST_SEMAPHORES = weakref.WeakKeyDictionary()
+
+
+def _managed_key(ob):
+    if ob["type"] == "singbox":
+        return str(ob.get("config") or "")
+    # Exactly the fields consumed by build_hysteria_config; names and metadata
+    # do not reinitialize a healthy active client generation.
+    return json.dumps([ob.get(k) for k in ("server","port","auth","obfs","alpn",
+                        "protocol","sni","insecure","up_mbps","down_mbps")],
+                      ensure_ascii=False,separators=(",",":"))
+
+
+def _managed_runtime_config(ob, port, user, pw):
+    if ob["type"] == "singbox":
+        outbound = parse_node_config(ob.get("config"))
+        if HOST_ALIAS and outbound.get("server"):
+            outbound["server"] = resolve_host(outbound["server"])
+        cfg = build_singbox_config(outbound, port)
+        # Production keeps the original outbound/route semantics. Private
+        # health checks deliberately use their more restrictive independent cfg.
+        cfg["log"] = {"level":"info","timestamp":False}
+        cfg["inbounds"][0].update(tag="health-in",users=[dict(username=user,password=pw)])
+        return cfg
+    cfg = json.loads(build_hysteria_config(ob, port))
+    cfg["lazy_start"] = True
+    cfg["socks5"].update(user=user,password=pw)
+    return cfg
+
+
+def _managed_context(ob):
+    kind=ob["type"]
+    binary=SB_BIN if kind=="singbox" else HY_BIN
+    def config(port,user,pw):
         try:
-            old.terminate()
-        except Exception:
-            pass
+            return _managed_runtime_config(ob,port,user,pw)
+        except Exception as exc:
+            raise ProbeSetupError("config_error","节点配置无法生成本地代理客户端") from exc
+    return private_client(kind,config,binary,popen_kwargs,prefix="proxy-runtime-")
 
-    log = open(log_path, "ab")
+
+_SB_POOL=ManagedPool("singbox",_managed_context,_managed_key,idle_seconds=MANAGED_IDLE_TTL,
+                     restart_interval=SB_RESTART_INTERVAL)
+_HY_POOL=ManagedPool("hysteria",_managed_context,_managed_key,idle_seconds=MANAGED_IDLE_TTL,
+                     restart_interval=HY_RESTART_INTERVAL)
+
+
+def _managed_pool(ob):
+    return _SB_POOL if ob.get("type")=="singbox" else _HY_POOL if ob.get("type")=="hysteria" else None
+
+
+def _test_session(ob):
+    current = _MANAGED_TEST_CONTEXT.get()
+    if current and current[:3] == (ob.get("type"),ob.get("name"),_managed_key(ob)):
+        return current[3]
+    return None
+
+
+@asynccontextmanager
+async def _managed_test_slot(lane):
+    # Two independent one-process lanes: user tests never starve actual failover
+    # or automatic route probes. Both queues acquire before starting a child.
+    if _MANAGED_TEST_ENDING:
+        raise ProbeSetupError("tester_error","检测客户端正在退出")
+    loop=asyncio.get_running_loop()
+    sems=_MANAGED_TEST_SEMAPHORES.setdefault(loop,{})
+    sem=sems.setdefault(lane,asyncio.Semaphore(1))
+    task=asyncio.current_task()
+    _MANAGED_TEST_TASKS.add(task)
     try:
-        proc = subprocess.Popen(
-            [HY_BIN, "-config", cfg_path, "client"],
-            **popen_kwargs(log),
-        )
+        async with sem:
+            if _MANAGED_TEST_ENDING:
+                raise ProbeSetupError("tester_error","检测客户端正在退出")
+            yield
     finally:
-        log.close()
-    hy_procs[name] = proc
-    hy_last_start[name] = time.time()
-    print(f"[hysteria] {name} -> {resolve_host(ob['server'])}:{ob['port']} (本地 SOCKS5 127.0.0.1:{local_port})", flush=True)
+        _MANAGED_TEST_TASKS.discard(task)
 
 
-def hysteria_alive(name):
-    """指定节点的 hysteria 客户端子进程是否存活。"""
-    proc = hy_procs.get(name)
-    return proc is not None and proc.poll() is None
-
-
-def ensure_hysteria_running(name):
-    """若指定节点的 hysteria 客户端已退出，则按最小间隔尝试重新拉起。"""
-    if hysteria_alive(name):
+@asynccontextmanager
+async def _managed_test_scope(ob, lane="manual"):
+    if not _managed_pool(ob) or _test_session(ob) is not None:
+        yield
         return
-    if time.time() - hy_last_start.get(name, 0) < HY_RESTART_INTERVAL:
-        return
-    reconcile_hysteria()
+    async with _managed_test_slot(lane):
+        async with _managed_context(ob) as session:
+            token=_MANAGED_TEST_CONTEXT.set((ob["type"],ob["name"],_managed_key(ob),session))
+            try:
+                yield
+            finally:
+                _MANAGED_TEST_CONTEXT.reset(token)
 
 
-async def hysteria_watchdog():
-    """周期性检查 hysteria 客户端存活，已退出的自动拉起，实现自愈。"""
-    while True:
-        await asyncio.sleep(15)
-        try:
-            for ob in C.get("outbounds", []):
-                if ob.get("type") == "hysteria" and not hysteria_alive(ob["name"]):
-                    ensure_hysteria_running(ob["name"])
-        except Exception as e:
-            print(f"[hysteria] 看护检查失败: {e}", flush=True)
+def _retire_failed_managed(ob):
+    pool=_managed_pool(ob or {})
+    if pool:
+        pool.retire_failed(ob)
+
+
+def _effective_proxy_names():
+    """Deduplicate all enabled manual/learned rules' actual proxy selections.
+
+    PROXY resolves to the current default; a group supplies failover candidates,
+    not warm residents. The default also handles forced/automatic fallback.
+    Use the same resolver as actual routing, not the automatic rule's "kind"
+    label (it may be stale). A disabled health node or DIRECT cannot be warm.
+    This runs on config revision/startup, never per forwarded packet.
+    """
+    values = {str(r.get("outbound") or "").strip()
+              for r in C.get("rules", []) if isinstance(r,dict) and r.get("enabled", True)}
+    selected = {ob["name"] for value in values
+                if (ob := resolve_rule_outbound(value)) is not None
+                and not is_direct_node(ob) and not node_invalid(ob)}
+    default = default_proxy_outbound()
+    if default is not None:
+        selected.add(default["name"])
+    return selected
+
+
+def _refresh_managed_warm_names():
+    names = _effective_proxy_names()
+    _HY_POOL.set_warm_names(names)
+    _SB_POOL.set_warm_names(names)
 
 
 def reconcile_hysteria():
-    """按当前配置 C 同步 hysteria 客户端子进程。"""
-    global HY_LOCAL
-    if not binary_ready(HY_BIN):
-        HY_LOCAL = {}
-        for name, proc in list(hy_procs.items()):
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-            del hy_procs[name]
-        print(f"[hysteria] 警告：未找到二进制 {HY_BIN}，hysteria 节点将不可用", flush=True)
-        return
-
-    desired = {}
-    idx = 0
-    for ob in C.get("outbounds", []):
-        if ob.get("type") == "hysteria":
-            desired[ob["name"]] = (ob, HY_BASE_PORT + idx)
-            idx += 1
-
-    # 回收已删除/已改为非 hysteria 的节点
-    for name in list(hy_procs):
-        if name not in desired:
-            try:
-                hy_procs[name].terminate()
-            except Exception:
-                pass
-            del hy_procs[name]
-
-    for name, (ob, port) in desired.items():
-        try:
-            _start_hysteria(name, ob, port)
-        except Exception as e:
-            print(f"[hysteria] 启动节点 {name} 失败: {e}", flush=True)
-
-    HY_LOCAL = {name: port for name, (ob, port) in desired.items()}
-
-
-def stop_hysteria():
-    for name, proc in list(hy_procs.items()):
-        try:
-            proc.terminate()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-    hy_procs.clear()
-    HY_LOCAL.clear()
-
-
-# ------------------------------------------------------------------
-# sing-box 客户端管理（VLESS / VMess / Trojan / Hysteria2 / Shadowsocks 等）
-# ------------------------------------------------------------------
-def _singbox_log_path(name):
-    return os.path.join(SB_DIR, _safe_name(name) + ".log")
-
-
-def _singbox_last_error(name):
-    """读取 sing-box 日志最后一条错误，作为测试失败原因。"""
-    try:
-        with open(_singbox_log_path(name), "rb") as f:
-            data = f.read()[-16384:].decode("utf-8", "replace")
-        lines = [line.strip() for line in data.splitlines() if line.strip()]
-        for line in reversed(lines):
-            low = line.lower()
-            if "fatal" in low or "error" in low or "failed" in low:
-                return re.sub(r"\x1b\[[0-9;]*m", "", line)[-300:]
-        return re.sub(r"\x1b\[[0-9;]*m", "", lines[-1])[-300:] if lines else ""
-    except Exception:
-        return ""
-
-
-def _start_singbox(name, ob, local_port):
-    outbound = parse_node_config(ob.get("config"))
-    if HOST_ALIAS and outbound.get("server"):
-        outbound["server"] = resolve_host(outbound["server"])
-    cfg_text = json.dumps(
-        build_singbox_config(outbound, local_port), ensure_ascii=False, indent=2)
-    os.makedirs(SB_DIR, exist_ok=True)
-    safe = _safe_name(name)
-    cfg_path = os.path.join(SB_DIR, safe + ".json")
-    log_path = _singbox_log_path(name)
-
-    # 内容未变且进程存活则复用
-    try:
-        with open(cfg_path, encoding="utf-8") as f:
-            if f.read() == cfg_text:
-                proc = sb_procs.get(name)
-                if proc and proc.poll() is None:
-                    return
-    except FileNotFoundError:
-        pass
-
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        f.write(cfg_text)
-
-    old = sb_procs.get(name)
-    if old and old.poll() is None:
-        try:
-            old.terminate()
-        except Exception:
-            pass
-
-    log = open(log_path, "ab")
-    try:
-        proc = subprocess.Popen(
-            [SB_BIN, "run", "-c", cfg_path],
-            **popen_kwargs(log),
-        )
-    finally:
-        log.close()
-    sb_procs[name] = proc
-    sb_last_start[name] = time.time()
-    print(
-        f"[singbox] {name} -> {outbound.get('type')} "
-        f"{outbound.get('server')}:{outbound.get('server_port')} "
-        f"(本地 SOCKS5 127.0.0.1:{local_port})",
-        flush=True,
-    )
-
-
-def singbox_alive(name):
-    proc = sb_procs.get(name)
-    return proc is not None and proc.poll() is None
-
-
-def ensure_singbox_running(name):
-    if singbox_alive(name):
-        return
-    if time.time() - sb_last_start.get(name, 0) < SB_RESTART_INTERVAL:
-        return
-    reconcile_singbox()
-
-
-async def singbox_watchdog():
-    """周期性检查 sing-box 客户端存活，已退出的自动拉起。"""
-    while True:
-        await asyncio.sleep(15)
-        try:
-            for ob in C.get("outbounds", []):
-                if ob.get("type") == "singbox" and not singbox_alive(ob["name"]):
-                    ensure_singbox_running(ob["name"])
-        except Exception as e:
-            print(f"[singbox] 看护检查失败: {e}", flush=True)
+    _HY_POOL.sync(C.get("outbounds",[]),warm_names=_effective_proxy_names())
 
 
 def reconcile_singbox():
-    """按当前配置 C 同步 sing-box 客户端子进程。"""
-    global SB_LOCAL
-    if not binary_ready(SB_BIN):
-        SB_LOCAL = {}
-        for name, proc in list(sb_procs.items()):
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-            del sb_procs[name]
-        print(f"[singbox] 警告：未找到二进制 {SB_BIN}，sing-box 节点将不可用", flush=True)
-        return
+    _SB_POOL.sync(C.get("outbounds",[]),warm_names=_effective_proxy_names())
 
-    desired = {}
-    idx = 0
-    for ob in C.get("outbounds", []):
-        if ob.get("type") == "singbox":
-            desired[ob["name"]] = (ob, SB_BASE_PORT + idx)
-            idx += 1
 
-    # 回收已删除/已改变类型的节点
-    for name in list(sb_procs):
-        if name not in desired:
-            try:
-                sb_procs[name].terminate()
-            except Exception:
-                pass
-            del sb_procs[name]
+def hysteria_alive(name):
+    return _HY_POOL.alive(name)
 
-    for name, (ob, port) in desired.items():
+
+def singbox_alive(name):
+    return _SB_POOL.alive(name)
+
+
+async def _managed_watchdog(pool):
+    # Only maintain existing resources; never restart a dormant configured node.
+    while True:
+        await asyncio.sleep(15)
         try:
-            _start_singbox(name, ob, port)
-        except Exception as e:
-            print(f"[singbox] 启动节点 {name} 失败: {e}", flush=True)
+            await pool.maintain()
+        except Exception as exc:
+            print(f"[{pool.kind}] 客户端回收检查失败: {type(exc).__name__}",flush=True)
 
-    SB_LOCAL = {name: port for name, (ob, port) in desired.items()}
+
+async def hysteria_watchdog():
+    await _managed_watchdog(_HY_POOL)
+
+
+async def singbox_watchdog():
+    await _managed_watchdog(_SB_POOL)
+
+
+def stop_hysteria():
+    _HY_POOL.abort()
 
 
 def stop_singbox():
-    for name, proc in list(sb_procs.items()):
-        try:
-            proc.terminate()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-    sb_procs.clear()
-    SB_LOCAL.clear()
+    _SB_POOL.abort()
 
 
 # ------------------------------------------------------------------
@@ -1497,6 +1405,8 @@ def bump_config_rev():
     global CONFIG_REV
     _share_cache.clear()
     CONFIG_REV += 1
+    RULE_BYTES.sync_rules(C.get("rules", []))
+    _refresh_managed_warm_names()
     return CONFIG_REV
 
 
@@ -1527,7 +1437,8 @@ def build_learned_rule(host, outbound=PROXY_ALIAS, kind="proxy"):
         rtype = "domain-suffix"
         value = h
     return {
-        "id": "auto-" + secrets.token_hex(4),
+        "id": "auto-" + secrets.token_hex(16),
+        "traffic_uid": secrets.token_hex(16),
         "type": rtype,
         "value": value,
         "outbound": outbound,
@@ -1655,6 +1566,15 @@ DIRECT_PROBE_REJECT_STATUSES = frozenset({403, 404})
 
 
 async def _https_fetch_signature(ob, host, timeout=5.0, label="检测"):
+    try:
+        async with _managed_test_scope(ob,lane="route"):
+            return await _https_fetch_signature_impl(ob,host,timeout,label)
+    except (ProbeSetupError,OSError) as exc:
+        print(f"[detect] {label} 本地检测客户端未就绪: {type(exc).__name__}",flush=True)
+        return None
+
+
+async def _https_fetch_signature_impl(ob, host, timeout=5.0, label="检测"):
     """通过指定出口做一次完整的 HTTPS GET（校验证书），返回响应摘要。
 
     只做 TLS 握手不够：有的线路握手能成功，但后续 HTTP 请求会被重置；
@@ -3129,37 +3049,12 @@ async def establish(ob, host, port):
     if t == "direct":
         return await asyncio.open_connection(host, port)
 
-    if t == "hysteria":
-        lp = HY_LOCAL.get(ob["name"])
-        if not lp or not hysteria_alive(ob["name"]):
-            raise ConnectionError(
-                f"hysteria 客户端未运行（上游 {ob['server']}:{ob['port']} 暂不可达或客户端启动失败）"
-            )
-        r, w = await asyncio.open_connection("127.0.0.1", lp)
-        try:
-            # 本地 hysteria 客户端暴露的 SOCKS5 默认无鉴权
-            await socks5_handshake(r, w, host, port, "", "")
-        except Exception:
-            w.close()
-            raise
-        return r, w
-
-    if t == "singbox":
-        lp = SB_LOCAL.get(ob["name"])
-        if not lp or not singbox_alive(ob["name"]):
-            detail = _singbox_last_error(ob["name"])
-            msg = "sing-box 客户端未运行（节点配置错误或上游不可达）"
-            if detail:
-                msg += f"：{detail}"
-            raise ConnectionError(msg)
-        r, w = await asyncio.open_connection("127.0.0.1", lp)
-        try:
-            # sing-box 的本地 SOCKS5 入站没有鉴权
-            await socks5_handshake(r, w, host, port, "", "")
-        except Exception:
-            w.close()
-            raise
-        return r, w
+    if t in ("hysteria","singbox"):
+        target={"host":host,"port":port}
+        session=_test_session(ob)
+        if session is not None:
+            return await session.connect(target)
+        return await _managed_pool(ob).connect(ob,target)
 
     r, w = await asyncio.open_connection(resolve_host(ob["server"]), int(ob["port"]))
     try:
@@ -3167,7 +3062,7 @@ async def establish(ob, host, port):
             await socks5_handshake(r, w, host, port, ob.get("username", ""), ob.get("password", ""))
         else:
             await http_connect_handshake(r, w, host, port, ob.get("username", ""), ob.get("password", ""))
-    except Exception:
+    except BaseException:
         w.close()
         raise
     return r, w
@@ -3497,8 +3392,9 @@ async def _health_probe(ob, lines):
         except Exception as exc:
             raise ProbeSetupError("config_error","节点配置无法生成独立检测客户端") from exc
     try:
-        async with private_client(kind,config,SB_BIN if kind=="singbox" else HY_BIN,popen_kwargs) as session:
-            return await probe(session)
+        async with _managed_test_slot("manual"):
+            async with private_client(kind,config,SB_BIN if kind=="singbox" else HY_BIN,popen_kwargs) as session:
+                return await probe(session)
     except ProbeSetupError as exc:
         return _health_error_results(lines,exc.kind,str(exc))
     except OSError:
@@ -3615,11 +3511,31 @@ def _prune_failover_observations():
         if name not in current or _fail_identity(current[name]) != identity:
             del _FAILED_OUTBOUNDS[name]
 
+async def _establish_with_timeout(ob,host,port,timeout):
+    # A wait_for cancellation can race with the child returning a leased
+    # StreamWriter. Explicit ownership and cleanup prevent orphan leases.
+    task=asyncio.create_task(establish(ob,host,port))
+    try:
+        return await asyncio.wait_for(asyncio.shield(task),timeout)
+    except BaseException:
+        def discard(done):
+            try:
+                _,writer=done.result()
+                writer.close()
+            except BaseException:
+                pass
+        task.add_done_callback(discard)
+        task.cancel()
+        await asyncio.gather(task,return_exceptions=True)
+        raise
+
+
 async def _connect_candidate(ob, host, port):
     try:
         streams = await _connect(ob, host, port)
-    except Exception:
-        _observe_failover(ob, False)
+    except Exception as exc:
+        if not isinstance(exc, ProbeSetupError):
+            _observe_failover(ob, False)
         raise
     _observe_failover(ob, True)
     return streams
@@ -3628,11 +3544,14 @@ async def _connect(ob, host, port, timeout=15):
     if node_invalid(ob):
         raise ConnectionError("disabled outbound")
     try:
-        streams = await asyncio.wait_for(establish(ob, host, port), timeout)
-    except Exception:
-        if DIRECT_CONNECTIVITY.get("ok"):
+        streams = await _establish_with_timeout(ob,host,port,timeout)
+    except Exception as exc:
+        if DIRECT_CONNECTIVITY.get("ok") and not isinstance(exc,ProbeSetupError):
             _health_observe(ob, False)
         raise
+    guard=_TUNNEL_STREAM_GUARD.get()
+    if guard is not None and guard[0] is asyncio.current_task():
+        guard[1].append(streams[1])
     _observe_failover(ob, True)
     return streams
 
@@ -3662,6 +3581,12 @@ async def _proxy_fallback(ob, target, port, err_msg, learn_proxy=False):
     if learn_proxy and await direct_internet_ok(
             max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE):
         learned = await learn_route(target, proxy["name"], "proxy")
+        if not learned:
+            # 同域名并发请求可能刚被另一消费者学成代理规则。
+            _, current = select_outbound(target)
+            candidate = current.get("rule")
+            if candidate and candidate.get("auto") and not candidate.get("manual") and candidate.get("kind") == "proxy":
+                learned = candidate
         if learned:
             # 本次连接实际使用的是刚学会的代理规则；open_tunnel 成功后要
             # 把这次流量记到它名下，供后续「最近 3 天有流量」巡检筛选。
@@ -3758,6 +3683,7 @@ def _save_manual_failover(rule, failed, candidate):
         print(f"[custom] 保存规则出口失败: {exc}", flush=True)
         return False
     bump_config_rev()
+    _retire_failed_managed(failed)
     return True
 
 
@@ -3929,15 +3855,16 @@ async def _open_tunnel_impl(host, port):
     """
     target = normalize_host(host) or host
     ob, meta = select_outbound(target)
+    matched_rule = meta.get("rule") if meta.get("reason") == "rule" else None
     if FORCED.get() and (meta["reason"] == "fallback" or (meta.get("follow_default") and is_direct_node(ob)) or
                          (is_auto_direct_rule(meta.get("rule")) and
                           not _auto_rule_manual_locked(meta["rule"]))):
         ob = default_proxy_outbound()
         if not ob:
             return None, None, None, "强制代理未配置默认代理节点"
+        _FORCED_MATCHED_RULE.set(matched_rule)
         meta = {"reason": "rule", "follow_default": True}
-    _CURRENT_TUNNEL_RULE.set(
-        meta.get("rule") if meta.get("reason") == "rule" else None)
+    _CURRENT_TUNNEL_RULE.set(meta.get("rule") if meta.get("reason") == "rule" else None)
 
     if meta.get("reason") == "rule":
         rule = meta.get("rule")
@@ -4076,9 +4003,12 @@ async def _open_tunnel_impl(host, port):
         return None, None, ob, f"{type(e).__name__}: {e}"
 
 
-async def open_tunnel(host, port):
+async def open_tunnel(host, port, *, traffic_capture=None):
     """兼容原有返回值的消费者入口；成功后把本次流量记到命中的规则上。"""
     _CURRENT_TUNNEL_RULE.set(None)
+    _FORCED_MATCHED_RULE.set(None)
+    opened=[]; kept=None
+    guard_token=_TUNNEL_STREAM_GUARD.set((asyncio.current_task(),opened))
     try:
         r, w, ob, err = await _open_tunnel_impl(host, port)
         if err is None:
@@ -4087,14 +4017,29 @@ async def open_tunnel(host, port):
                     del FORCED_SUCCESSES[next(iter(FORCED_SUCCESSES))]
                 FORCED_SUCCESSES[normalize_host(host)] = time.monotonic() + 300
             rule = _CURRENT_TUNNEL_RULE.get()
+            byte_rule = rule or _FORCED_MATCHED_RULE.get()
+            if traffic_capture is not None and ob and not is_direct_node(ob) and isinstance(byte_rule, dict):
+                # 把实际代理出口对应的规则计数器绑定到消费者连接；后续编辑不串账。
+                try:
+                    traffic_capture.append(RULE_BYTES.bind(byte_rule))
+                except Exception:
+                    pass
             if ob and C.get("rule_share_enabled"):
                 RECENT_ROUTES.record(normalize_host(host), ob, rule or {}, FORCED.get())
             if isinstance(rule, dict):
                 # 只有消费者真正建立成功连接才算有流量；失败/断网不算。
                 record_rule_traffic(rule)
+        if err is None:
+            kept=w
         return r, w, ob, err
     finally:
+        for stream in opened:
+            if stream is not kept:
+                try: stream.close()
+                except Exception: pass
+        _TUNNEL_STREAM_GUARD.reset(guard_token)
         _CURRENT_TUNNEL_RULE.set(None)
+        _FORCED_MATCHED_RULE.set(None)
 
 
 async def pipe(src, dst, on_bytes=None):
@@ -4122,11 +4067,14 @@ async def pipe(src, dst, on_bytes=None):
 async def tunnel(client_r, client_w, host, port, ob):
     """建立隧道并双向转发。"""
     try:
-        up_r, up_w = await asyncio.wait_for(establish(ob, host, port), 15)
+        up_r, up_w = await _establish_with_timeout(ob,host,port,15)
     except Exception as e:
         return None, None, f"{type(e).__name__}: {e}"
-    await asyncio.gather(pipe(client_r, up_w), pipe(up_r, client_w))
-    return up_r, up_w, None
+    try:
+        await asyncio.gather(pipe(client_r, up_w), pipe(up_r, client_w))
+        return up_r, up_w, None
+    finally:
+        up_w.close()
 
 
 # ------------------------------------------------------------------
@@ -4159,8 +4107,11 @@ async def handle_socks5(reader, writer, first):
 
     STATS["total"] += 1
     STATS["active"] += 1
+    up_w=None
     try:
-        up_r, up_w, ob, err = await open_tunnel(host, port)
+        capture = []
+        up_r, up_w, ob, err = await open_tunnel(host, port, traffic_capture=capture)
+        rule_bytes = capture[0] if capture else None
         if err:
             print(f"[socks5] {host}:{port} 失败: {err}", flush=True)
             writer.write(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
@@ -4173,10 +4124,13 @@ async def handle_socks5(reader, writer, first):
         node_name = ob["name"]
         node_kind = "direct" if (ob.get("type") or "direct") == "direct" else "proxy"
         await asyncio.gather(
-            pipe(reader, up_w, lambda n: add_traffic(node_name, "tx", n, node_kind)),
-            pipe(up_r, writer, lambda n: add_traffic(node_name, "rx", n, node_kind)))
+            pipe(reader, up_w, lambda n: add_traffic(node_name, "tx", n, node_kind, rule_bytes=rule_bytes)),
+            pipe(up_r, writer, lambda n: add_traffic(node_name, "rx", n, node_kind, rule_bytes=rule_bytes)))
     finally:
         STATS["active"] -= 1
+        if up_w is not None:
+            try: up_w.close()
+            except Exception: pass
         try:
             writer.close()
         except Exception:
@@ -4253,8 +4207,11 @@ async def handle_http(reader, writer, first):
 
     STATS["total"] += 1
     STATS["active"] += 1
+    up_w=None
     try:
-        up_r, up_w, ob, err = await open_tunnel(host, port)
+        capture = []
+        up_r, up_w, ob, err = await open_tunnel(host, port, traffic_capture=capture)
+        rule_bytes = capture[0] if capture else None
         if err:
             print(f"[http] {host}:{port} 失败: {err}", flush=True)
             writer.write(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
@@ -4268,8 +4225,8 @@ async def handle_http(reader, writer, first):
             node_name = ob["name"]
             node_kind = "direct" if (ob.get("type") or "direct") == "direct" else "proxy"
             await asyncio.gather(
-                pipe(reader, up_w, lambda n: add_traffic(node_name, "tx", n, node_kind)),
-                pipe(up_r, writer, lambda n: add_traffic(node_name, "rx", n, node_kind)))
+                pipe(reader, up_w, lambda n: add_traffic(node_name, "tx", n, node_kind, rule_bytes=rule_bytes)),
+                pipe(up_r, writer, lambda n: add_traffic(node_name, "rx", n, node_kind, rule_bytes=rule_bytes)))
             return
 
         # 普通 HTTP：经隧道后用 origin-form 转发
@@ -4297,7 +4254,7 @@ async def handle_http(reader, writer, first):
                 need -= len(chunk)
         up_w.write(body)
         await up_w.drain()
-        add_traffic(node_name, "tx", len(head_out) + len(body), node_kind)
+        add_traffic(node_name, "tx", len(head_out) + len(body), node_kind, rule_bytes=rule_bytes)
 
         while True:
             data = await up_r.read(65536)
@@ -4305,11 +4262,14 @@ async def handle_http(reader, writer, first):
                 break
             writer.write(data)
             await writer.drain()
-            add_traffic(node_name, "rx", len(data), node_kind)
+            add_traffic(node_name, "rx", len(data), node_kind, rule_bytes=rule_bytes)
     except Exception as e:
         print(f"[http] 转发异常: {e}", flush=True)
     finally:
         STATS["active"] -= 1
+        if up_w is not None:
+            try: up_w.close()
+            except Exception: pass
         try:
             writer.close()
         except Exception:
@@ -4325,6 +4285,16 @@ async def handle_forced_proxy(reader, writer):
 
 
 async def handle_proxy(reader, writer):
+    task = asyncio.current_task()
+    PROXY_TASKS.add(task)
+    try:
+        await _handle_proxy_client(reader, writer)
+    finally:
+        PROXY_TASKS.discard(task)
+        writer.close()
+
+
+async def _handle_proxy_client(reader, writer):
     peer = writer.get_extra_info("peername")
     try:
         first = await asyncio.wait_for(reader.readexactly(1), 20)
@@ -4610,6 +4580,46 @@ async def handle_web(reader, writer):
             await send_json(writer, dict(C, _version=config_version()))
             return
 
+        # ---- 手动规则排序：只更新顺序，不覆盖其他配置 ----
+        if route == "/api/rules/manual-order" and method == "POST":
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except (ValueError, UnicodeError):
+                await send_json(writer, {"error": "排序请求不是有效 JSON"}, 400)
+                return
+            if not isinstance(data, dict) or not isinstance(data.get("_version"), str):
+                await send_json(writer, {"error": "必须提供当前配置版本"}, 400)
+                return
+            if data["_version"] != config_version():
+                await send_json(writer, {"error": "配置已更新，本次拖动未保存，请重新选择"}, 409)
+                return
+            # The payload is a complete permutation of existing manual slots.
+            # Preserve every automatic rule, including interleaved positions and
+            # runtime metadata. Do not accept any modified rule fields.
+            rules = C.get("rules", [])
+            slots = [i for i, r in enumerate(rules) if not r.get("auto")]
+            order = data.get("order")
+            if (not isinstance(order, list) or len(order) != len(slots)
+                    or any(type(i) is not int for i in order) or set(order) != set(slots)):
+                await send_json(writer, {"error": "排序必须完整且仅包含手动规则，不能重复或丢失"}, 400)
+                return
+            if order != slots:
+                reordered = list(rules)
+                for dest, source in zip(slots, order):
+                    reordered[dest] = rules[source]
+                new = dict(C, rules=reordered)
+                # No await between version check and atomic persistence; a
+                # competing web/automatic task cannot interleave on this loop.
+                try:
+                    save_config(new)
+                except Exception as exc:
+                    await send_json(writer, {"error": f"排序写入失败: {exc}"}, 500)
+                    return
+                C = new
+                bump_config_rev()
+            await send_json(writer, {"ok": True, "config_rev": CONFIG_REV, "_version": config_version()})
+            return
+
         # ---- 写配置 ----
         if route == "/api/config" and method == "PUT":
             try:
@@ -4664,6 +4674,7 @@ async def handle_web(reader, writer):
             # 手动编辑规则（改出口 / 标记 manual）后，及时清掉已失效的直连试用，
             # 防止旧试用在用户接管后还触发自动回滚。
             normalize_auto_rule_metadata(new)
+            assign_rule_identities(new.get("rules", []), C.get("rules", []))
 
             # 节点列表有变化时，先把保存前的旧配置留一份，供「节点恢复」使用。
             # 必须在 stamp_node_updates 之前比较，否则 updated_at 变化会被误判成节点改动。
@@ -4714,6 +4725,9 @@ async def handle_web(reader, writer):
                 "failover_failed_nodes": sorted(name for name in _FAILED_OUTBOUNDS if not node_invalid(find_outbound(name))),
                 "node_health_invalid": _health_list()["invalid"],
                 "connections": STATS["active"],
+                "managed_clients": {"singbox":_SB_POOL.snapshot(),"hysteria":_HY_POOL.snapshot(),
+                                    "rule_proxy_nodes":len(_effective_proxy_names()),
+                                    "test_tasks":len(_MANAGED_TEST_TASKS)},
                 "total_connections": STATS["total"],
                 "uptime": fmt_uptime(time.time() - START_TIME),
                 "config_rev": CONFIG_REV,
@@ -4774,6 +4788,10 @@ async def handle_web(reader, writer):
             return
 
         # ---- 出站节点流量统计（代理/直连分开，累计 + 近期均速 + 最近 2 天 1 分钟序列）----
+        if route == "/api/rule-traffic" and method == "GET":
+            await send_json(writer, RULE_BYTES.snapshot(C.get("rules", [])))
+            return
+
         if route == "/api/traffic-stats" and method == "GET":
             await send_json(writer, traffic_snapshot())
             return
@@ -4796,8 +4814,9 @@ async def handle_web(reader, writer):
                 req = json.loads(body.decode("utf-8") or "{}")
             except Exception:
                 req = {}
-            result = await test_outbound(req.get("outbound", ""))
-            await send_json(writer, result)
+            result = await _test_until_disconnect(reader,test_outbound(req.get("outbound", "")))
+            if result is not None:
+                await send_json(writer, result)
             return
 
         # ---- 分享链接（节点二维码）----
@@ -4985,7 +5004,9 @@ async def handle_web(reader, writer):
             if unknown:
                 await send_json(writer, {"error": f"节点不存在: {', '.join(unknown[:5])}"}, 400)
                 return
-            await send_json(writer, await run_video_test(names))
+            result=await _test_until_disconnect(reader,run_video_test(names))
+            if result is not None:
+                await send_json(writer,result)
             return
 
         await send_raw(writer, "404 Not Found", "text/plain; charset=utf-8", b"Not Found")
@@ -5338,24 +5359,12 @@ async def _http_status_probe(reader, writer, target, timeout=8, *, method="HEAD"
 
 
 def describe_test_error(ob, e):
-    if ob.get("type") == "hysteria":
-        if not hysteria_alive(ob["name"]):
-            detail = _hysteria_last_error(ob["name"])
-            lp = HY_LOCAL.get(ob["name"])
-            msg = (f"hysteria 节点不可用：本地 SOCKS5 127.0.0.1:{lp or '?'} 未监听，"
-                   f"上游 {resolve_host(ob['server'])}:{ob['port']} 可能不可达")
-            if detail:
-                msg += f"（{detail}）"
-            return msg
-        return f"hysteria 本地客户端已运行，但访问测试目标失败：{e}"
-    if ob.get("type") == "singbox":
-        if not singbox_alive(ob["name"]):
-            detail = _singbox_last_error(ob["name"])
-            msg = "sing-box 节点不可用：客户端未运行（配置错误或上游不可达）"
-            if detail:
-                msg += f"（{detail}）"
-            return msg
-        return f"sing-box 本地客户端已运行，但访问测试目标失败：{e}"
+    if isinstance(e, ProbeSetupError):
+        return f"本地客户端：{e}"
+    if _managed_pool(ob):
+        if not _managed_alive(ob):
+            return f"本地代理客户端未就绪：{e}"
+        return f"经代理访问目标失败：{e}"
     if isinstance(e, ssl.SSLError):
         return f"TLS 连接失败：{e}"
     if isinstance(e, asyncio.TimeoutError):
@@ -5366,12 +5375,11 @@ def describe_test_error(ob, e):
 
 
 def _managed_alive(ob):
-    t = ob.get("type")
-    if t == "hysteria":
-        return hysteria_alive(ob["name"])
-    if t == "singbox":
-        return singbox_alive(ob["name"])
-    return False
+    pool=_managed_pool(ob)
+    if not pool:
+        return False
+    session=_test_session(ob)
+    return session.alive() if session is not None else pool.alive(ob["name"])
 
 
 async def _test_one_target(ob, target, managed):
@@ -5388,8 +5396,7 @@ async def _test_one_target(ob, target, managed):
                     r, w = await asyncio.wait_for(
                         asyncio.open_connection(target["host"], target["port"]), 6)
                 else:
-                    r, w = await asyncio.wait_for(
-                        establish(ob, target["host"], target["port"]), 6)
+                    r, w = await _establish_with_timeout(ob,target["host"],target["port"],6)
                 break
             except Exception as e:
                 last_err = e
@@ -5422,7 +5429,7 @@ async def _test_one_target(ob, target, managed):
             "port": target["port"],
             "latency_ms": int((time.time() - t0) * 1000),
             "error": describe_test_error(ob, e),
-            "confirmed_failure": isinstance(e,(ConnectionError,OSError,asyncio.TimeoutError)) and (not managed or _managed_alive(ob)),
+            "confirmed_failure": not isinstance(e,ProbeSetupError) and isinstance(e,(ConnectionError,OSError,asyncio.TimeoutError)) and (not managed or _managed_alive(ob)),
         }
     finally:
         if w:
@@ -5444,11 +5451,6 @@ async def test_outbound(name):
 
     kind = ob.get("type", "direct")
     managed = kind in ("hysteria", "singbox")
-    if kind == "hysteria":
-        ensure_hysteria_running(ob["name"])
-    elif kind == "singbox":
-        ensure_singbox_running(ob["name"])
-
     async def run_line(line):
         target = parse_target(line)
         if not target:
@@ -5462,7 +5464,11 @@ async def test_outbound(name):
         return await _test_one_target(ob, target, managed)
 
     t0 = time.time()
-    results = await asyncio.gather(*[run_line(line) for line in lines])
+    try:
+        async with _managed_test_scope(ob):
+            results = await asyncio.gather(*[run_line(line) for line in lines])
+    except (ProbeSetupError,OSError) as exc:
+        results=[{"target":line,"ok":False,"latency_ms":0,"error":str(exc),"confirmed_failure":False} for line in lines]
     resp = {
         "ok": all(r["ok"] for r in results),
         "results": results,
@@ -5536,8 +5542,7 @@ async def _speed_probe(ob, target, max_bytes=SPEED_MAX_BYTES, budget=SPEED_BUDGE
     t0 = time.time()
     writer = None
     try:
-        reader, writer = await asyncio.wait_for(
-            establish(ob, host, port), connect_timeout)
+        reader, writer = await _establish_with_timeout(ob,host,port,connect_timeout)
 
         incoming = outgoing = sslobj = None
         if target.get("scheme") == "https":
@@ -5649,9 +5654,9 @@ def speed_target_lines():
     return test_target_lines(raw) or [DEFAULT_TEST_TARGET]
 
 
-async def speed_test_until_disconnect(reader, names, targets):
-    # 控制台每个连接只处理一个请求。浏览器停止测试时同步取消正在进行的探测。
-    test = asyncio.create_task(run_speed_test(names, targets))
+async def _test_until_disconnect(reader, operation):
+    # 控制台每个连接只处理一个请求；断开即取消测试，释放私有客户端。
+    test = asyncio.create_task(operation)
     disconnected = asyncio.create_task(reader.read(1))
     try:
         done, _ = await asyncio.wait((test, disconnected), return_when=asyncio.FIRST_COMPLETED)
@@ -5660,6 +5665,10 @@ async def speed_test_until_disconnect(reader, names, targets):
         for task in (test, disconnected):
             task.cancel()
         await asyncio.gather(test, disconnected, return_exceptions=True)
+
+
+async def speed_test_until_disconnect(reader, names, targets):
+    return await _test_until_disconnect(reader,run_speed_test(names,targets))
 
 
 async def run_speed_test(names, selected_targets=None):
@@ -5728,20 +5737,17 @@ async def run_speed_test(names, selected_targets=None):
         kind = ob.get("type", "direct")
         managed = kind in ("hysteria", "singbox")
         try:
-            if kind == "hysteria":
-                ensure_hysteria_running(name)
-            elif kind == "singbox":
-                ensure_singbox_running(name)
             async with sem:
-                targets = await asyncio.gather(
-                    *[probe_one(ob, managed, i, line, target)
-                      for i, (line, target) in enumerate(targets_parsed)])
-                if fallback_speed_target is not None:
-                    speed_res = await _speed_probe(ob, fallback_speed_target)
-                elif speed_index is not None:
-                    speed_res = targets[speed_index]
-                else:
-                    speed_res = {}
+                async with _managed_test_scope(ob):
+                    targets = await asyncio.gather(
+                        *[probe_one(ob, managed, i, line, target)
+                          for i, (line, target) in enumerate(targets_parsed)])
+                    if fallback_speed_target is not None:
+                        speed_res = await _speed_probe(ob, fallback_speed_target)
+                    elif speed_index is not None:
+                        speed_res = targets[speed_index]
+                    else:
+                        speed_res = {}
         except Exception as e:
             return {"name": name, "ok": False,
                     "error": describe_test_error(ob, e), "targets": []}
@@ -5925,27 +5931,27 @@ def _failover_probe_target(host, port):
 async def _quick_probe_outbound(ob, target, timeout=FAILOVER_PROBE_TIMEOUT):
     """对候选节点做一次真实的 HTTP(S) 探测；managed 节点给两次启动机会。"""
     kind = ob.get("type", "direct")
-    if kind == "hysteria":
-        ensure_hysteria_running(ob["name"])
-    elif kind == "singbox":
-        ensure_singbox_running(ob["name"])
     attempts = 2 if kind in ("hysteria", "singbox") else 1
     last = {"ok": False, "error": "探测失败"}
-    for i in range(attempts):
-        try:
-            res = await asyncio.wait_for(
-                _test_one_target(ob, target, managed=False), timeout)
-        except asyncio.TimeoutError:
-            res = {"ok": False, "error": "探测超时"}
-        except Exception as e:
-            res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
-        if res.get("ok"):
-            return True, res
-        last = res
-        if i + 1 < attempts:
-            await asyncio.sleep(0.8)
-    return False, last
+    try:
+        async with _managed_test_scope(ob,lane="route"):
+            for i in range(attempts):
+                try:
+                    res = await asyncio.wait_for(
+                        _test_one_target(ob, target, managed=False), timeout)
+                except asyncio.TimeoutError:
+                    res = {"ok":False,"error":"探测超时","confirmed_failure":not _managed_pool(ob) or _managed_alive(ob)}
+                except Exception as e:
+                    res = {"ok":False,"error":f"{type(e).__name__}: {e}","confirmed_failure":not isinstance(e,ProbeSetupError) and confirmed_network_error(e)}
+                if res.get("ok"):
+                    return True, res
+                last = res
+                if i + 1 < attempts:
+                    await asyncio.sleep(0.8)
+            return False, last
 
+    except (ProbeSetupError,OSError) as exc:
+        return False,{"ok":False,"error":describe_test_error(ob,exc),"confirmed_failure":False}
 
 async def _pick_failover_candidate(candidates, target):
     """按历史速度顺序探测候选，返回第一个连通的节点；都失败返回 None。"""
@@ -5959,7 +5965,8 @@ async def _pick_failover_candidate(candidates, target):
         print(f"[failover] 测试候选 {cand}{hint}"
               f"（{target['host']}:{target['port']}）...", flush=True)
         ok, res = await _quick_probe_outbound(ob, target)
-        _observe_failover(ob, ok)
+        if ok or res.get("confirmed_failure") is not False:
+            _observe_failover(ob,ok)
         if ok:
             return ob
         print(f"[failover] 候选 {cand} 不可用: {res.get('error', '')}", flush=True)
@@ -5987,6 +5994,7 @@ def _switch_default_proxy(failed_name, cand, target):
         return False
     C["final_outbound"] = cand
     bump_config_rev()
+    _retire_failed_managed(failed_ob)
     try:
         save_config(C)
     except Exception as e:
@@ -6047,8 +6055,9 @@ async def _failover_default_proxy(failed_name, host=None, port=0, reason=""):
                 return
 
             target = _failover_probe_target(host, port)
-            ok, _ = await _quick_probe_outbound(old, target)
-            _observe_failover(old, ok)
+            ok, result = await _quick_probe_outbound(old,target)
+            if ok or result.get("confirmed_failure") is not False:
+                _observe_failover(old,ok)
             if ok:
                 FAILOVER_STATE.update({"at_mono": now, "at": time.time(), "ok": True,
                                        "from": failed_name, "to": failed_name})
@@ -6082,8 +6091,9 @@ async def _failover_default_proxy(failed_name, host=None, port=0, reason=""):
                 same_endpoint = (neutral["host"], neutral["port"]) == \
                                 (target["host"], target["port"])
                 if not same_endpoint:
-                    ok, _ = await _quick_probe_outbound(old, neutral)
-                    _observe_failover(old, ok)
+                    ok, result = await _quick_probe_outbound(old,neutral)
+                    if ok or result.get("confirmed_failure") is not False:
+                        _observe_failover(old,ok)
                     if ok:
                         FAILOVER_STATE.update({"at_mono": time.monotonic(),
                                                "at": time.time(), "ok": True,
@@ -6345,7 +6355,7 @@ def _traffic_finalize_series(rec, now=None):
     _traffic_trim_series(rec, time.time() if now is None else now)
 
 
-def add_traffic(name, direction, count, kind=None, at=None):
+def add_traffic(name, direction, count, kind=None, at=None, *, rule_bytes=None):
     """管道每转发一块数据调用一次；direction 为 rx（下载）或 tx（上传）。
 
     kind 由调用方按当前出站类型传入（proxy / direct），避免每次数据块都查配置。
@@ -6361,6 +6371,12 @@ def add_traffic(name, direction, count, kind=None, at=None):
     if kind not in TRAFFIC_KINDS:
         kind = _traffic_kind_for(name)
     now = time.time() if at is None else at
+    if rule_bytes is not None and kind == "proxy":
+        try:
+            rule_bytes.add(now, direction, count)
+        except Exception:
+            # 任何统计异常都不得中断转发。
+            pass
 
     rec = TRAFFIC.get(name)
     if rec is None:
@@ -7270,26 +7286,26 @@ class _TunnelConn:
 
 
 async def _open_https_tunnel(ob, host, port, timeout, verify=False):
-    reader, writer = await asyncio.wait_for(establish(ob, host, port), timeout)
-    ctx = ssl.create_default_context()
-    if verify:
-        ctx.check_hostname = True
-        ctx.verify_mode = ssl.CERT_REQUIRED
-    else:
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
-    sslobj = ctx.wrap_bio(
-        incoming, outgoing, server_side=False,
-        server_hostname=host if verify else (None if _is_ip(host) else host),
-    )
-    conn = _TunnelConn(reader, writer, sslobj, incoming, outgoing)
+    reader, writer = await _establish_with_timeout(ob,host,port,timeout)
     try:
+        ctx = ssl.create_default_context()
+        if verify:
+            ctx.check_hostname = True
+            ctx.verify_mode = ssl.CERT_REQUIRED
+        else:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        sslobj = ctx.wrap_bio(
+            incoming, outgoing, server_side=False,
+            server_hostname=host if verify else (None if _is_ip(host) else host),
+        )
+        conn = _TunnelConn(reader, writer, sslobj, incoming, outgoing)
         conn.set_deadline(timeout)
         await conn.handshake()
     except BaseException:
         # 握手被重置/超时时把底层连接关掉，避免探测失败后泄漏 socket
-        await conn.close()
+        writer.close()
         raise
     return conn
 
@@ -7395,7 +7411,7 @@ async def _video_probe(ob, timeout=VIDEO_TEST_TIMEOUT):
         host, _, qs = rest_url.partition("/")
         path = "/" + qs
 
-        conn.close()
+        await conn.close()
         conn = await _open_https_tunnel(ob, host, 443, timeout)
         req = (
             f"GET {path} HTTP/1.1\r\n"
@@ -7479,12 +7495,9 @@ async def run_video_test(names):
             return {"name": name, "ok": False, "error": "节点不存在"}
         kind = ob.get("type", "direct")
         try:
-            if kind == "hysteria":
-                ensure_hysteria_running(name)
-            elif kind == "singbox":
-                ensure_singbox_running(name)
             async with sem:
-                res = await _video_probe(ob)
+                async with _managed_test_scope(ob):
+                    res = await _video_probe(ob)
         except Exception as e:
             res = {"ok": False, "error": describe_test_error(ob, e)}
         return {"name": name, **res}
@@ -7620,9 +7633,20 @@ async def auto_rule_self_check_task():
             raise
 
 
+async def rule_traffic_writer(stop):
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), RULE_BYTES_FLUSH_SECONDS)
+        except asyncio.TimeoutError:
+            await RULE_BYTES.flush()
+
+
 async def main():
-    global C
+    global C, _MANAGED_TEST_ENDING
+    _MANAGED_TEST_ENDING=False
     C = load_config()
+    RULE_BYTES.load()
+    RULE_BYTES.sync_rules(C.get("rules", []))
     load_node_stats()
     load_traffic_stats()
     load_notifications()
@@ -7661,6 +7685,8 @@ async def main():
     watchdog = asyncio.create_task(hysteria_watchdog())
     sb_watchdog = asyncio.create_task(singbox_watchdog())
     traffic_task = asyncio.create_task(traffic_watchdog())
+    rule_bytes_stop = asyncio.Event()
+    rule_bytes_task = asyncio.create_task(rule_traffic_writer(rule_bytes_stop))
     review_task = asyncio.create_task(review_worker())
     success_flusher = asyncio.create_task(success_counter_flusher())
     selfcheck_task = asyncio.create_task(auto_rule_self_check_task())
@@ -7696,9 +7722,9 @@ async def main():
     print(f"  sing-box 客户端 {SB_BIN}"
           f"{'' if binary_ready(SB_BIN) else '（未找到，相关节点不可用）'}", flush=True)
     if hy_count:
-        print(f"  hysteria 节点 {hy_count} 个（内置客户端运行中）", flush=True)
+        print(f"  hysteria 节点 {hy_count} 个（按需启动/空闲回收）", flush=True)
     if sb_count:
-        print(f"  sing-box 节点 {sb_count} 个（VLESS / VMess / Hysteria2 等）", flush=True)
+        print(f"  sing-box 节点 {sb_count} 个（按需启动/空闲回收）", flush=True)
     if C.get("web_username"):
         print(f"  控制台认证 已启用 ({C['web_username']})", flush=True)
     print("=" * 52, flush=True)
@@ -7711,9 +7737,11 @@ async def main():
         await stop
     finally:
         print("\n[main] 正在关闭…", flush=True)
+        _MANAGED_TEST_ENDING=True
         watchdog.cancel()
         sb_watchdog.cancel()
         traffic_task.cancel()
+        rule_bytes_stop.set()
         selfcheck_task.cancel()
         review_task.cancel()
         success_flusher.cancel()
@@ -7722,18 +7750,30 @@ async def main():
         geo_task.cancel()
         if AUTO_DETECT_TASK is not None:
             AUTO_DETECT_TASK.cancel()
-        stop_hysteria()
-        stop_singbox()
+        # 停止接收新消费者并等待既有连接停止转发，再写入最终规则统计。
+        if forced_srv:
+            forced_srv.close()
+        proxy_srv.close()
+        web_srv.close()
+        await asyncio.sleep(0)
+        consumers = list(PROXY_TASKS)
+        for task in consumers:
+            task.cancel()
+        await asyncio.gather(*consumers, return_exceptions=True)
+        if forced_srv:
+            await forced_srv.wait_closed()
+        await proxy_srv.wait_closed()
+        await rule_bytes_task
+        await RULE_BYTES.flush()
+        test_tasks=list(_MANAGED_TEST_TASKS)
+        for task in test_tasks:
+            task.cancel()
+        await asyncio.gather(*test_tasks,return_exceptions=True)
+        await asyncio.gather(_HY_POOL.close(),_SB_POOL.close())
         save_traffic_stats()
         if SUCCESS_DIRTY or RULE_TRAFFIC_DIRTY:
             save_counters(DATA_DIR, C["rules"])
-        if forced_srv:
-            forced_srv.close()
-            await forced_srv.wait_closed()
-        web_srv.close()
-        proxy_srv.close()
         await web_srv.wait_closed()
-        await proxy_srv.wait_closed()
 
 
 if __name__ == "__main__":
