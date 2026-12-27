@@ -322,7 +322,8 @@ class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
 
         main._direct_tls_ok = tls_fail
         r, w, ob, err = await main.open_tunnel("offline.test", 443)
-        self.assertIn("断网", err)
+        self.assertIsNone(err)
+        self.assertEqual(ob["name"], "px")
         self.assertEqual(self.rules_for("offline.test"), [])
 
     async def test_offline_direct_rule_failure_does_not_demote(self):
@@ -338,11 +339,12 @@ class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
 
         main.establish = direct_down
         r, w, ob, err = await main.open_tunnel("offline-direct.test", 443)
-        self.assertIn("断网", err)
+        self.assertIsNone(err)
+        self.assertEqual(ob["name"], "px")
         self.assertEqual(rule["kind"], "direct")
         self.assertEqual(rule["fail_count"], 0)
 
-    async def test_offline_proxy_traffic_is_dropped_without_connecting(self):
+    async def test_direct_probe_failure_still_uses_configured_proxy(self):
         main.C["rules"] = [{"id": "r1", "type": "domain-suffix",
                             "value": "blocked.test", "outbound": "PROXY",
                             "enabled": True, "auto": False}]
@@ -356,8 +358,46 @@ class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
 
         main.establish = connect
         r, w, ob, err = await main.open_tunnel("blocked.test", 443)
-        self.assertIn("断网", err)
-        self.assertEqual(calls, [])
+        self.assertIsNone(err)
+        self.assertEqual(ob["name"], "px")
+        self.assertEqual(calls, [("px", "blocked.test", 443)])
+
+    async def test_proxy_success_does_not_wait_for_direct_recheck(self):
+        main.DIRECT_CONNECTIVITY.update(checked=True, ok=False, at=time.monotonic() - 300)
+        async def unexpected(**kwargs):
+            raise AssertionError("正常代理请求不应触发外部直连探测")
+        main._probe_direct_connectivity = unexpected
+        for outbound, expected in (("PROXY", "px"), ("px-b", "px-b"), ("DIRECT", "DIRECT")):
+            main.C["rules"] = [dict(type="domain", value="api.example", outbound=outbound)]
+            _, _, ob, err = await main.open_tunnel("api.example", 443)
+            self.assertIsNone(err)
+            self.assertEqual(ob["name"], expected)
+        self.assertEqual(len(self.connects), 3)
+        self.assertFalse(main.DIRECT_CONNECTIVITY["ok"])
+
+    async def test_direct_and_proxy_failure_keeps_default_without_retry_storm(self):
+        main.DIRECT_CONNECTIVITY.update(checked=True, ok=False, at=time.monotonic())
+        main.C["rules"] = [dict(type="domain", value="api.example", outbound="PROXY")]
+        async def fail(ob, host, port):
+            self.connects.append(ob["name"])
+            raise ConnectionError("proxy unavailable")
+        main.establish = fail
+        _, _, _, err = await main.open_tunnel("api.example", 443)
+        self.assertIn("暂不切换", err)
+        self.assertEqual(self.connects, ["px"])
+        self.assertIsNone(main.FAILOVER_TASK)
+        self.assertEqual(main.C["final_outbound"], "px")
+
+    async def test_explicit_direct_never_falls_back_when_direct_probe_failed(self):
+        main.DIRECT_CONNECTIVITY.update(checked=True, ok=False, at=time.monotonic())
+        main.C["rules"] = [dict(type="domain", value="direct.example", outbound="DIRECT")]
+        async def fail(ob, host, port):
+            self.connects.append(ob["name"])
+            raise ConnectionError("unavailable")
+        main.establish = fail
+        _, _, _, err = await main.open_tunnel("direct.example", 443)
+        self.assertTrue(err)
+        self.assertEqual(self.connects, ["DIRECT"])
 
     async def test_direct_connectivity_probe_is_rate_limited_to_once_per_second(self):
         main.DIRECT_CONNECTIVITY.update(
@@ -389,7 +429,7 @@ class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await main.direct_internet_ok(force=True))
         down = [n for n in main.NOTIFICATIONS if n["category"] == "network_down"]
         self.assertEqual(len(down), 1)
-        self.assertIn("断网", down[0]["message"])
+        self.assertIn("代理继续", down[0]["message"])
         self.assertGreater(down[0]["at"], 0)
 
         main.DIRECT_CONNECTIVITY["at"] = time.monotonic() - 10
@@ -565,6 +605,8 @@ class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(message.index("代理 → 直连：proxy-direct.test"),
                         message.index("【检测无效｜直连与代理均不可用】"))
         self.assertIn("proxy-blocked.test", message)
+        self.assertIn("直连 无响应/", message)
+        self.assertIn("代理 200/", message)
 
     async def test_detect_does_not_promote_when_direct_page_differs_from_proxy(self):
         # 现象同 yandex.com：直连能完成 TLS 并返回 302 到地区门户页，代理返回正常页面。

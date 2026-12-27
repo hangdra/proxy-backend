@@ -275,7 +275,8 @@ class PeriodicAutoCheckTests(unittest.IsolatedAsyncioTestCase):
 
         main.establish = direct_down
         r, w, ob, err = await main.open_tunnel("offline-trial.example", 443)
-        self.assertIn("断网", err or "")
+        self.assertIsNone(err)
+        self.assertEqual(ob["name"], "px")
         self.assertEqual(rule["kind"], "direct")
         self.assertEqual(rule["direct_trial"]["attempts"], 0)
 

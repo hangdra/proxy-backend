@@ -76,6 +76,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# 原生 LaunchAgent 与 Docker 共用同一 data 目录和监听端口，不能同时启用。
+if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" && -f native_macos.py && -d runtime/macos-native ]]; then
+  python3 -B native_macos.py _check-docker-build
+fi
+
 IMAGE_TAG="${IMAGE_TAG:-$(date +%Y%m%d-%H%M%S)}"
 export IMAGE_TAG
 

@@ -8,7 +8,8 @@ RUNTIME_FIELDS = ("last_traffic_at", "last_success_at", "success_count", "fail_c
                   "recent_results", "consecutive_failures", "fault_level", "client_streak",
                   "tls_streak", "client_fail_count", "last_event_at", "event_kind",
                   "last_fail_kind", "last_fail_at", "burst", "next_probe_at", "probe_state",
-                  "confirm_at", "review_retries")
+                  "confirm_at", "review_retries", "last_periodic_check_at",
+                  "last_periodic_check_result")
 
 
 def _identity(rule):
@@ -51,7 +52,8 @@ def restore_counters(directory, rules):
                         trial[field] = saved[field]
             for key in RUNTIME_FIELDS:
                 value = counters.get(key)
-                if key in ("recent_results", "event_kind", "last_fail_kind", "probe_state"):
+                if key in ("recent_results", "event_kind", "last_fail_kind", "probe_state",
+                           "last_periodic_check_result"):
                     if isinstance(value, str):
                         rule[key] = value
                 elif isinstance(value, (int, float)) and value >= (-1 if key == "fault_level" else 0):

@@ -385,6 +385,9 @@ main{padding:clamp(22px, 1.8vw, 38px) clamp(16px, 1.6vw, 34px) 80px;max-width:va
 .section-head:first-of-type{margin-top:0}
 .section-head > div:first-child{flex:1;min-width:0}
 .section-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex-shrink:0}
+#autoDetectScope{width:auto;max-width:100%;font-size:var(--fs-sm);padding-block:.5em}
+#periodicCheckStatus{color:var(--muted);font-size:var(--fs-sm);line-height:1.6}
+@media(max-width:980px){.auto-rule-head{flex-direction:column;align-items:stretch}.auto-rule-head .section-actions{max-width:100%}}
 .section-head h3{margin:0;font-size:var(--fs-md);font-weight:600}
 .section-head .hint{margin:.25em 0 0;color:var(--muted);font-size:var(--fs-sm);line-height:1.6}
 .bypass{
@@ -880,16 +883,21 @@ body:has(.node-health-dialog){overflow:hidden}
     </div>
     <div class="list" id="ruleList"></div>
 
-    <div class="section-head">
+    <div class="section-head auto-rule-head">
       <div>
         <h3>自动学习的分流规则</h3>
         <p class="hint">直连成功记为「直连规则」；直连失败、默认代理连接成功记为「代理规则」。可信等级越高，连续失败容忍度越高。5 秒内同类失败合并统计为一次故障，达到阈值会复测。近期成功率按最近 100 个有效样本计算。点击「升级为手动分流规则」可把它移到上方手动列表，之后自动学习、自检和自动检测都不会再修改它。</p>
       </div>
       <div class="section-actions">
-        <button class="btn sm" id="autoDetectBtn" title="检测可检测的自动规则当前直连 / 代理是否有效，结果写入通知">自动检测</button>
+        <select id="autoDetectScope" aria-label="自动规则检测范围">
+          <option value="recent">近 3 天有流量</option>
+          <option value="all">全部可检测规则</option>
+        </select>
+        <button class="btn sm" id="autoDetectBtn" title="对比直连和代理。可能切换出口，可在通知中撤回。">开始检测</button>
         <button class="btn sm ghost" id="clearAutoRulesBtn">清理自动规则</button>
       </div>
     </div>
+    <p class="hint" id="periodicCheckStatus">后台巡检只检查近 3 天用过的自动代理规则，同一规则 24 小时内不重复巡检。</p>
     <div class="auto-grid">
       <div class="auto-col">
         <div class="auto-col-head">
@@ -3283,8 +3291,8 @@ const NOTIF_CATEGORY_LABEL = {
   default_switch: '默认切换',
   default_unavailable: '默认节点不可用',
   default_switch_failed: '切换失败',
-  network_down: '网络中断',
-  network_up: '网络恢复',
+  network_down: '直连探测异常',
+  network_up: '直连探测恢复',
   auto_detect: '自动检测',
   auto_self_check: '自动巡检',
 };
@@ -5083,7 +5091,7 @@ function ruleTrafficHtml(rule) {
   </div>`;
 }
 async function loadRuleTraffic() {
-  if (!document.querySelector('#pane-rules.active') || ruleTrafficLoading) return;
+  if (document.visibilityState === 'hidden' || ruleTrafficLoading || !document.querySelector('#pane-rules.active')) return;
   ruleTrafficLoading = true;
   const notice = $('#ruleTrafficNotice');
   const base = '仅统计本服务实际代理转发，直连不计；近 7 天为北京时间今日及前 6 个自然日。↓ 下载 / ↑ 上传。';
@@ -7377,11 +7385,17 @@ $('#clearAutoRulesBtn').addEventListener('click', () => {
 
 let autoDetectTimer = null;
 
-function setAutoDetectBusy(busy) {
+function setAutoDetectBusy(busy, progress) {
   const btn = $('#autoDetectBtn');
   if (!btn) return;
   btn.disabled = !!busy;
-  btn.textContent = busy ? '检测中…' : '自动检测';
+  const scope = $('#autoDetectScope');
+  scope.disabled = !!busy;
+  if (busy && progress && typeof progress.recent_only === 'boolean') {
+    scope.value = progress.recent_only ? 'recent' : 'all';
+  }
+  btn.textContent = !busy ? '开始检测' : progress?.total
+    ? '已检测 ' + progress.done + '/' + progress.total + ' 个域名' : '准备检测…';
 }
 
 async function pollAutoDetect() {
@@ -7390,7 +7404,7 @@ async function pollAutoDetect() {
   try {
     const state = await api('/api/auto-rules/detect');
     if (state.running) {
-      setAutoDetectBusy(true);
+      setAutoDetectBusy(true, state.progress);
       autoDetectTimer = setTimeout(pollAutoDetect, 1500);
       return;
     }
@@ -7403,12 +7417,13 @@ async function pollAutoDetect() {
       return;
     }
     if (s.offline) {
-      toast('本机网络不可用，已跳过检测', 'error');
+      toast('直连探测不可用，已跳过检测', 'error');
       return;
     }
     const changed = Number(s.changed) || 0;
     const invalid = Number(s.invalid) || 0;
-    if (changed) toast(`检测完成：${changed} 条规则已切换出口`, 'ok');
+    if (!s.checked) toast('当前范围没有可检测的规则');
+    else if (changed) toast(`检测完成：${changed} 条规则已切换出口`, 'ok');
     else if (invalid) toast(`检测完成：${invalid} 条规则无效`, 'error');
     else if (s.waiting) toast(`检测完成：${s.waiting} 条结果待确认，保留原出口`);
     else toast('检测完成：未发现需要切换的规则', 'ok');
@@ -7427,9 +7442,11 @@ async function startAutoDetect() {
       return;
     }
   }
+  const scope = $('#autoDetectScope').value;
+  if (scope === 'all' && !confirm('将主动访问全部可检测的自动规则域名，每个域名最多发起 5 次 HTTPS 请求。检测可能切换出口，是否继续？')) return;
   setAutoDetectBusy(true);
   try {
-    const r = await api('/api/auto-rules/detect', {
+    const r = await api('/api/auto-rules/detect?scope=' + scope, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: '{}'
@@ -7446,7 +7463,7 @@ async function resumeAutoDetect() {
   try {
     const state = await api('/api/auto-rules/detect');
     if (state.running) {
-      setAutoDetectBusy(true);
+      setAutoDetectBusy(true, state.progress);
       autoDetectTimer = setTimeout(pollAutoDetect, 1000);
     }
   } catch {
@@ -8635,12 +8652,25 @@ async function refreshLearnedConfig() {
   }
 }
 
+function showPeriodicStatus(summary) {
+  const line = $('#periodicCheckStatus');
+  if (!line || !summary?.at) return;
+  const label = new Date(summary.at * 1000).toLocaleString();
+  const skipped = summary.skipped_reasons?.recently_checked || 0;
+  const result = summary.offline ? '直连探测不可用，已跳过'
+    : '检查 ' + summary.checked + ' 条，切换 ' + summary.switched + ' 条'
+      + (skipped ? '，跳过 24 小时内已检查的 ' + skipped + ' 条' : '');
+  const text = '上次后台巡检 ' + label + ' · ' + result + '。仅巡检近 3 天用过的自动代理规则。';
+  if (line.textContent !== text) line.textContent = text;
+}
+
 async function pollStatus() {
-  if (saving) return;
+  if (document.visibilityState === 'hidden' || saving || pollInFlight) return;
   const job = (async () => {
     try {
       const generation = nodeHealthGeneration;
       const s = await api('/api/status');
+      showPeriodicStatus(s.periodic_check);
       const managedSummary=$('#managedRuntimeSummary');
       if (managedSummary && s.managed_clients) {
         const m=[s.managed_clients.singbox,s.managed_clients.hysteria].filter(Boolean);
@@ -8725,10 +8755,17 @@ async function init() {
   loadNotifications(false);
   pollStatus();
   resumeAutoDetect();
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    pollStatus();
+    loadTrafficStats();
+    loadRuleTraffic();
+    if (notifOpen) updateNotifAgo();
+  });
   setInterval(pollStatus, 5000);
   setInterval(loadTrafficStats, 10000);
   setInterval(loadRuleTraffic, 10000);
-  setInterval(() => { if (notifOpen) updateNotifAgo(); }, 30000);
+  setInterval(() => { if (notifOpen && document.visibilityState === 'visible') updateNotifAgo(); }, 30000);
 }
 
 $('#nodeHealthBtn').addEventListener('click', openNodeHealth);

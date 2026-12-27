@@ -13,21 +13,30 @@ class RouteIndex:
     def __init__(self, rules):
         self.rules = rules
         self.size = len(rules)
+        self.by_id = {}
         self.domains = {}
         self.suffixes = {}
         self.other = []
+        self.cidrs = []
         for i, rule in enumerate(rules):
+            rid = rule.get("id")
+            if isinstance(rid, str) and rid:
+                self.by_id.setdefault(rid, i)  # 重复 ID 沿用首条匹配
             kind = (rule.get("type") or "").lower()
             value = (rule.get("value") or "").strip().lower().rstrip(".")
             if kind == "domain":
                 self.domains.setdefault(value, []).append(i)
             elif kind == "domain-suffix":
                 self.suffixes.setdefault(value.lstrip("."), []).append(i)
+            elif kind == "ip-cidr":
+                self.cidrs.append(i)
             else:
                 self.other.append(i)
 
-    def candidates(self, host):
+    def candidates(self, host, include_cidrs=True):
         lists = [self.other, self.domains.get(host, ())]
+        if include_cidrs and self.cidrs:
+            lists.append(self.cidrs)
         while host:
             if host in self.suffixes:
                 lists.append(self.suffixes[host])
