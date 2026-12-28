@@ -16,3 +16,12 @@ assert.match(els['#countryFilterChips'].innerHTML,/本地<b>1<\/b>/);
 assert.doesNotMatch(els['#countryFilterChips'].innerHTML,/本地<b>[^<]*(?:%|\/)/);
 vm.runInNewContext("failoverFailedNames.delete('n0');renderNodeFilter()",c);
 assert.match(els['#groupFilterChips'].innerHTML,/G1<b>5\/15 · 33.3%/);
+
+const order = src.slice(src.indexOf('function orderedNodeEntries()'),src.indexOf('let nodeHealthModal ='));
+Object.assign(c,{nodeRuleCounts:()=>new Map([['n1',10]]),nodePerf:()=>({speed:1,latency:2,failed:false}),
+  fmtRuleTime:String,fmtRelativeTime:()=> '2 分钟前'});
+vm.runInNewContext(order,c);
+assert.equal(vm.runInNewContext('orderedNodeEntries().at(-6).ob.name',c),'n1');
+assert.match(vm.runInNewContext('failureTag([1,2])',c),/第 1 次：2 分钟前.*\n第 2 次：2 分钟前.*自动切换失败 ×2/);
+assert.match(vm.runInNewContext('failureTag([1,2],true)',c),/降级失效 ×2/);
+assert.doesNotMatch(vm.runInNewContext('failureTag([1])',c),/×1/);

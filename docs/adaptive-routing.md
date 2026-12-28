@@ -165,10 +165,12 @@ flowchart TD
 
 分组名称与国家 / 地区标签使用同一份实际故障切换观测：**失败节点数 / 当前代理节点总数 · 百分比**。15 个节点中，前 6 个失败，第 7 个成功，其余没试，显示 **6/15 · 40%**，不是 6/7。0/15 不表示全部测试通过。直连不是代理节点；仅有直连时显示 0/0 · —。
 
-1. 默认出口复测、同组候选探测、规则故障切换及配额切换中实际尝试备用连接：失败记入集合，重复失败只算一次。跳过、超额本身或未尝试不计。
-2. 同一节点后来成功连接或故障复测成功就移出；其他节点成功不抹掉它的失败记录。因此这是本次服务运行中各节点最近一次观测的状态，不是请求失败率，也不是对所有网站可用性的保证。
-3. 更换节点连接参数、移动分组或移除节点后清掉过时观测；国家标签按当前所属国家聚合。重启后无历史失败。无需新增探测。
-4. 实现：`main.py::_observe_failover` 与 `_prune_failover_observations` 维护状态，`GET /api/status` 仅返回失败的节点名称；`index.html::nodeFilterOptions/renderNodeFilter` 随原有状态轮询更新标签。回归入口：`tests/test_observed_failover.py`、`node tests/test_observed_failover_ui.js`。
+1. `main.py::_observe_failover` 记录默认出口复测、同组候选探测、自定义规则和配额切换中实际连接失败的时间。组统计对同一节点只计一次，卡片显示连续次数。同轮默认出口公共目标复核不重复计失败。跳过、流量超限本身或探测器启动错误不计。
+2. 全局设置的 `failover_cooldown_minutes` 默认 10 分钟，`failover_failure_limit` 默认 3 次，均为正整数。每次失败重新计时。`_failover_blocked` 用于候选排序、优先借用默认出口、备用连接、联动组和默认出口切换。冷却期间已有规则仍可连接，成功连接或检测成功会清零连续次数，冷却仍持续到期。到期只恢复候选资格，不清零。
+3. `_demote_if_due` 在达标后标记「降级失效」，移入失效区并退出组统计。当前默认出口等其他节点接管后再降级，撤回切换不能直接选回失效节点。保存较低阈值时会重新检查已有记录。手动恢复清除次数及冷却，保留健康待核实记录。
+4. `data/node_health.json` 按名称和连接指纹保存连续时间、分组、最后失败时间及失效来源。`_prune_failover_observations` 在启动与更新配置时重建索引，排除已移除或连接身份不同的节点，清除未失效节点跨组的连续记录。旧版仅存内存的次数不会补造。
+5. `GET /api/status` 返回 `failover_failed_nodes`、`failover_failure_times` 和带来源的失效列表。`index.html` 的 `orderedNodeEntries` 将失败节点排在正常节点后，`failureTag` 首次显示「自动切换失败」，重复显示「自动切换失败 ×2」等，悬停逐次显示相对时间与日期。`invalidNodePanel` 区分「降级失效」和「健康检测失效」。
+6. 隔离验证通过。Python 的 test_observed_failover、test_node_health、test_node_groups、test_manual_rule_order、test_failover_toggle 共 35 项，覆盖冷却边界、重载、恢复、默认出口接管及撤回。Node 的 test_observed_failover_ui.js、test_node_health_ui.js 与 test_node_health_browser.js 通过，Chrome 使用随机回环模拟接口核验排序、标签、提示内容及健康检测弹窗。
 
 ### 节点健康检测
 `GET /api/node-health` 读取最近七天实际失败且尚未成功的节点；以节点名和连接内容指纹作为 ID，失败历史与失效标记持久存于 `data/node_health.json`。此前未记录的实际失败不补造。成功连接或已有延迟测试成功清除待检记录。POST 同一路径支持 test / cancel / restore。节点串行，按现有配置的全部测试目标检测；每节点内最多 8 个目标并发，每目标限时 14 秒。部分成功保留；全部明确失败且本机网络正常才失效，测试器错误、配置变化、取消或当前默认出口不失效。失效节点保留配置，排除自动切换；指定失效节点时遵循原规则自动切换或丢弃连接，不回退直连。恢复显式撤销标记。回归：tests/test_node_health.py。
@@ -219,3 +221,20 @@ flowchart TD
 - main.py 的 add_traffic 只在缺少统计序列时创建，_traffic_day 仅缓存最近一次换算，转发按整秒传入本地时间戳。traffic_tick 每次统一计算清理边界，仅在有过期日期时重建日统计。规则流量的北京时间口径保持不变。
 - /api/status 用 _status_rule_counts 一次汇总自动规则，_health_list(invalid_only=True) 复用受节点对象和配置版本约束的标识，只生成失效记录。完整健康管理仍计算候选名单。index.html 在页面隐藏时跳过 pollStatus、loadRuleTraffic 和 loadTrafficStats 的常规刷新，保留自动保存。回到前台立即尝试刷新，规则流量只在规则页请求，进行中的请求不重复发起。已发出的请求和主动检测任务不会被取消。
 - 离线验证覆盖 tests/test_hot_paths.py 的列表替换、重复 ID、重排、记账节流、跨日、回拨、清理与节点替换，以及 tests/test_dashboard_polling.js 的隐藏、自动保存、恢复和请求去重。15 组 Python 测试共 166 项和 4 个控制台脚本通过。使用模拟数据与本机随机端口，未发起真实上游探测。
+
+## 通知合并与联动提醒
+
+按 Python 语法树统计 `main.py` 的 `add_notification` 调用位置，改动前 24 处、13 类，改动后 25 处、14 类。该统计表示代码分支数量，实际产生条数还受触发条件和冷却时间影响。页面操作的短时提示由 `index.html` 的 `toast` 独立处理。
+
+| 通知来源 | 调用位置数 | 展示方式 |
+| --- | ---: | --- |
+| 自动巡检、自动检测 | 8 | 保留试用、回滚、结果和单独撤回 |
+| 默认出口 | 4 | 成功切换只报一次，包含验证目标并保留撤回。无候选和全部失败分别说明 |
+| 自定义出口 | 4 | 保留节点缺失、连接丢弃或切换结果，省略切换前的不可用预告 |
+| 流量上限 | 3 | 直接切换成功时在结果中说明超限，关闭自动切换时只报丢弃 |
+| 直连探测 | 2 | 异常和恢复分别保留 |
+| 联动组 | 4 | 统一成功一条。同步冲突、跨组或保存失败用红色提醒。空闲无解不提醒 |
+
+`main.py` 的 `_failover_default_proxy`、`_connect_default_quota`、`_connect_custom_rule` 和 `_run_action` 产生结果。`add_notification`、`load_notifications` 保留 error 级别，邮件以警告发送。同一联动组的同步冲突在 5 分钟内只提醒一次。`index.html` 的 `notificationRows` 与 `renderNotifications` 将 120 秒内标题、消息、级别和目标节点相同的自定义切换合并显示次数与规则。原始记录和已读状态保留，带撤回操作的记录单独展示。
+
+本次离线回归通过 94 项 Python 测试（自动学习 58、节点分组 19、故障开关 7、热路径 5、运行状态 3、手动排序 2）及隔离 Chromium 界面回归。联动流程和探测范围见[手动规则联动组](manual-rule-order.md#更改出口与联动组)。

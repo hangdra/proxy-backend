@@ -52,3 +52,54 @@ class Observations(unittest.IsolatedAsyncioTestCase):
             config["outbounds"].remove(other)
             main._prune_failover_observations()
             self.assertEqual(set(main._FAILED_OUTBOUNDS), {"n3","n4","n5"})
+
+    async def test_cooldown_demotion_restart_and_restore(self):
+        a,b = [dict(name=n,type="http",server="localhost",port=i+1,group=1)
+               for i,n in enumerate(("a","b"))]
+        cfg = dict(outbounds=[a,b], rules=[], final_outbound="a",
+                   failover_cooldown_minutes=2, failover_failure_limit=2)
+        with tempfile.TemporaryDirectory() as tmp, patch.multiple(
+                main, DATA_DIR=tmp, C=cfg, _HEALTH={}, _FAILED_OUTBOUNDS={},
+                _HEALTH_ID_CACHE={}), patch.object(main.time, "time", return_value=1000) as now:
+            main._observe_failover(b, False)
+            main._HEALTH = None
+            main._prune_failover_observations()
+            self.assertEqual(list(main._FAILED_OUTBOUNDS), ["b"])
+            now.return_value = 1119
+            self.assertFalse(main.rank_failover_candidates(exclude="a"))
+            with patch.object(main, "_quick_probe_outbound") as probe:
+                self.assertIsNone(await main._pick_failover_candidate([b], {}))
+                probe.assert_not_called()
+            self.assertFalse(main._switch_default_proxy("a","b",{}))
+            now.return_value = 1120
+            self.assertEqual(main.rank_failover_candidates(exclude="a"), [b])
+            main._observe_failover(b, False)
+            row, = main._health_list()["invalid"]
+            self.assertEqual(row["reason"], "failover")
+            self.assertEqual(row["failures"], [1000,1120])
+            self.assertNotIn("b", main._FAILED_OUTBOUNDS)
+            await main._health_request(dict(action="restore",ids=[row["id"]]))
+            self.assertFalse(main._failover_blocked(b))
+            main._observe_failover(b, False)
+            main._observe_failover(b, True)
+            self.assertNotIn("b", main._FAILED_OUTBOUNDS)
+            self.assertTrue(main._failover_blocked(b))
+            now.return_value += 120
+            main._observe_failover(b, False)
+            self.assertEqual(main._failover_record(b)["failover_times"], [1240])
+            main._observe_failover(a, False)
+            self.assertNotIn(a,main._fallback_proxy_candidates("b"))
+
+    async def test_default_demotion_waits_for_replacement(self):
+        a,b = [dict(name=n,type="http",server="localhost",port=i+1,group=1)
+               for i,n in enumerate(("a","b"))]
+        cfg = dict(outbounds=[a,b], rules=[], final_outbound="a", failover_failure_limit=1)
+        with patch.multiple(main, C=cfg, _HEALTH={}, _FAILED_OUTBOUNDS={}, FAILOVER_STATE={}), \
+                patch.object(main, "_health_save"), patch.object(main, "save_config"):
+            main._observe_failover(a, False)
+            self.assertFalse(main.node_invalid(a))
+            self.assertTrue(main._switch_default_proxy("a","b",dict(host="test.example", port=443)))
+            self.assertTrue(main.node_invalid(a))
+            result = await main._undo_default_switch_change(dict(before="a", after="b"))
+            self.assertEqual(result["changed"], 0)
+            self.assertEqual(cfg["final_outbound"], "b")

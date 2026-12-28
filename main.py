@@ -169,6 +169,7 @@ FORCED = contextvars.ContextVar("forced_proxy", default=False)
 CLIENT_EVENTS = {}
 FORCED_SUCCESSES = {}
 RECENT_ROUTES = RecentRoutes()
+FAILOVER_SETTINGS = {"failover_cooldown_minutes": 10, "failover_failure_limit": 3}
 DEFAULT_CONFIG = {
     "proxy_listen": BIND_HOST + ":1080",
     "web_listen": BIND_HOST + ":8080",
@@ -187,6 +188,8 @@ DEFAULT_CONFIG = {
     "follow_default_proxy": True,
     # 默认代理出口连不上时，是否自动按测速历史切换到其他可连通节点。
     "auto_failover": True,
+    "action_idle_minutes": 60,
+    **FAILOVER_SETTINGS,
     "web_username": "",
     "web_password": "",
     # 分流规则共享：扩展用 http://<host>:<port>/api/rule-share?password=... 拉取。
@@ -682,6 +685,11 @@ def load_config():
                 if not isinstance(r.get("created_at"), (int, float)):
                     r["created_at"] = 0
             restore_counters(DATA_DIR, cfg.get("rules", []))
+            for key, default in FAILOVER_SETTINGS.items():
+                if type(cfg.get(key)) is not int or not 1 <= cfg[key] <= 9007199254740991:
+                    cfg[key] = default
+            if type(cfg.get("action_idle_minutes")) is not int or cfg["action_idle_minutes"] < 1:
+                cfg["action_idle_minutes"] = 60
             changed = normalize_rule_outbounds(cfg)
             metadata_fixed = normalize_auto_rule_metadata(cfg)
             ids_fixed = assign_rule_identities(cfg.get("rules", []))
@@ -716,7 +724,7 @@ def save_config(cfg):
     with open(tmp, "w", encoding="utf-8") as f:
         stored = dict(cfg)
         stored["rules"] = [{k: v for k, v in r.items() if k not in RUNTIME_FIELDS}
-                           if r.get("auto") else r for r in cfg.get("rules", [])]
+                           if r.get("auto") or r.get("action_group") else r for r in cfg.get("rules", [])]
         json.dump(stored, f, ensure_ascii=False, indent=2)
     save_counters(DATA_DIR, cfg.get("rules", []))
     os.replace(tmp, CONFIG_PATH)
@@ -1443,6 +1451,10 @@ def bump_config_rev():
     _share_cache.clear()
     CONFIG_REV += 1
     RULE_BYTES.sync_rules(C.get("rules", []))
+    if _ACTION_TARGETS:
+        active = {r["id"] for r in C["rules"] if r.get("action_group")}
+        for rid in _ACTION_TARGETS.keys() - active:
+            del _ACTION_TARGETS[rid]
     _refresh_managed_warm_names()
     return CONFIG_REV
 
@@ -2957,15 +2969,21 @@ def _find_rule(rule):
 
 
 def record_rule_traffic(rule, at=None):
-    """记录一条自动学习规则最近一次成功承载流量（建立过消费者连接）的时间。
+    """记录联动规则和自动学习规则最近一次建立消费者连接的时间。
 
-    这是每 24 小时巡检「最近 3 天有流量」的筛选依据。时间戳按 30 秒节流，
+    联动规则也在发起请求时计时。自动规则的巡检时间戳按 30 秒节流，
     由 success_counter_flusher 合并落盘，避免每条连接都写一次配置。
     """
     target = _find_rule(rule)
-    if not isinstance(target, dict) or not target.get("auto"):
+    if not isinstance(target, dict):
         return False
     now = time.time() if at is None else at
+    if not target.get("auto"):
+        if target.get("action_group"):
+            target["last_traffic_at"] = now
+            RULE_TRAFFIC_DIRTY.add(target["id"])
+            return True
+        return False
     try:
         previous = float(target.get("last_traffic_at") or 0)
     except (TypeError, ValueError):
@@ -3456,7 +3474,9 @@ def _health_list(now=None, *, invalid_only=False):
         item=dict(name=ob["name"],id=ident,failed_at=rec.get("failed_at",0),
                   source=rec.get("source","live"))
         if rec.get("disabled_at"):
-            invalid.append(dict(item,disabled_at=rec["disabled_at"]))
+            invalid.append(dict(item, disabled_at=rec["disabled_at"],
+                                reason=rec.get("disabled_reason", "health"),
+                                failures=rec.get("failover_times", [])))
         elif item["failed_at"] and item["failed_at"]>=now-7*86400:
             candidates.append(item)
     return dict(candidates=sorted(candidates,key=lambda x:-x["failed_at"]),invalid=invalid,task=_HEALTH_PROGRESS)
@@ -3652,13 +3672,17 @@ async def _health_request(req):
         valid={x["id"] for x in _health_list()["invalid"]}
         previous={}
         for ident in set(ids)&valid:
-            previous[ident]=_health_store()[ident].pop("disabled_at")
+            rec = _health_store()[ident]
+            previous[ident] = rec.copy()
+            for key in ("disabled_at", "disabled_reason", "failover_times", "failover_group", "cooldown_from"):
+                rec.pop(key, None)
         try:
             _health_save()
         except OSError:
-            for ident,stamp in previous.items():
-                _health_store()[ident]["disabled_at"]=stamp
+            for ident, record in previous.items():
+                _health_store()[ident] = record
             raise
+        _prune_failover_observations()
         bump_config_rev()
     elif action=="test":
         candidates={x["id"] for x in _health_list()["candidates"]}
@@ -3674,28 +3698,81 @@ async def _health_request(req):
 def _fail_identity(ob):
     return node_group(ob), node_content_fingerprint(ob)
 
+def _failover_record(ob):
+    rec = _health_store().get(_health_live_id(ob), {})
+    return rec if rec.get("failover_group") == node_group(ob) else {}
+
+
+def _failover_blocked(ob):
+    if not ob or node_invalid(ob):
+        return True
+    stamp = _failover_record(ob).get("cooldown_from")
+    return bool(stamp and time.time() - stamp < 60 * C.get("failover_cooldown_minutes", 10))
+
+
+def _demote_if_due(ob, rec):
+    if (rec.get("disabled_at") or ob["name"] == C.get("final_outbound")
+            or len(rec.get("failover_times", ())) < C.get("failover_failure_limit", 3)):
+        return False
+    rec.update(disabled_at=time.time(), disabled_reason="failover")
+    _FAILED_OUTBOUNDS.pop(ob["name"], None)
+    return True
+
+
+def _persist_observations():
+    try:
+        _health_save()
+    except OSError as exc:
+        print(f"[health] write failed: {exc}", flush=True)
+
+
 def _observe_failover(ob, ok):
     name = ob.get("name")
-    if node_invalid(ob):
-        return
-    _health_observe(ob, ok)
-    if not name or ob.get("type", "direct") == "direct" or (ok and name not in _FAILED_OUTBOUNDS):
+    if not name or is_direct_node(ob) or node_invalid(ob):
         return
     current = find_outbound(name)
-    identity = _fail_identity(ob)
-    if current is None or (current is not ob and _fail_identity(current) != identity):
+    if current is None or (current is not ob and _fail_identity(current) != _fail_identity(ob)):
         return
     if ok:
-        _FAILED_OUTBOUNDS.pop(name, None)
-    else:
-        _FAILED_OUTBOUNDS[name] = identity
+        if name in _FAILED_OUTBOUNDS:
+            _FAILED_OUTBOUNDS.pop(name)
+            _failover_record(ob).pop("failover_times", None)
+        _health_observe(ob, True)
+        return
+    rec = _health_store().setdefault(_health_live_id(ob), {})
+    now = time.time()
+    times = _failover_record(ob).get("failover_times", [])
+    times.append(now)
+    rec.update(failed_at=now, source="live", failover_times=times,
+               failover_group=node_group(ob), cooldown_from=now)
+    _FAILED_OUTBOUNDS[name] = _fail_identity(ob)
+    if _demote_if_due(ob, rec):
+        bump_config_rev()
+    _persist_observations()
+
 
 def _prune_failover_observations():
-    current = {ob.get("name"): ob for ob in C.get("outbounds", ())}
+    # Rebuild the live index on startup and configuration changes.
     _HEALTH_ID_CACHE.clear()
-    for name, identity in list(_FAILED_OUTBOUNDS.items()):
-        if name not in current or _fail_identity(current[name]) != identity:
-            del _FAILED_OUTBOUNDS[name]
+    _FAILED_OUTBOUNDS.clear()
+    changed = False
+    for ob in C.get("outbounds", ()):
+        if is_direct_node(ob):
+            continue
+        rec = _health_store().get(_health_live_id(ob), {})
+        if rec.get("disabled_at"):
+            continue
+        if "failover_group" in rec and rec["failover_group"] != node_group(ob):
+            for key in ("failover_times", "failover_group", "cooldown_from"):
+                rec.pop(key, None)
+            changed = True
+        if _demote_if_due(ob, rec):
+            changed = True
+        elif rec.get("failover_times"):
+            _FAILED_OUTBOUNDS[ob["name"]] = _fail_identity(ob)
+    if changed:
+        _persist_observations()
+
 
 async def _establish_with_timeout(ob,host,port,timeout):
     # A wait_for cancellation can race with the child returning a leased
@@ -3717,13 +3794,17 @@ async def _establish_with_timeout(ob,host,port,timeout):
 
 
 async def _connect_candidate(ob, host, port):
+    if _failover_blocked(ob):
+        raise ConnectionError("候选已失效或处于冷却期")
     try:
         streams = await _connect(ob, host, port)
     except Exception as exc:
         if not isinstance(exc, ProbeSetupError):
             _observe_failover(ob, False)
         raise
-    _observe_failover(ob, True)
+    if _failover_blocked(ob):
+        streams[1].close()
+        raise ConnectionError("候选连接期间进入冷却或失效")
     return streams
 
 async def _connect(ob, host, port, timeout=15):
@@ -3795,7 +3876,7 @@ def _fallback_proxy_candidates(exclude_name, limit=3):
     exclude_ob = find_outbound(exclude_name)
     group = node_group(exclude_ob) if exclude_ob else None
     default = default_proxy_outbound()
-    if (default and default.get("name") not in seen
+    if (default and not _failover_blocked(default) and default.get("name") not in seen
             and (group is None or node_group(default) == group)):
         candidates.append(default)
         seen.add(default.get("name"))
@@ -3871,8 +3952,173 @@ def _save_manual_failover(rule, failed, candidate):
     return True
 
 
+# 仅在内存保留最近一次匹配的目标，不把用户访问的子域名写入配置。
+_ACTION_TARGETS = {}
+_ACTION_BUSY = set()
+
+
+def _action_members(group_id):
+    return [r for r in C["rules"] if not r.get("auto") and r.get("enabled", True)
+            and r.get("action_group") == group_id]
+
+
+def _action_target(rule):
+    target = _ACTION_TARGETS.get(rule.get("id"))
+    if target and rule_match(rule, target[0]):
+        return target
+    if rule["type"] in ("domain", "domain-suffix"):
+        return normalize_host(rule["value"].lstrip(".")), 443
+    return None
+
+
+async def _action_probe(node, target):
+    try:
+        _, writer = await _establish_with_timeout(node, *target, FAILOVER_PROBE_TIMEOUT)
+        writer.close()
+        return True
+    except Exception:
+        return False
+
+
+async def _covers_targets(node, targets):
+    for start in range(0, len(targets), 4):
+        if not all(await asyncio.gather(*(
+                _action_probe(node, t) for t in targets[start:start + 4]))):
+            return False
+    return True
+
+
+def _action_idle(members):
+    minutes = C.get("action_idle_minutes", 60)
+    latest = max(auto_rule_last_traffic_at(r) for r in members)
+    return time.time() - latest >= minutes * 60
+
+
+def _commit_action(members, candidate):
+    old = [r["outbound"] for r in members]
+    for r in members:
+        r["outbound"] = candidate["name"]
+    try:
+        save_config(C)
+    except Exception:
+        for r, name in zip(members, old):
+            r["outbound"] = name
+        raise
+    bump_config_rev()
+
+
+async def _run_action(members, failed=None, request=None):
+    """同步模式复用本次请求的连接。空闲模式仅探测成员正在使用的出口。"""
+    first = members[0]
+    group_id, label = first["action_group"], first["action_name"]
+    mode = "sync" if failed else "idle"
+    names = {r["outbound"] for r in members}
+    if not failed and (len(names) < 2 or not _action_idle(members)):
+        return
+    sources = [find_outbound(n) for n in names]
+    if (any(r.get("action_mode") != mode for r in members)
+            or any(not ob or is_direct_node(ob) for ob in sources)
+            or len({node_group(ob) for ob in sources}) != 1):
+        if failed:
+            add_notification("error", "action_conflict", f"{label} 无法同步",
+                             "成员出口不在同一代理分组，请重新批量选择出口。",
+                             dedupe_key=f"action:{group_id}")
+        return
+    targets = list(dict.fromkeys(_action_target(r) for r in members))
+    if request and request not in targets:
+        targets.append(request)
+    group = node_group(sources[0])
+    candidates = rank_failover_candidates(group=group, exclude=failed and failed["name"])
+    if not failed:
+        # 优先保留使用人数最多的节点，减少需要更换出口的规则数。
+        candidates = [ob for ob in candidates if ob["name"] in names]
+        candidates.sort(key=lambda ob: -sum(r["outbound"] == ob["name"] for r in members))
+    revision = CONFIG_REV
+    fallback = None
+    for ob in candidates:
+        if revision != CONFIG_REV or (not failed and not _action_idle(members)):
+            return fallback
+        if _failover_blocked(ob):
+            continue
+        stream = None
+        if request:
+            try:
+                stream = await _connect_candidate(ob, *request)
+            except Exception:
+                continue
+            if not fallback:
+                fallback = (*stream, ob, None)
+        if None in targets:
+            if fallback:
+                break
+            return
+        if not await _covers_targets(ob, [t for t in targets if t != request]):
+            if stream and stream[1] is not fallback[1]:
+                # 首个可用连接留作临时回退，其他失败候选及时释放。
+                stream[1].close()
+            continue
+        if (revision != CONFIG_REV or find_outbound(ob["name"]) is not ob
+                or (not failed and not _action_idle(members))):
+            return fallback
+        if _failover_blocked(ob) or quota_exceeded_for(ob)[0]:
+            continue
+        try:
+            _commit_action(members, ob)
+        except Exception as exc:
+            add_notification("error", "action_conflict", f"{label} 出口保存失败",
+                             f"已保留原配置，请检查配置文件。{type(exc).__name__}",
+                             dedupe_key=f"action-save:{group_id}")
+            return fallback
+        if failed:
+            _retire_failed_managed(failed)
+        reason = "原出口不可用" if failed else "全组已空闲"
+        add_notification("info", "action_switch", f"{label} 已统一到 {ob['name']}",
+                         f"{reason}，{len(members)} 条规则均已验证连通。")
+        return (*stream, ob, None) if stream else None
+    if failed and revision == CONFIG_REV:
+        cause = ("部分规则还没有可探测的目标，请先访问对应网站。" if None in targets else
+                 f"{group_caption(group)}没有能连通全部 {len(members)} 条规则的节点，请拆组或补充节点。")
+        result = "本次临时走 " + fallback[2]["name"] if fallback else "本次连接失败"
+        add_notification("error", "action_conflict", f"{label} 无法同步",
+                         f"{cause}出口未改，{result}。", dedupe_key=f"action:{group_id}")
+    return fallback
+
+
+async def check_idle_actions():
+    groups = {}
+    config = C
+    for r in config["rules"]:
+        if (r.get("action_mode") == "idle" and r.get("action_group")
+                and not r.get("auto") and r.get("enabled", True)):
+            groups.setdefault(r["action_group"], []).append(r)
+    for group_id, members in groups.items():
+        if C is not config:
+            break
+        if group_id not in _ACTION_BUSY and len(members) > 1:
+            _ACTION_BUSY.add(group_id)
+            try:
+                await _run_action(members)
+            finally:
+                _ACTION_BUSY.discard(group_id)
+
+
+async def idle_action_task():
+    deadline = time.monotonic() + 60
+    while True:
+        await asyncio.sleep(max(0, deadline - time.monotonic()))
+        deadline = time.monotonic() + 60
+        try:
+            await check_idle_actions()
+        except Exception as exc:
+            print(f"[action] 空闲检查失败: {exc}", flush=True)
+
+
 async def _connect_custom_rule(ob, rule, target, port):
     """自定义分流节点的连接：按节点自己的 auto_switch 和流量上限处理。"""
+    action = (rule or {}).get("action_mode")
+    if action and not rule.get("auto"):
+        _ACTION_TARGETS[rule["id"]] = (target, port)
+        record_rule_traffic(rule)
     rule_text = _rule_label(rule)
     name = (ob or {}).get("name") or str((rule or {}).get("outbound") or "")
     if ob is None:
@@ -3889,6 +4135,7 @@ async def _connect_custom_rule(ob, rule, target, port):
     auto_switch = bool(ob.get("auto_switch", True))
     exceeded, status = quota_exceeded_for(ob)
     fail_reason = ""
+    summary = "流量已达上限"
     if exceeded:
         used_mb = status.get("used", 0) / 1048576.0
         limit_mb = status.get("limit_mb", -1)
@@ -3904,15 +4151,6 @@ async def _connect_custom_rule(ob, rule, target, port):
                 cooldown=600,
             )
             return None, None, ob, "节点流量已达上限，连接已丢弃"
-        add_notification(
-            "warning", "quota",
-            f"自定义节点流量已达上限：{name}",
-            f"周期 {period} 已用 {used_mb:.1f} MB / 上限 {limit_mb:.0f} MB；"
-            f"规则 {rule_text or '—'} 将尝试切换其他可用节点。",
-            node=name, rule=rule_text,
-            dedupe_key=f"custom-quota:{name}:{period}:{int(status.get('period_start') or 0)}",
-            cooldown=3600,
-        )
         fail_reason = "流量已达上限"
     else:
         try:
@@ -3922,21 +4160,14 @@ async def _connect_custom_rule(ob, rule, target, port):
             if not await direct_internet_ok(
                     max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE):
                 return None, None, ob, f"自定义代理连接失败（{type(e).__name__}），直连探测不可用，暂不切换"
-            if auto_switch:
+            if auto_switch and not isinstance(e, ProbeSetupError):
                 _observe_failover(ob, False)
+            summary = _sample_error_name(e)
             fail_reason = f"{type(e).__name__}: {e}"
-            add_notification(
-                "warning", "custom_unavailable",
-                f"自定义节点不可用：{name}",
-                f"规则 {rule_text or '—'}；{fail_reason}",
-                node=name, rule=rule_text,
-                dedupe_key=f"custom-unavailable:{name}",
-                cooldown=300,
-            )
             if not auto_switch:
                 add_notification(
                     "warning", "custom_drop",
-                    f"自定义节点连接已丢弃：{name}",
+                    f"{name} 不可用，连接已丢弃",
                     f"未开启自动切换；规则 {rule_text or '—'} 的该连接已丢弃（{fail_reason}）。",
                     node=name, rule=rule_text,
                     dedupe_key=f"custom-drop:{name}",
@@ -3944,6 +4175,18 @@ async def _connect_custom_rule(ob, rule, target, port):
                 )
                 return None, None, ob, fail_reason
 
+    if action == "sync":
+        group_id = rule["action_group"]
+        members = _action_members(group_id)
+        if (group_id not in _ACTION_BUSY and any(r is rule for r in members)
+                and rule["outbound"] == name and find_outbound(name) is ob):
+            _ACTION_BUSY.add(group_id)
+            try:
+                result = await _run_action(members, ob, (target, port))
+                return result or (None, None, ob, "联动组没有可用出口")
+            finally:
+                _ACTION_BUSY.discard(group_id)
+        # 其他并发请求仅临时借用备用连接，不能单独写回。
     if rule and not rule.get("auto"):
         candidates = rank_failover_candidates(exclude=name, group=node_group(ob))
     else:
@@ -3953,14 +4196,18 @@ async def _connect_custom_rule(ob, rule, target, port):
         cand_name = cand.get("name")
         try:
             r, w = await _connect_candidate(cand, target, port)
+            if action == "sync":
+                return r, w, cand, None
             saved = _save_manual_failover(rule, ob, cand)
-            action = "已保存新出口" if saved else "本次连接改走"
+            outcome = "已保存新出口" if saved else "仅本次借用"
+            prefix = f"{rule['action_name']} · " if action == "idle" else ""
+            event = "流量达上限，自动切换" if exceeded else "自动切换"
             add_notification(
                 "info", "custom_switch",
-                f"自定义节点已自动切换：{name} → {cand_name}",
-                f"原因：{fail_reason}；规则 {rule_text or '—'} {action} {cand_name}。",
+                f"{prefix}{event} · {name} → {cand_name}",
+                outcome if exceeded else f"{summary}，{outcome}。",
                 node=cand_name, rule=rule_text,
-                dedupe_key=f"custom-switch:{name}:{cand_name}",
+                dedupe_key=f"custom-switch:{name}:{cand_name}:{rule_text}",
                 cooldown=120,
             )
             return r, w, cand, None
@@ -3994,7 +4241,6 @@ async def _connect_default_quota(ob, target, port, context="默认代理"):
     exceeded, status = quota_exceeded_for(ob)
     if not exceeded:
         return None
-    _notify_default_quota(ob, status, target, port, context)
     if not C.get("auto_failover", True):
         _notify_default_quota_drop(ob, target, port)
         return None, None, ob, "默认代理流量已达上限，连接已丢弃"
@@ -4016,6 +4262,7 @@ async def _connect_default_quota(ob, target, port, context="默认代理"):
             return r, w, cand, None
         except Exception as e:
             print(f"[quota] 默认代理备用节点 {cand_name} 连接失败: {e}", flush=True)
+    _notify_default_quota(ob, status, target, port, context)
     schedule_default_proxy_failover(ob, target, port, RuntimeError("quota"))
     return None, None, ob, "默认代理流量已达上限，等待自动切换"
 
@@ -4182,7 +4429,7 @@ async def open_tunnel(host, port, *, traffic_capture=None):
             if ob and C.get("rule_share_enabled"):
                 RECENT_ROUTES.record(normalize_host(host), ob, rule or {}, FORCED.get())
             if isinstance(rule, dict):
-                # 只有消费者真正建立成功连接才算有流量；失败/断网不算。
+                # 自动规则只统计成功连接。联动组按请求和建连两者的较晚时间计时。
                 record_rule_traffic(rule)
         if err is None:
             kept=w
@@ -4807,6 +5054,9 @@ async def handle_web(reader, writer):
             new.setdefault("auto_learn", True)
             new.setdefault("follow_default_proxy", True)
             new.setdefault("auto_failover", True)
+            for key, default in FAILOVER_SETTINGS.items():
+                new.setdefault(key, C.get(key, default))
+            new.setdefault("action_idle_minutes", C.get("action_idle_minutes", 60))
             # 旧前端不认识分组名称时，保留当前值而不是清空。
             new.setdefault("group_names", C.get("group_names", {}))
             new["group_names"] = normalize_group_names(new.get("group_names"))
@@ -4879,11 +5129,15 @@ async def handle_web(reader, writer):
 
         # ---- 状态 ----
         if route == "/api/status" and method == "GET":
+            failures = {name: _failover_record(ob).get("failover_times", [])
+                        for name in sorted(_FAILED_OUTBOUNDS)
+                        if (ob := find_outbound(name)) and not node_invalid(ob)}
             await send_json(writer, {
                 "running": True,
                 "proxy_listen": C.get("proxy_listen"),
                 "web_listen": C.get("web_listen"),
-                "failover_failed_nodes": sorted(name for name in _FAILED_OUTBOUNDS if not node_invalid(find_outbound(name))),
+                "failover_failed_nodes": list(failures),
+                "failover_failure_times": failures,
                 "node_health_invalid": _health_list(invalid_only=True)["invalid"],
                 "connections": STATS["active"],
                 "managed_clients": {"singbox":_SB_POOL.snapshot(),"hysteria":_HY_POOL.snapshot(),
@@ -5204,6 +5458,13 @@ def validate_config(cfg):
         return "auto_learn 必须是布尔值"
     if not isinstance(cfg.get("follow_default_proxy", True), bool):
         return "follow_default_proxy 必须是布尔值"
+    for key, default in FAILOVER_SETTINGS.items():
+        value = cfg.get(key, default)
+        if type(value) is not int or not 1 <= value <= 9007199254740991:
+            return f"{key} 必须是正整数"
+    minutes = cfg.get("action_idle_minutes", 60)
+    if type(minutes) is not int or minutes < 1:
+        return "一致行动时间必须为正整数分钟"
     if not isinstance(cfg.get("auto_failover", True), bool):
         return "auto_failover 必须是布尔值"
     if not isinstance(cfg.get("rule_share_enabled", False), bool):
@@ -5356,7 +5617,18 @@ def validate_config(cfg):
 
     if not isinstance(cfg.get("rules"), list):
         return "rules 必须是数组"
+    actions = {}
+    proxies = {o["name"] for o in cfg["outbounds"] if not is_direct_node(o)}
     for r in cfg.get("rules", []):
+        if any(k in r for k in ("action_mode", "action_group", "action_name")):
+            key, label, mode = (r.get(k) for k in ("action_group", "action_name", "action_mode"))
+            if str(r.get("outbound")) not in proxies:
+                return "联动规则需要指定具体代理节点"
+            if (r.get("auto") or mode not in ("sync", "idle")
+                    or not isinstance(key, str) or not 1 <= len(key.strip()) <= 80
+                    or not isinstance(label, str) or not 1 <= len(label.strip()) <= 32
+                    or actions.setdefault(key, (mode, label)) != (mode, label)):
+                return "请检查手动规则的联动模式和组名"
         outbound = r.get("outbound")
         ob_name = str(outbound or "").strip()
         if ob_name.upper() not in (PROXY_ALIAS, DIRECT_ALIAS) and ob_name not in names:
@@ -6055,7 +6327,7 @@ def rank_failover_candidates(exclude=None, group=None):
     scored = []
     for index, ob in enumerate(C.get("outbounds", [])):
         name = (ob.get("name") or "").strip()
-        if not name or name == exclude or (ob.get("type") or "direct") == "direct" or node_invalid(ob):
+        if not name or name == exclude or (ob.get("type") or "direct") == "direct" or _failover_blocked(ob):
             continue
         if group is not None and node_group(ob) != group:
             continue
@@ -6121,7 +6393,7 @@ async def _quick_probe_outbound(ob, target, timeout=FAILOVER_PROBE_TIMEOUT):
 async def _pick_failover_candidate(candidates, target):
     """按历史速度顺序探测候选，返回第一个连通的节点；都失败返回 None。"""
     for ob in candidates[:FAILOVER_MAX_CANDIDATES]:
-        if node_invalid(ob):
+        if _failover_blocked(ob):
             continue
         cand = ob.get("name")
         st = NODE_STATS.get(cand) or {}
@@ -6130,6 +6402,8 @@ async def _pick_failover_candidate(candidates, target):
         print(f"[failover] 测试候选 {cand}{hint}"
               f"（{target['host']}:{target['port']}）...", flush=True)
         ok, res = await _quick_probe_outbound(ob, target)
+        if _failover_blocked(ob):
+            continue
         if ok or res.get("confirmed_failure") is not False:
             _observe_failover(ob,ok)
         if ok:
@@ -6155,9 +6429,11 @@ def _switch_default_proxy(failed_name, cand, target):
               f"{node_group(failed_ob)}）→ {cand}（分组 {node_group(cand_ob)}）",
               flush=True)
         return False
-    if node_invalid(cand_ob):
+    if _failover_blocked(cand_ob):
         return False
     C["final_outbound"] = cand
+    if failed_ob and _demote_if_due(failed_ob, _failover_record(failed_ob)):
+        _persist_observations()
     bump_config_rev()
     _retire_failed_managed(failed_ob)
     try:
@@ -6221,8 +6497,9 @@ async def _failover_default_proxy(failed_name, host=None, port=0, reason=""):
 
             target = _failover_probe_target(host, port)
             ok, result = await _quick_probe_outbound(old,target)
-            if ok or result.get("confirmed_failure") is not False:
-                _observe_failover(old,ok)
+            recorded_failure = not ok and result.get("confirmed_failure") is not False
+            if ok or recorded_failure:
+                _observe_failover(old, ok)
             if ok:
                 FAILOVER_STATE.update({"at_mono": now, "at": time.time(), "ok": True,
                                        "from": failed_name, "to": failed_name})
@@ -6257,8 +6534,9 @@ async def _failover_default_proxy(failed_name, host=None, port=0, reason=""):
                                 (target["host"], target["port"])
                 if not same_endpoint:
                     ok, result = await _quick_probe_outbound(old,neutral)
-                    if ok or result.get("confirmed_failure") is not False:
-                        _observe_failover(old,ok)
+                    # 同一轮公共目标复核只补记未确认的失败，成功仍清零。
+                    if ok or (not recorded_failure and result.get("confirmed_failure") is not False):
+                        _observe_failover(old, ok)
                     if ok:
                         FAILOVER_STATE.update({"at_mono": time.monotonic(),
                                                "at": time.time(), "ok": True,
@@ -6276,21 +6554,9 @@ async def _failover_default_proxy(failed_name, host=None, port=0, reason=""):
                 chosen_name = chosen.get("name")
                 if _switch_default_proxy(failed_name, chosen_name, probe_target):
                     add_notification(
-                        "warning", "default_unavailable",
-                        f"默认代理节点不可用：{failed_name}",
-                        f"原因：{reason or '连接失败'}；探测 "
-                        f"{probe_target['host']}:{probe_target['port']} 确认该节点"
-                        f"不可用，已触发自动切换。",
-                        node=failed_name,
-                        dedupe_key=f"default-unavailable:{failed_name}",
-                        cooldown=300,
-                    )
-                    add_notification(
                         "info", "default_switch",
                         f"默认代理已自动切换：{failed_name} → {chosen_name}",
-                        f"原因：{reason or '默认节点不可用'}；探测 "
-                        f"{probe_target['host']}:{probe_target['port']} 连通，"
-                        f"本次及后续默认代理流量改走 {chosen_name}。",
+                        f"原出口连接失败，已通过 {probe_target['host']}:{probe_target['port']} 验证。",
                         node=chosen_name,
                         dedupe_key=f"default-failover-switch:{failed_name}:{chosen_name}",
                         cooldown=120,
@@ -6896,7 +7162,7 @@ def load_notifications():
                 items.append({
                     "id": str(item.get("id") or ""),
                     "at": float(item.get("at") or 0),
-                    "level": "info" if item.get("level") == "info" else "warning",
+                    "level": item["level"] if item.get("level") in ("error", "info") else "warning",
                     "category": str(item.get("category") or ""),
                     "title": str(item.get("title") or "")[:200],
                     "message": str(item.get("message") or "")[:2000],
@@ -6987,7 +7253,7 @@ def _smtp_send_sync(subject, body):
 
 async def _send_notification_email(record):
     try:
-        subject = f"[Proxy Console] {record.get('level') == 'warning' and '警告' or '通知'}：{record.get('title')}"
+        subject = f"[Proxy Console] {record.get('level') in ('warning', 'error') and '警告' or '通知'}：{record.get('title')}"
         body = "\n".join([
             f"时间：{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(record.get('at') or time.time()))}",
             f"级别：{record.get('level')}",
@@ -7019,7 +7285,7 @@ def add_notification(level, category, title, message, node="", rule="",
     record = {
         "id": f"{int(now * 1000)}-{secrets.token_hex(3)}",
         "at": now,
-        "level": "info" if level == "info" else "warning",
+        "level": level if level in ("error", "info") else "warning",
         "category": str(category or "")[:80],
         "title": str(title or "")[:200],
         "message": str(message or "")[:2000],
@@ -7110,7 +7376,10 @@ async def _undo_default_switch_change(undo):
             return {"changed": 0,
                     "skipped": [f"原默认出口 {before} 已不存在"],
                     "already": 0}
+        if node_invalid(find_outbound(before)):
+            return {"changed": 0, "skipped": [f"原默认出口 {before} 已失效，请先恢复节点"], "already": 0}
         C["final_outbound"] = before
+        _prune_failover_observations()
         bump_config_rev()
         try:
             save_config(C)
@@ -7823,6 +8092,7 @@ async def main(prebound_sockets=None):
     load_traffic_stats()
     load_notifications()
     _migrate_legacy_health()
+    _prune_failover_observations()
     wh, wp = parse_listen(C["web_listen"])
     ph, pp = parse_listen(C["proxy_listen"])
 
@@ -7873,6 +8143,7 @@ async def main(prebound_sockets=None):
     review_task = asyncio.create_task(review_worker())
     success_flusher = asyncio.create_task(success_counter_flusher())
     selfcheck_task = asyncio.create_task(auto_rule_self_check_task())
+    action_task = asyncio.create_task(idle_action_task())
     geo_task = asyncio.create_task(_refresh_node_locations())
 
     print("=" * 52, flush=True)
@@ -7926,6 +8197,8 @@ async def main(prebound_sockets=None):
         traffic_task.cancel()
         rule_bytes_stop.set()
         selfcheck_task.cancel()
+        action_task.cancel()
+        await asyncio.gather(action_task, return_exceptions=True)
         review_task.cancel()
         success_flusher.cancel()
         for task in list(_probe_tasks.values()) + list(_direct_checks.values()):

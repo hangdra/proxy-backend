@@ -20,7 +20,7 @@ def save_counters(directory, rules):
     path = os.path.join(directory, "rule_stats.json")
     records = []
     for rule in rules:
-        if not rule.get("auto"):
+        if not rule.get("auto") and not rule.get("action_group"):
             continue
         counters = {k: rule[k] for k in RUNTIME_FIELDS if k in rule}
         trial = rule.get("direct_trial") or {}
@@ -40,7 +40,7 @@ def restore_counters(directory, rules):
             records = json.load(f)
         lookup = {tuple(item["identity"]): item for item in records}
         for rule in rules:
-            if not rule.get("auto"):
+            if not rule.get("auto") and not rule.get("action_group"):
                 continue
             item = lookup.get(_identity(rule), {})
             counters = item.get("counters", {})

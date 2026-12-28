@@ -70,9 +70,17 @@ code,pre,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 .notif-item{padding:.55em .6em;border-radius:.55em;border:1px solid transparent;display:flex;flex-direction:column;gap:.2em}
 .notif-item+.notif-item{margin-top:.2em}
 .notif-item.unread{background:#0f1622;border-color:#24344a}
+.notif-item.error{background:#351c27;border-color:#873448}
+.notif-item.error .notif-item-title{color:#ff8794}
+.notif-item.error .notif-item-msg{color:#ffd2d7}
+.notif-item-title,.tag.action{overflow-wrap:anywhere}
+.tag.action{white-space:normal;background:#15394a;color:#87dcff}
+.tag.action.idle{background:#163b35;color:#86e6bb}
+.action-options{padding:1em;border:1px solid #354258;border-radius:.75em;background:#141e2e;display:grid;gap:.55em}
+.action-options .check-row{margin:0}
 .notif-item.warning .notif-item-title{color:#ffb27a}
 .notif-item-title{font-size:var(--fs-sm);color:var(--text);font-weight:500}
-.notif-item-meta{display:flex;gap:.6em;flex-wrap:wrap;color:var(--muted-2);font-size:var(--fs-2xs)}
+.notif-item-meta{overflow-wrap:anywhere;display:flex;gap:.6em;flex-wrap:wrap;color:var(--muted-2);font-size:var(--fs-2xs)}
 .notif-item-msg{color:var(--muted);font-size:var(--fs-xs);line-height:1.55;word-break:break-word;white-space:pre-line}
 .notif-undo-result{color:var(--muted-2);font-size:var(--fs-2xs);line-height:1.5}
 .notif-undo-result.error{color:#ffb27a}
@@ -429,6 +437,7 @@ main{padding:clamp(22px, 1.8vw, 38px) clamp(16px, 1.6vw, 34px) 80px;max-width:va
 .auto-list .card-actions{justify-content:flex-end;flex-wrap:wrap}
 .auto-list .empty{padding:1.4em 1em;font-size:var(--fs-sm)}
 .auto-note{margin-top:.7em;color:var(--muted-2);font-size:var(--fs-xs);line-height:1.6}
+.tag.failover{background:#402f1d;color:#ffca80;cursor:help}
 .tag.fail{background:#3a2030;color:#ff8fa0}
 .tag.ok{background:#1d3a2c;color:var(--green)}
 @media(max-width:980px){.auto-grid{grid-template-columns:1fr}}
@@ -3282,6 +3291,8 @@ let notifications = [];
 let notifUnread = 0;
 let notifOpen = false;
 const NOTIF_CATEGORY_LABEL = {
+  action_conflict: '联动异常',
+  action_switch: '联动切换',
   custom_unavailable: '节点不可用',
   custom_missing: '节点不存在',
   custom_drop: '连接丢弃',
@@ -3305,27 +3316,51 @@ function updateNotifBadge(n) {
   badge.textContent = notifUnread > 99 ? '99+' : String(notifUnread);
 }
 
+function notificationRows(items) {
+  const rows = [], recent = new Map();
+  for (const n of items) {
+    if (n.category !== 'custom_switch' || n.can_undo || n.undone) {
+      rows.push(n);
+      continue;
+    }
+    const key = JSON.stringify([n.title, n.message, n.level, n.node]);
+    const row = recent.get(key);
+    if (row && Math.abs(row.at - n.at) <= 120) {
+      row.read = row.read && n.read;
+      row.rules.add(n.rule);
+      row.count++;
+    } else {
+      const next = {...n, rules:new Set([n.rule]), count:1};
+      rows.push(next);
+      recent.set(key, next);
+    }
+  }
+  return rows.map(n => n.count > 1 ? {...n, title:n.title + ' · ' + n.count + ' 次',
+    rule:[...n.rules].filter(Boolean).join('、')} : n);
+}
+
 function renderNotifications() {
   const list = $('#notifList');
   const count = $('#notifCount');
+  const rows = notificationRows(notifications);
   if (!list) return;
   if (count) {
     count.textContent = notifications.length
-      ? `未读 ${notifUnread} · 共 ${notifications.length} 条`
+      ? `未读 ${notifUnread} · ${notifications.length} 条${rows.length < notifications.length ? `（合并为 ${rows.length} 项）` : ''}`
       : '';
   }
   if (!notifications.length) {
     list.innerHTML = '<div class="notif-empty">暂无通知</div>';
     return;
   }
-  list.innerHTML = notifications.map(n => `
-    <div class="notif-item ${n.read ? '' : 'unread'} ${n.level === 'warning' ? 'warning' : ''}">
+  list.innerHTML = rows.map(n => `
+    <div class="notif-item ${n.read ? '' : 'unread'} ${n.level === 'error' ? 'error' : n.level === 'warning' ? 'warning' : ''}">
       <div class="notif-item-title">${esc(n.title || '通知')}</div>
       <div class="notif-item-meta">
         <span>${esc(fmtRuleTime(n.at))}</span>
         <span class="notif-ago" data-at="${esc(n.at)}">${esc(fmtRelativeTime(n.at))}</span>
-        ${n.node ? `<span>节点 ${esc(n.node)}</span>` : ''}
-        ${n.rule ? `<span>规则 ${esc(n.rule)}</span>` : ''}
+        ${n.node && !String(n.title).includes(n.node) ? `<span>节点 ${esc(n.node)}</span>` : ''}
+        ${n.rule && !String(n.message).includes(n.rule) ? `<span>规则 ${esc(n.rule)}</span>` : ''}
         ${n.category ? `<span class="tag">${esc(NOTIF_CATEGORY_LABEL[n.category] || n.category)}</span>` : ''}
       </div>
       <div class="notif-item-msg">${esc(n.message || '')}</div>
@@ -3909,6 +3944,22 @@ function nodeMatchesFilter(ob) {
 }
 
 let failoverFailedNames = new Set();
+let failoverTimes = {};
+
+function failureTitle(times) {
+  const now = Date.now() / 1000;
+  return times.map((ts, i) => {
+    const seconds = Math.max(0, Math.floor(now - ts));
+    const ago = seconds < 60 ? seconds + ' 秒前' : fmtRelativeTime(ts, now);
+    return `第 ${i+1} 次：${ago}（${fmtRuleTime(ts)}）`;
+  }).join('\n');
+}
+
+function failureTag(times, invalid = false) {
+  const count = times.length > 1 ? ' ×' + times.length : '';
+  return `<span class="tag ${invalid ? 'fail' : 'failover'}" data-failure-times="${esc(JSON.stringify(times))}" title="${esc(failureTitle(times))}">${invalid ? '降级失效' : '自动切换失败'}${count}</span>`;
+}
+
 let nodeHealth = null;
 let nodeHealthInvalidNames = new Set();
 function nodeHealthInvalid(name) { return nodeHealthInvalidNames.has(name); }
@@ -5975,6 +6026,8 @@ function orderedNodeEntries() {
     return { ob, i, rank };
   });
   return entries.sort((a, b) => {
+    const failed = Number(failoverFailedNames.has(a.ob.name)) - Number(failoverFailedNames.has(b.ob.name));
+    if (failed) return failed;
     if (a.rank !== b.rank) return b.rank - a.rank;
     if (a.rank >= 0) {
       return Number(b.ob.name === cfg.final_outbound) - Number(a.ob.name === cfg.final_outbound) || a.i - b.i;
@@ -5999,7 +6052,8 @@ function invalidNodePanel(entries) {
   return `<details class="node-health-panel" id="invalidNodePanel"${open}>
     <summary>失效节点（${entries.length} 个）</summary>
     <div class="hint">失效节点不参加代理选路。恢复标记后可重新使用；恢复并不代表已通过连通测试。</div>
-    <div class="node-health-invalid-list">${entries.map(row => `<div class="node-health-row"><strong>${esc(row.name)}</strong>
+    <div class="node-health-invalid-list">${entries.map(row => `<div class="node-health-row"><strong>${esc(row.name)}
+      ${row.reason === 'failover' ? failureTag(row.failures || [], true) : '<span class="tag fail">健康检测失效</span>'}</strong>
       <span class="hint">${row.disabled_at ? '失效于 ' + esc(fmtRuleTime(row.disabled_at)) : ''}</span>
       <button type="button" class="btn sm" data-health-restore="${esc(row.id)}">恢复</button></div>`).join('')}</div>
   </details>`;
@@ -6441,6 +6495,7 @@ function renderNodes() {
         <div class="card-body">
           <div class="card-title">
             <strong>${esc(ob.name)}</strong>
+            ${failoverFailedNames.has(ob.name) ? failureTag(failoverTimes[ob.name] || []) : ''}
             <span class="tag">${esc(ob.type || 'direct')}</span>
             <span class="tag group">${esc(groupLabel)}</span>
             ${isFinal ? '<span class="tag final">默认代理</span>' : ''}
@@ -6768,6 +6823,12 @@ function upgradeRuleToManual(rule) {
   return true;
 }
 
+function unlinkAction(r) {
+  delete r.action_group;
+  delete r.action_mode;
+  delete r.action_name;
+}
+
 function manualRuleCard(x, pos, total) {
   const r = x.r;
   const key = ruleSelectKey(r, x.i);
@@ -6780,7 +6841,8 @@ function manualRuleCard(x, pos, total) {
           <strong>${esc(r.value || (r.type === 'final' ? '＊' : '—'))}</strong>
           <span class="tag">${esc(r.type)}</span>
           ${ruleFollowsDefault(r) && defaultProxyConfigured() ? '<span class="tag follow">跟随默认出口</span>' : ''}
-          ${!ruleFollowsDefault(r) && String(r.outbound || '').toUpperCase() !== DIRECT_ALIAS ? '<span class="tag custom">自定义节点</span>' : ''}
+          ${r.action_group ? `<span class="tag action ${r.action_mode === 'idle' ? 'idle' : ''}">${r.action_mode === 'idle' ? '一致行动（最小改动）' : '同步更换'} · ${esc(r.action_name)}</span>` : ''}
+          ${!r.action_group && !ruleFollowsDefault(r) && String(r.outbound || '').toUpperCase() !== DIRECT_ALIAS ? '<span class="tag custom">自定义节点</span>' : ''}
           ${r.enabled ? '' : '<span class="tag">已停用</span>'}
         </div>
         <div class="card-sub">${esc(RULE_LABEL[r.type] || r.type)} → 出口 <b>${esc(ruleOutboundText(r))}</b>${r.remark ? ' · ' + esc(r.remark) : ''}</div>
@@ -7229,16 +7291,30 @@ function manualRuleOutboundModal() {
     .join('');
   const outOpts = proxyOpt + directOpt +
     (customOpts ? `<optgroup label="自定义节点">${customOpts}</optgroup>` : '');
+  const first = entries[0].r;
+  const previous = first.action_group && entries.every(x => x.r.action_group === first.action_group)
+    && cfg.rules.filter(r => r.action_group === first.action_group).length === entries.length;
+  const idle = previous && first.action_mode === 'idle';
+  const groupId = previous ? first.action_group : Date.now().toString(36) + Math.random().toString(36).slice(2,7);
+  const groupName = previous ? first.action_name : '联动组 ' + groupId.slice(-4).toUpperCase();
   const currentOuts = new Set(entries.map(x => String(x.r.outbound || '')));
   const defaultOut = currentOuts.size === 1 ? [...currentOuts][0] : PROXY_ALIAS;
   const html = `
     <div class="field">
       <label>已勾选 ${entries.length} 条手动分流规则</label>
-      <span class="hint">只会修改这些规则的出口节点；匹配类型、匹配值、启用状态、顺序和备注保持不变，自动学习规则不会被修改。</span>
+      <span class="hint">仅修改所选规则的出口和联动关系。未勾选的规则保留原组。</span>
     </div>
     <div class="field">
       <label>新的出口节点</label>
       <select id="f-batch-out">${outOpts}</select>
+    </div>
+    <div class="field action-options">
+      <label class="check-row"><input type="checkbox" id="f-sync" ${idle ? '' : 'checked'}>同步更换</label>
+      <span class="hint">一条失效，全组换到同一可用节点。找不到共同出口时保留配置并红色提醒。</span>
+      <label class="check-row"><input type="checkbox" id="f-idle" ${idle ? 'checked' : ''}>一致行动（最小改动）</label>
+      <span class="hint">先只换失效规则。全组无请求满 ${esc(cfg.action_idle_minutes || 60)} 分钟后，每分钟检查能否统一到当前使用的节点。</span>
+      <label id="f-group-wrap">联动组名<input id="f-group" maxlength="32" value="${esc(groupName)}"></label>
+      <span class="hint" id="f-action-note"></span>
     </div>`;
   const mask = openModal(`更改出口（${entries.length} 条规则）`, html, m => {
     const out = $('#f-batch-out', m).value;
@@ -7246,7 +7322,17 @@ function manualRuleOutboundModal() {
       toast('请选择出口节点', 'error');
       return false;
     }
-    entries.forEach(({ r }) => { r.outbound = out; });
+    const mode = chosenMode();
+    const labelText = $('#f-group', m).value.trim();
+    if (mode && !labelText) { toast('请填写联动组名', 'error'); return false; }
+    if (mode && cfg.rules.some(r => r.action_name === labelText && r.action_group !== groupId && !entries.some(x => x.r === r))) {
+      toast('此组名已使用，请换一个组名', 'error'); return false;
+    }
+    entries.forEach(({ r }) => {
+      r.outbound = out;
+      unlinkAction(r);
+      if (mode) Object.assign(r, {action_mode:mode, action_group:groupId, action_name:labelText});
+    });
     manualRuleSelection.clear();
     markDirty(150);
     renderRules();
@@ -7257,6 +7343,20 @@ function manualRuleOutboundModal() {
   const sel = $('#f-batch-out', mask);
   if ([...sel.options].some(o => o.value === defaultOut)) sel.value = defaultOut;
   else sel.value = PROXY_ALIAS;
+  const sync = $('#f-sync', mask), minimal = $('#f-idle', mask);
+  const chosenMode = () => sync.disabled ? '' : sync.checked ? 'sync' : minimal.checked ? 'idle' : '';
+  function refreshActions() {
+    sync.disabled = minimal.disabled = entries.length < 2 || isDirectOutbound(outboundByName(sel.value));
+    $('#f-group-wrap', mask).style.display = chosenMode() ? '' : 'none';
+    $('#f-action-note', mask).textContent = sync.disabled
+      ? '联动需选择至少两条规则和具体代理节点。当前保存将解除所选规则的联动。'
+      : chosenMode() ? '停用规则不参与。故障切换需开启节点自动切换。关键词、IP 段和兜底规则需先有请求才能验证。'
+      : '所选规则将解除联动，各自切换。';
+  }
+  sync.onchange = () => { if (sync.checked) minimal.checked = false; refreshActions(); };
+  minimal.onchange = () => { if (minimal.checked) sync.checked = false; refreshActions(); };
+  sel.onchange = refreshActions;
+  refreshActions();
 }
 
 $('#manualRuleOutboundBtn').addEventListener('click', manualRuleOutboundModal);
@@ -7733,6 +7833,22 @@ function renderSettings() {
     </div>
 
     <div class="field">
+      <label for="failover_cooldown_minutes">自动切换失败复用冷却（分钟）</label>
+      <input id="failover_cooldown_minutes" type="number" min="1" step="1" value="${esc(cfg.failover_cooldown_minutes ?? 10)}">
+      <span class="hint">从最后一次失败起计时。冷却期间不再自动选用该节点，已有规则仍可使用。</span>
+    </div>
+    <div class="field">
+      <label for="failover_failure_limit">自动切换失败连续次数降级为失效节点（次数）</label>
+      <input id="failover_failure_limit" type="number" min="1" step="1" value="${esc(cfg.failover_failure_limit ?? 3)}">
+      <span class="hint">成功连接清零连续次数。达到阈值后移入失效节点，可手动恢复。当前默认出口等替代节点接管后再降级。</span>
+    </div>
+    <div class="field">
+      <label for="actionIdleMinutes">一致行动（最小改动）· 无流量时间（分钟）</label>
+      <input id="actionIdleMinutes" type="number" min="1" step="1" value="${esc(cfg.action_idle_minutes || 60)}">
+      <span class="hint">每分钟检查一次。全组无新请求达到此时长后，优先保留使用规则最多的出口。没有共同出口时保持原样。</span>
+    </div>
+
+    <div class="field">
       <label>代理规则默认出口</label>
       <label class="check-row">
         <input type="checkbox" id="followDefaultChk" ${cfg.follow_default_proxy !== false ? 'checked' : ''}>
@@ -7851,6 +7967,29 @@ www.baidu.com:443">${esc(cfg.test_target || '')}</textarea>
 
   $('#autoFailoverChk').addEventListener('change', e => {
     cfg.auto_failover = e.target.checked;
+    markDirty(150);
+  });
+
+  for (const [key, fallback] of [['failover_cooldown_minutes', 10], ['failover_failure_limit', 3]]) {
+    $('#' + key).addEventListener('change', e => {
+      const n = e.target.valueAsNumber;
+      if (!Number.isSafeInteger(n) || n < 1) {
+        e.target.value = cfg[key] ?? fallback;
+        return toast('请输入正整数', 'error');
+      }
+      cfg[key] = n;
+      markDirty(150);
+    });
+  }
+
+  $('#actionIdleMinutes').addEventListener('change', e => {
+    const n = e.target.valueAsNumber;
+    if (!Number.isSafeInteger(n) || n < 1) {
+      e.target.value = cfg.action_idle_minutes || 60;
+      toast('请输入正整数分钟', 'error');
+      return;
+    }
+    cfg.action_idle_minutes = n;
     markDirty(150);
   });
 
@@ -8519,6 +8658,7 @@ function ruleModal(index) {
     <div class="field">
       <label>使用出口</label>
       <select id="f-out">${outOpts}</select>
+      ${r.action_group ? `<span class="hint">单独更改出口将退出「${esc(r.action_name)}」。</span>` : ''}
     </div>
 
     <div class="field">
@@ -8562,6 +8702,7 @@ function ruleModal(index) {
       enabled: $('#f-enabled', m).checked,
       remark: $('#f-remark', m).value.trim()
     };
+    if (item.outbound !== r.outbound) unlinkAction(item);
     // 自动规则允许在代理 / 直连之间改出口；同步更新分栏归属
     if (item.auto) {
       // 用户手动改过自动规则出口：记录为手动修正，避免自动学习和自检再把它改回去
@@ -8684,9 +8825,12 @@ async function pollStatus() {
       }
       if (Array.isArray(s.failover_failed_nodes)) {
         const next = new Set(s.failover_failed_nodes);
-        if (next.size !== failoverFailedNames.size || [...next].some(n => !failoverFailedNames.has(n))) {
+        const times = s.failover_failure_times || {};
+        if (JSON.stringify(times) !== JSON.stringify(failoverTimes) ||
+            next.size !== failoverFailedNames.size || [...next].some(n => !failoverFailedNames.has(n))) {
           failoverFailedNames = next;
-          if (cfg) renderNodeFilter();
+          failoverTimes = times;
+          if (cfg) renderNodes();
         }
       }
       $('#meta').innerHTML = `
@@ -8768,6 +8912,10 @@ async function init() {
   setInterval(() => { if (notifOpen && document.visibilityState === 'visible') updateNotifAgo(); }, 30000);
 }
 
+document.addEventListener('mouseover', e => {
+  const raw = e.target.dataset?.failureTimes;
+  if (raw) e.target.title = failureTitle(JSON.parse(raw));
+});
 $('#nodeHealthBtn').addEventListener('click', openNodeHealth);
 $('#addNodeBtn').addEventListener('click', () => nodeModal(-1));
 $('#exportNodesBtn').addEventListener('click', openExportModal);

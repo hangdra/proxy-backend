@@ -108,6 +108,7 @@ class ManualOrderTests(unittest.IsolatedAsyncioTestCase):
 async def serve():
     import main
     main.C=fixture(main)
+    main.C["outbounds"].append(dict(name="fixture-proxy",type="http",server="127.0.0.1",port=1))
     if "--long" in sys.argv:
         main.C["rules"].extend(dict(type="domain", value=f"long-{i:02d}.example", outbound="DIRECT", enabled=True, id=f"long-{i:02d}") for i in range(40))
     main.save_config(main.C)

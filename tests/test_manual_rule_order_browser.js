@@ -177,6 +177,21 @@ async function until(fn,note){for(let i=0;i<200;i++){const x=await fn();if(x)ret
   await cdp('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
   const touchOrder=[...downward.slice(1),downward[0]];
   await until(async()=>JSON.stringify(vals(await cfg()))===JSON.stringify(touchOrder),'touch handle persisted');
+  await until(()=>js('!manualRuleOrderBusy&&!saving'),'touch saved');
+  await js('document.querySelectorAll("#ruleList input:checked").forEach(e=>e.click())');
+  await pick(0);await pick(2);await click('#manualRuleOutboundBtn');
+  assert(await js('document.querySelector("#f-sync").checked'));
+  await js('document.querySelector("#f-batch-out").value="fixture-proxy";document.querySelector("#f-batch-out").onchange()');
+  await click('#f-idle');
+  assert(!await js('document.querySelector("#f-sync").checked'));
+  await js('document.querySelector("#f-group").value="办公"');
+  await click('#modalRoot [data-ok]');
+  await until(async()=>(await cfg()).rules.filter(r=>r.action_name==="办公"&&r.action_mode==="idle").length===2,'linked rules saved');
+  assert.equal(await js('document.querySelectorAll("#ruleList .action.idle").length'),2);
+  await click('[data-tab="settings"]');
+  await js('document.querySelector("#actionIdleMinutes").value=17;document.querySelector("#actionIdleMinutes").dispatchEvent(new Event("change"))');
+  await until(async()=>(await cfg()).action_idle_minutes===17,'idle time saved');
+  assert.equal(await js('notificationRows([0,1].map(at=>({at,category:"custom_switch",rule:String(at)})))[0].count'),2);
   assert.deepEqual(errors,[]);console.log('PASS real Chromium pointer drag (card body and handle): noncontiguous selection, topmost anchor, single row, keyboard, stale conflict and persisted reload.');
  }finally{
   if(ws)ws.close();if(chrome)chrome.kill();backend.stdin.end('\n');

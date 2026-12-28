@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault("DATA_DIR", tempfile.mkdtemp(prefix="proxy-console-group-test-"))
@@ -54,6 +55,8 @@ def base_config():
 
 class NodeGroupTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch.object(main, "_HEALTH", {}))
+        self.enterContext(patch.object(main, "_FAILED_OUTBOUNDS", {}))
         main.NODE_STATS.clear()
         main.NOTIFICATIONS.clear()
         main.NOTIFY_DEDUPE.clear()
@@ -64,6 +67,125 @@ class NodeGroupTests(unittest.IsolatedAsyncioTestCase):
         with open(main.CONFIG_PATH, "w", encoding="utf-8") as f:
             json.dump(base_config(), f)
         main.C = main.load_config()
+
+    def action_fixture(self, mode="sync"):
+        main._ACTION_TARGETS.clear()
+        rules = [dict(id=str(i), type="domain", value=f"{i}.example", outbound="px",
+                      action_mode=mode, action_group="g", action_name="办公", enabled=True)
+                 for i in range(8)]
+        main.C["rules"] = rules
+        main.C["outbounds"].append(dict(main.find_outbound("px"), name="backup"))
+        main.bump_config_rev()
+        return rules
+
+    async def test_action_sync_checks_every_member_before_commit(self):
+        rules = self.action_fixture()
+        seen = []
+        async def connect(ob, host, port):
+            seen.append((ob["name"], host))
+            if ob["name"] == "px" or (ob["name"] == "px-same" and host == "7.example"):
+                raise ConnectionError()
+            return None, FakeWriter()
+        with patch.object(main, "establish", connect):
+            result = await main.open_tunnel("0.example", 443)
+        self.assertEqual(result[2]["name"], "backup")
+        self.assertEqual({r["outbound"] for r in main.load_config()["rules"]}, {"backup"})
+        self.assertTrue(all(("backup", r["value"]) in seen for r in rules))
+        self.assertEqual([n["category"] for n in main.NOTIFICATIONS], ["action_switch"])
+
+    async def test_action_split_four_and_four(self):
+        main.C["failover_cooldown_minutes"] = 1
+        rules = self.action_fixture()
+        async def connect(ob, host, port):
+            if ob["name"] != ("px-same" if int(host[0]) < 4 else "backup"):
+                raise ConnectionError()
+            return None, FakeWriter()
+        with patch.object(main, "establish", connect):
+            self.assertIsNone((await main.open_tunnel("0.example", 443))[3])
+            # backup failed on the first request. No immediate reuse for another domain.
+            self.assertIsNotNone((await main.open_tunnel("7.example", 443))[3])
+            with patch.object(main.time, "time", return_value=time.time() + 61):
+                self.assertIsNone((await main.open_tunnel("7.example", 443))[3])
+        self.assertEqual({r["outbound"] for r in rules}, {"px"})
+        main.load_notifications()
+        self.assertEqual([n["level"] for n in main.NOTIFICATIONS], ["error"])
+
+    async def test_action_idle_recent_then_reunite(self):
+        rules = self.action_fixture("idle")
+        async def connect(ob, host, port):
+            if ob["name"] == "px" and host == "0.example":
+                raise ConnectionError()
+            return None, FakeWriter()
+        with patch.object(main, "establish", connect):
+            await main.open_tunnel("0.example", 443)
+            self.assertEqual([r["outbound"] for r in rules], ["px-same"] + ["px"]*7)
+            with patch.object(main, "_action_probe") as probe:
+                await main.check_idle_actions()
+                probe.assert_not_called()
+            self.assertGreater(main.load_config()["rules"][0]["last_traffic_at"], time.time()-60)
+            rules[0]["last_traffic_at"] = time.time() - 8*3600
+            await main.check_idle_actions()
+        self.assertEqual({r["outbound"] for r in rules}, {"px-same"})
+
+    async def test_action_idle_no_common_or_new_request(self):
+        rules = self.action_fixture("idle")
+        rules[0]["outbound"] = "px-same"
+        with patch.object(main, "_action_probe", return_value=False) as probe:
+            await main.check_idle_actions()
+            self.assertEqual({c.args[0]["name"] for c in probe.call_args_list}, {"px", "px-same"})
+        async def interrupt(*args):
+            rules[-1]["last_traffic_at"] = time.time()
+            return True
+        with patch.object(main, "_action_probe", interrupt):
+            await main.check_idle_actions()
+        self.assertEqual([r["outbound"] for r in rules], ["px-same"] + ["px"]*7)
+        self.assertFalse(main.NOTIFICATIONS)
+
+    async def test_action_save_failure_rolls_back(self):
+        rules = self.action_fixture("idle")
+        rules[0]["outbound"] = "px-same"
+        with patch.object(main, "_action_probe", return_value=True), patch.object(main, "save_config", side_effect=OSError):
+            await main.check_idle_actions()
+        self.assertEqual([r["outbound"] for r in rules], ["px-same"] + ["px"]*7)
+        self.assertEqual(main.NOTIFICATIONS[-1]["level"], "error")
+
+    async def test_action_stale_probe_cannot_replace_user_edit(self):
+        rules = self.action_fixture()
+        async def edit(*args):
+            rules[0]["outbound"] = "backup"
+            main.bump_config_rev()
+            return True
+        with patch.object(main, "_action_probe", edit), patch.object(
+                main, "_connect_candidate", return_value=(None, FakeWriter())):
+            await main._run_action(rules, main.find_outbound("px"), ("0.example", 443))
+        self.assertEqual([r["outbound"] for r in rules], ["backup"] + ["px"]*7)
+        self.assertFalse(main.NOTIFICATIONS)
+
+    async def test_action_parallel_failure_only_one_commit(self):
+        rules = self.action_fixture()
+        async def connect(ob, host, port):
+            if ob["name"] == "px":
+                raise ConnectionError()
+            await asyncio.sleep(0)
+            return None, FakeWriter()
+        with patch.object(main, "establish", connect), patch.object(main, "save_config") as save:
+            results = await asyncio.gather(*(main.open_tunnel(r["value"], 443) for r in rules))
+        self.assertTrue(all(result[3] is None for result in results))
+        save.assert_called_once()
+        self.assertEqual({r["outbound"] for r in rules}, {"px-same"})
+        self.assertEqual(len(main.NOTIFICATIONS), 1)
+
+    def test_action_validation(self):
+        rules = self.action_fixture()
+        self.assertIsNone(main.validate_config(main.C))
+        for value in (0, -1, True, 1.5, "60"):
+            self.assertIsNotNone(main.validate_config(dict(main.C, action_idle_minutes=value)))
+            for key in main.FAILOVER_SETTINGS:
+                self.assertIsNotNone(main.validate_config({**main.C, key: value}))
+        rules[0]["action_mode"] = "idle"
+        self.assertIsNotNone(main.validate_config(main.C))
+        rules[0].update(action_mode="sync", outbound="DIRECT")
+        self.assertIsNotNone(main.validate_config(main.C))
 
     def test_missing_group_defaults_to_one_and_existing_group_is_kept(self):
         cfg = base_config()

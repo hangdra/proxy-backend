@@ -439,7 +439,7 @@ class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(up), 1)
         self.assertIn("恢复", up[0]["title"])
 
-    async def test_failover_records_unavailable_and_switch_notifications(self):
+    async def test_failover_combines_failure_and_switch_notification(self):
         self._seed_speeds()
 
         async def probe(ob, target, timeout=4.0):
@@ -449,8 +449,8 @@ class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
         await main._failover_default_proxy(
             "px", "example.com", 443, "ConnectionError: boom")
         categories = [n["category"] for n in main.NOTIFICATIONS]
-        self.assertIn("default_unavailable", categories)
-        self.assertIn("default_switch", categories)
+        self.assertEqual(categories, ["default_switch"])
+        self.assertIn("连接失败", main.NOTIFICATIONS[0]["message"])
         titles = [n["title"] for n in main.NOTIFICATIONS]
         self.assertTrue(any("px → px-b" in title for title in titles))
 
