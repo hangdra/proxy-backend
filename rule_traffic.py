@@ -96,6 +96,7 @@ class RuleTraffic:
         self.counters = {}
         self.active = set()
         self.saved_revisions = {}
+        self.writing = False
         self.persist_ok = True
         self.read_ok = True
         self.saved_at = None
@@ -177,12 +178,15 @@ class RuleTraffic:
         revisions = {uid:c.revision for uid,c in self.counters.items()}
         if revisions == self.saved_revisions and self.saved_at is not None:
             return None
+        return self.export_data(at), revisions
+
+    def export_data(self, at=None):
         now = time.time() if at is None else at
         day = day_number(now)
         payload = {"version":SCHEMA,"started_at":self.started_at,"saved_at":now,
                    "rules":{uid:{"total":list(c.total),"days":{str(k):list(v) for k,v in c.days.items()
                       if day-DAYS+1 <= k <= day}} for uid,c in self.counters.items()}}
-        return payload, revisions
+        return payload
 
     def write(self, payload):
         # Worker thread: only access the detached payload, never live counters.
@@ -204,6 +208,7 @@ class RuleTraffic:
         if pending is None:
             return
         payload, revisions = pending
+        self.writing = True
         try:
             await asyncio.to_thread(self.write, payload)
         except Exception as exc:
@@ -215,3 +220,5 @@ class RuleTraffic:
             self.saved_at = payload["saved_at"]
             self.persist_ok = True
             self.error = ""
+        finally:
+            self.writing = False

@@ -81,6 +81,64 @@ class ManualOrderTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(status,409)
 
 
+    async def test_migration_preserves_source_history_and_rolls_back(self):
+        import main
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = fixture(main)
+            cfg["outbounds"].append(dict(name="fixture-proxy", type="http", server="127.0.0.1", port=1))
+            for i in (0, 2):
+                cfg["rules"][i].update(outbound="fixture-proxy", action_group="office",
+                                       action_name="办公", action_mode="idle", last_traffic_at=123)
+            main.assign_rule_identities(cfg["rules"])
+            counters = main.RuleTraffic(tmp)
+            counters.sync_rules(cfg["rules"])
+            with (patch.multiple(main, DATA_DIR=tmp, CONFIG_PATH=str(directory/"config.json"), BACKUP_DIR=str(directory/"backups"),
+                                 C=cfg, RULE_BYTES=counters, _HEALTH={}, NODE_STATS={}, NOTIFICATIONS=[],
+                                 TRAFFIC={}, TRAFFIC_SERIES={k:main._traffic_new_series() for k in main.TRAFFIC_KINDS}),
+                  patch.object(main, "_schedule_node_locations"), patch.object(main, "reconcile_hysteria"),
+                  patch.object(main, "reconcile_singbox")):
+                main.add_traffic("fixture-proxy", "rx", 654, "proxy", rule_bytes=counters.bind(cfg["rules"][0]))
+                main.NODE_STATS["fixture-proxy"] = {"best_kbps": 91}
+                main.NOTIFICATIONS.append({"title": "迁移测试"})
+                main._HEALTH[main._health_id(cfg["outbounds"][1])] = {"failed_at": 123}
+                async with await asyncio.start_server(main.handle_web, "127.0.0.1", 0) as server:
+                    port = server.sockets[0].getsockname()[1]
+                    _, backup = await request(port, "/api/migration")
+                    cfg["rules"][0].update(last_traffic_at=999, traffic_uid="f"*32)
+                    main.NODE_STATS.clear()
+                    main.NOTIFICATIONS.clear()
+                    main._HEALTH.clear()
+                    main.save_config(cfg)
+                    (directory/"node_stats.json").write_text("{}")
+                    before = {p.name:p.read_bytes() for p in directory.iterdir() if p.is_file()}
+                    backup["config"]["_version"] = main.config_version()
+                    invalid = copy.deepcopy(backup)
+                    invalid["history"]["rule_traffic"]["version"] = 99
+                    self.assertEqual((await request(port, "/api/migration", "PUT", invalid))[0], 400)
+                    self.assertFalse((directory/"backups").exists())
+                    replace = os.replace
+                    def fail_last(src, dst):
+                        if Path(src).name == "config.json":
+                            raise OSError("fixture failure")
+                        replace(src, dst)
+                    with patch.object(os, "replace", fail_last):
+                        self.assertEqual((await request(port, "/api/migration", "PUT", backup))[0], 500)
+                    self.assertEqual(before, {p.name:p.read_bytes() for p in directory.iterdir() if p.is_file()})
+                    self.assertFalse(main.NODE_STATS)
+                    status, reply = await request(port, "/api/migration", "PUT", backup)
+                    self.assertEqual(status, 200, reply)
+                    restored = main.load_config()["rules"]
+                    self.assertEqual(restored[0]["last_traffic_at"], 123)
+                    self.assertEqual(restored[0]["action_name"], "办公")
+                    disk = main.RuleTraffic(tmp)
+                    disk.load()
+                    self.assertEqual(disk.snapshot(restored)["rules"][restored[0]["id"]]["rx"], 654)
+                    self.assertEqual(main.TRAFFIC["fixture-proxy"]["rx"], 654)
+                    self.assertEqual(main.NODE_STATS["fixture-proxy"]["best_kbps"], 91)
+                    self.assertEqual(main.NOTIFICATIONS[0]["title"], "迁移测试")
+                    self.assertEqual(main._HEALTH, backup["history"]["node_health"])
+
     async def test_matching_first_rule_priority_updates_cached_routing(self):
         import main
         with tempfile.TemporaryDirectory(prefix="proxy-manual-priority-") as tmp:

@@ -7608,7 +7608,7 @@ function genShareToken() {
   return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 }
 
-/* 全量配置导出 / 导入：用户名、密码类字段不导出，导入时沿用当前值 */
+/* 全量配置导出 / 导入：凭据必须在两端分别确认 */
 const CONFIG_EXPORT_SECRET_KEYS = [
   'web_username', 'web_password',
   'smtp_user', 'smtp_password',
@@ -7622,19 +7622,29 @@ function configExportFileName() {
     + `-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.json`;
 }
 
-function buildConfigExportPayload(source = cfg) {
+function actionSummary(rules) {
+  const count = mode => rules.filter(r => r.action_group && r.action_mode === mode).length;
+  return `一致行动 ${count('idle')} 条 · 同步更换 ${count('sync')} 条`;
+}
+
+function buildConfigExportPayload(source = cfg, history = null, secrets = false) {
   const conf = JSON.parse(JSON.stringify(source || {}));
   delete conf._version;
-  CONFIG_EXPORT_SECRET_KEYS.forEach(k => { delete conf[k]; });
+  if (!secrets) CONFIG_EXPORT_SECRET_KEYS.forEach(k => { delete conf[k]; });
   return {
     type: 'proxy-console-config',
-    version: 1,
+    version: history ? 2 : 1,
+    ...(history ? {history, browser: {speedResults, videoResults, trafficUI,
+      selectedNodes: selectedNodes ? [...selectedNodes] : null}} : {}),
     exported_at: new Date().toISOString(),
+    action_summary: actionSummary(conf.rules),
     config: conf
   };
 }
 
 async function exportGlobalConfig() {
+  const full = $('#exportHistory').checked;
+  const secrets = $('#exportSecrets').checked;
   if (authDirty) {
     const ok = await applyAuthChanges();
     if (!ok) return;
@@ -7644,12 +7654,19 @@ async function exportGlobalConfig() {
     toast('当前配置尚未保存成功，暂时无法导出', 'error');
     return;
   }
-  let source = cfg;
-  try { source = await api('/api/config'); } catch {}
-  const text = JSON.stringify(buildConfigExportPayload(source), null, 2);
-  downloadTextFile(text, configExportFileName());
-  const copied = await copyToClipboard(text);
-  toast(`已导出全部配置（不含用户名和密码）${copied ? '，内容也已复制到剪贴板' : ''}`, 'ok');
+  try {
+    const source = full ? await api('/api/migration') : {config: await api('/api/config')};
+    if (!source.config || (full && !source.history)) throw Error('请更新并重启后端后再导出历史数据');
+    const payload = buildConfigExportPayload(source.config, source.history, secrets);
+    let text = JSON.stringify(payload, null, 2);
+    if (new Blob([text]).size > 16 * 1024 * 1024) text = JSON.stringify(payload);
+    if (new Blob([text]).size > 16 * 1024 * 1024) throw Error('文件超过 16 MB，请取消勾选历史数据');
+    downloadTextFile(text, configExportFileName());
+    $('#exportSecrets').checked = false;
+    toast(`已导出配置（${actionSummary(source.config.rules)}）`, 'ok');
+  } catch (e) {
+    toast(e.status === 404 ? '当前后端不支持历史数据，请更新重启或取消勾选历史数据' : '导出失败：' + e.message, 'error');
+  }
 }
 
 function parseConfigExport(data) {
@@ -7674,6 +7691,20 @@ function parseConfigExport(data) {
   if (conf.group_names != null && (typeof conf.group_names !== 'object' || Array.isArray(conf.group_names))) {
     throw new Error('分组信息 group_names 格式不正确');
   }
+  if (conf.rules.some(r => !r || typeof r !== 'object' || Array.isArray(r))) throw Error('分流规则格式错误');
+  if (data.type === 'proxy-console-config' && ![1, 2].includes(data.version)) throw Error('不支持的配置版本');
+  if (data.version === 2 && data.type === 'proxy-console-config') {
+    const b = data.browser;
+    const record = v => v && typeof v === 'object' && !Array.isArray(v);
+    const result = v => record(v) && (v.error == null || typeof v.error === 'string') &&
+      ['latency_ms', 'seconds', 'speed_kbps', 'bytes', 'at'].every(k => v[k] == null || Number.isFinite(v[k]));
+    if (!record(data.history) || !record(b) || !record(b.trafficUI) ||
+        !(b.selectedNodes === null || (Array.isArray(b.selectedNodes) && b.selectedNodes.every(n => typeof n === 'string'))) ||
+        ![b.speedResults, b.videoResults].every(map => record(map) && Object.values(map).every(v =>
+          result(v) && (v.targets == null || (Array.isArray(v.targets) && v.targets.every(result)))))) {
+      throw Error('迁移文件缺少历史数据或浏览器记录格式错误');
+    }
+  }
   return conf;
 }
 
@@ -7691,7 +7722,7 @@ function pruneNodeResultsAfterConfigImport() {
   if (changed) saveVideoResults();
 }
 
-async function importGlobalConfig(conf) {
+async function importGlobalConfig(conf, snapshot, secrets) {
   if (saving) { toast('正在保存配置，请稍后再试', 'error'); return; }
   if (speedRunning.size || videoRunning.size) {
     toast('请等待测速结束后再导入配置', 'error');
@@ -7709,9 +7740,11 @@ async function importGlobalConfig(conf) {
   const current = cfg || {};
   const merged = JSON.parse(JSON.stringify(conf));
   merged._version = cfg._version;
-  for (const k of CONFIG_EXPORT_SECRET_KEYS) {
-    if (Object.prototype.hasOwnProperty.call(current, k)) merged[k] = current[k];
-    else delete merged[k];
+  if (!secrets) {
+    for (const k of CONFIG_EXPORT_SECRET_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(current, k)) merged[k] = current[k];
+      else delete merged[k];
+    }
   }
   // 导入方没有共享密码时自动生成一个本地密码，否则开启状态会因缺少密码校验失败
   if (merged.rule_share_enabled === true && !String(merged.rule_share_token || '').trim()) {
@@ -7723,11 +7756,15 @@ async function importGlobalConfig(conf) {
   saving = true;
   setSaveState('saving', '正在导入配置…', '正在覆盖保存配置');
   try {
-    const r = await api('/api/config', {
+    const r = await api(snapshot ? '/api/migration' : '/api/config', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(merged)
+      body: JSON.stringify(snapshot ? {config: merged, history: snapshot.history} : merged)
     });
+    if (secrets) {
+      savedAuth = {username: merged.web_username || '', password: merged.web_password || ''};
+      syncApiAuth(savedAuth);
+    }
     let fresh;
     try { fresh = await api('/api/config'); } catch { fresh = {...merged, _version: r._version}; }
     cfg = fresh;
@@ -7737,9 +7774,23 @@ async function importGlobalConfig(conf) {
     savedRev = saveRev;
     saveErrorToast = '';
 
-    // 导入后旧节点的勾选、筛选和测速结果不再适用，重置避免界面残留旧状态
+    // 仅完整迁移恢复来源浏览器记录，旧文件沿用本地同名节点的测速结果。
     selectedNodes = null;
     try { localStorage.removeItem(SEL_KEY); } catch {}
+    if (snapshot) {
+      const b = snapshot.browser;
+      speedResults = b.speedResults;
+      videoResults = b.videoResults;
+      selectedNodes = b.selectedNodes && new Set(b.selectedNodes);
+      trafficUI = {collapsed: !!b.trafficUI.collapsed, merged: !!b.trafficUI.merged};
+      saveSpeedResults();
+      saveVideoResults();
+      saveTrafficUI();
+      if (selectedNodes) saveSelection();
+      refreshNodeHealth();
+      loadNotifications(false);
+      ruleTrafficRows = null;
+    }
     nodeFilter.countries.clear();
     nodeFilter.regions.clear();
     nodeFilter.groups.clear();
@@ -7758,7 +7809,7 @@ async function importGlobalConfig(conf) {
       : '配置已导入覆盖并生效', 'ok');
   } catch (e) {
     setSaveState('idle', SAVE_IDLE_TEXT, SAVE_IDLE_TIP);
-    toast('导入失败：' + ((e && e.message) || e), 'error');
+    toast(e.status === 404 ? '请更新并重启目标后端后再导入历史数据' : '导入失败：' + e.message, 'error');
   } finally {
     saving = false;
   }
@@ -7766,14 +7817,15 @@ async function importGlobalConfig(conf) {
 
 async function handleConfigImportFile(file) {
   if (!file) return;
-  if (file.size > 10 * 1024 * 1024) {
-    toast('配置文件超过 10MB，已取消导入', 'error');
+  if (file.size > 16 * 1024 * 1024) {
+    toast('配置文件超过 16MB，已取消导入', 'error');
     return;
   }
-  let conf;
+  let conf, snapshot;
   try {
-    const text = await file.text();
-    conf = parseConfigExport(JSON.parse(text));
+    const data = JSON.parse(await file.text());
+    conf = parseConfigExport(data);
+    if (data.type === 'proxy-console-config' && data.version === 2) snapshot = data;
   } catch (e) {
     toast('读取配置失败：' + ((e && e.message) || e), 'error');
     return;
@@ -7784,6 +7836,7 @@ async function handleConfigImportFile(file) {
   const manualRules = rules.length - autoRules;
   const groupCount = conf.group_names && typeof conf.group_names === 'object'
     ? Object.keys(conf.group_names).length : 0;
+  const hasSecrets = CONFIG_EXPORT_SECRET_KEYS.every(k => typeof conf[k] === 'string');
   const currentNodes = (cfg.outbounds || []).length;
   const currentRules = (cfg.rules || []).length;
   const targetText = String(conf.test_target || '—').replace(/\s*\n\s*/g, ' / ');
@@ -7794,14 +7847,16 @@ async function handleConfigImportFile(file) {
         <span class="tag">${nodes.length} 个节点</span>
         <span class="tag">${rules.length} 条规则（手动 ${manualRules} / 自动 ${autoRules}）</span>
         <span class="tag">${groupCount} 个分组名称</span>
+        <span class="tag">${actionSummary(rules)}</span>
       </div>
       <span class="hint">默认出口：${esc(String(conf.final_outbound || '—'))} · 连通性测试目标：${esc(targetText)}</span>
     </div>
     <div class="field">
-      <span class="hint" style="color:var(--orange)">导入后会完整覆盖当前配置：现有 ${currentNodes} 个出站节点和 ${currentRules} 条分流规则将被替换，原有内容不会保留。用户名、密码和共享密码保持当前设置不变；保存前会自动备份当前节点配置。</span>
+      <span class="hint" style="color:var(--orange)">导入后会完整覆盖当前配置：现有 ${currentNodes} 个出站节点和 ${currentRules} 条分流规则将被替换。${snapshot ? '同时覆盖流量、节点健康、测速、通知和浏览器记录。' : ''}建议先导出本机数据。默认保留本机控制台、SMTP 和共享凭据。</span>
+      ${hasSecrets ? `<label class="check-row"><input type="checkbox" id="importSecrets">覆盖控制台、SMTP 和共享凭据（${conf.web_username || conf.web_password ? '下次使用导入的账号登录' : '将关闭控制台认证'}）</label>` : ''}
     </div>`;
-  openModal('导入配置并覆盖', html, () => {
-    importGlobalConfig(conf);
+  openModal('导入配置并覆盖', html, mask => {
+    importGlobalConfig(conf, snapshot, hasSecrets && $('#importSecrets', mask).checked);
   });
 }
 
@@ -7822,7 +7877,9 @@ function renderSettings() {
         <button class="btn" id="importConfigBtn" type="button">导入配置并覆盖</button>
         <input type="file" id="importConfigFile" accept=".json,application/json" hidden>
       </div>
-      <span class="hint">导出出站节点（含分组信息）、分流规则（含手动规则与自动学习规则）、自动学习设置、绕过列表和全局设置（默认出口、连通性测试目标等），不包含控制台 / SMTP 用户名密码和共享密码。导入会完整覆盖现有出站节点和分流规则，原有内容不保留；导入后这些用户名和密码保持当前设置不变。</span>
+      <label class="check-row"><input type="checkbox" id="exportHistory" checked>包含流量、节点健康、测速、通知和当前浏览器记录（两端需使用新版）</label>
+      <label class="check-row"><input type="checkbox" id="exportSecrets">同时导出控制台、SMTP 和共享凭据（明文）</label>
+      <span class="hint">包含节点、分组、手动与自动规则、联动组（${actionSummary(cfg.rules)}）、绕过列表和全局设置。文件含节点密钥，请妥善保管，仅导入可信文件。导入将覆盖对应数据。</span>
     </div>
 
     <div class="row">

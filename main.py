@@ -8,6 +8,7 @@ Proxy Console 后端
 仅依赖 Python 3.9+ 标准库。
 """
 import asyncio, base64, contextvars, datetime, hashlib, ipaddress, json, os, re, secrets, shutil, signal, smtplib, socket, ssl, struct, subprocess, sys, time
+import tempfile
 import urllib.request
 from email.message import EmailMessage
 from contextlib import asynccontextmanager
@@ -718,16 +719,18 @@ def load_config():
     return cfg
 
 
-def save_config(cfg):
-    os.makedirs(DATA_DIR, exist_ok=True)
-    tmp = CONFIG_PATH + ".tmp"
+def save_config(cfg, directory=None):
+    path = CONFIG_PATH if directory is None else os.path.join(directory, "config.json")
+    directory = directory or DATA_DIR
+    os.makedirs(directory, exist_ok=True)
+    tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         stored = dict(cfg)
         stored["rules"] = [{k: v for k, v in r.items() if k not in RUNTIME_FIELDS}
                            if r.get("auto") or r.get("action_group") else r for r in cfg.get("rules", [])]
         json.dump(stored, f, ensure_ascii=False, indent=2)
-    save_counters(DATA_DIR, cfg.get("rules", []))
-    os.replace(tmp, CONFIG_PATH)
+    save_counters(directory, cfg.get("rules", []))
+    os.replace(tmp, path)
 
 
 # ------------------------------------------------------------------
@@ -5067,6 +5070,78 @@ def config_version():
 
 
 
+def _migration_history():
+    return dict(node_stats=NODE_STATS, node_health=_health_store(), notifications=NOTIFICATIONS,
+                traffic=_traffic_payload(), rule_traffic=RULE_BYTES.export_data())
+
+
+def _restore_migration(cfg, history, outbounds_changed):
+    global NODE_STATS, _HEALTH, NOTIFICATIONS, TRAFFIC, TRAFFIC_SERIES, TRAFFIC_DIRTY, RULE_BYTES
+    health, traffic = history["node_health"], history["traffic"]
+    if not isinstance(health, dict) or not isinstance(history["node_stats"], dict):
+        raise ValueError("节点历史格式错误")
+    for record in health.values():
+        if not isinstance(record, dict) or not isinstance(record.get("failover_times", []), list):
+            raise ValueError("健康记录格式错误")
+        stamps = [record.get(k, 0) for k in ("failed_at", "disabled_at", "cooldown_from")]
+        for value in stamps + record.get("failover_times", []):
+            if type(value) not in (int, float) or value < 0:
+                raise ValueError("健康记录时间错误")
+    final = next(o for o in cfg["outbounds"] if o["name"].strip() == cfg["final_outbound"])
+    if health.get(_health_id(final), {}).get("disabled_at"):
+        raise ValueError("默认出口已失效")
+    stats = _parse_node_stats(history["node_stats"])
+    if len(stats) != len(history["node_stats"]) or not isinstance(history["notifications"], list):
+        raise ValueError("测速或通知记录格式错误")
+    notices = _parse_notifications(history["notifications"])
+    if len(notices) != len(history["notifications"]):
+        raise ValueError("通知记录不完整")
+    if traffic["version"] != 2 or not isinstance(traffic["nodes"], dict):
+        raise ValueError("流量记录格式错误")
+    for kind in TRAFFIC_KINDS:
+        if not isinstance(traffic["global"][kind]["buckets"], list):
+            raise ValueError("流量时间序列格式错误")
+    nodes, series = _parse_traffic(traffic, time.time())
+    if len(nodes) != len(traffic["nodes"]):
+        raise ValueError("节点流量记录不完整")
+    files = {"node_health.json": health, "node_stats.json": stats, "notifications.json": notices,
+             "traffic_stats.json": traffic, "rule_traffic.json": history["rule_traffic"]}
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=DATA_DIR, prefix=".migration-") as stage:
+        for name, data in files.items():
+            with open(os.path.join(stage, name), "w", encoding="utf8") as f:
+                json.dump(data, f, ensure_ascii=False, allow_nan=False)
+        counters = RuleTraffic(stage)
+        counters.load()
+        counters.sync_rules(cfg["rules"])
+        if not counters.read_ok or len(counters.counters) != len(history["rule_traffic"]["rules"]):
+            raise ValueError("规则流量与配置不匹配")
+        save_config(cfg, stage)
+        if outbounds_changed:
+            create_node_backup(C)
+        # 先校验全部文件，再替换。写入失败时恢复已经替换的文件。
+        replaced = []
+        try:
+            for name in [*files, "rule_stats.json", "config.json"]:
+                dest = os.path.join(DATA_DIR, name)
+                src = os.path.join(stage, name)
+                old = src + ".old" if os.path.exists(dest) else None
+                if old:
+                    shutil.copy2(dest, old)
+                os.replace(src, dest)
+                replaced.append((dest, old))
+        except OSError:
+            for dest, old in reversed(replaced):
+                if old:
+                    os.replace(old, dest)
+                else:
+                    os.unlink(dest)
+            raise
+    counters.path = os.path.join(DATA_DIR, "rule_traffic.json")
+    RULE_BYTES, NODE_STATS, _HEALTH, NOTIFICATIONS = counters, stats, health, notices
+    TRAFFIC, TRAFFIC_SERIES, TRAFFIC_DIRTY = nodes, series, False
+    _ACTION_TARGETS.clear()
+    NOTIFY_DEDUPE.clear()
 
 
 async def handle_web(reader, writer):
@@ -5121,6 +5196,14 @@ async def handle_web(reader, writer):
                            "Cache-Control: no-cache\r\n")
             return
 
+        migration = route == "/api/migration"
+        if migration and method == "GET":
+            if not RULE_BYTES.read_ok:
+                await send_json(writer, {"error": RULE_BYTES.error}, 409)
+                return
+            await send_json(writer, dict(config=C, history=_migration_history()))
+            return
+
         # ---- 读配置 ----
         if route == "/api/config" and method == "GET":
             await send_json(writer, dict(C, _version=config_version()))
@@ -5167,7 +5250,7 @@ async def handle_web(reader, writer):
             return
 
         # ---- 写配置 ----
-        if route == "/api/config" and method == "PUT":
+        if (route == "/api/config" or migration) and method == "PUT":
             try:
                 new = json.loads(body.decode("utf-8"))
             except Exception as e:
@@ -5177,11 +5260,22 @@ async def handle_web(reader, writer):
             if not isinstance(new, dict):
                 await send_json(writer, {"error": "配置必须是对象"}, 400)
                 return
+            if migration:
+                if RULE_BYTES.writing or _HEALTH_PROGRESS["running"] or AUTO_DETECT_RUNNING:
+                    await send_json(writer, {"error": "检测或统计保存中，请稍后重试"}, 409)
+                    return
+                history, new = new.get("history"), new.get("config")
+                if not isinstance(history, dict) or not isinstance(new, dict) or not new.get("_version"):
+                    await send_json(writer, {"error": "迁移数据不完整"}, 400)
+                    return
+                if not all(isinstance(new.get(k, ""), str) for k in ("web_username", "web_password")):
+                    await send_json(writer, {"error": "控制台凭据格式错误"}, 400)
+                    return
             version = new.pop("_version", None)
             if version is not None and version != config_version():
                 await send_json(writer, {"error": "配置已更新，请保留编辑内容并刷新后重试"}, 409)
                 return
-            if version and isinstance(new.get("rules"), list):
+            if not migration and version and isinstance(new.get("rules"), list):
                 by_id = {r["id"]: r for r in C["rules"] if r.get("id")}
                 for rule in new["rules"]:
                     old = by_id.get(str(rule.get("id"))) if isinstance(rule, dict) else None
@@ -5213,7 +5307,7 @@ async def handle_web(reader, writer):
             normalize_rule_outbounds(new)
 
             final = next((o for o in new.get("outbounds", []) if isinstance(o,dict) and o.get("name")==new.get("final_outbound")),None)
-            if node_invalid(final):
+            if not migration and node_invalid(final):
                 await send_json(writer,{"error":"恢复失效节点后才可设为默认出口"},409)
                 return
             err = validate_config(new)
@@ -5223,7 +5317,7 @@ async def handle_web(reader, writer):
             # 手动编辑规则（改出口 / 标记 manual）后，及时清掉已失效的直连试用，
             # 防止旧试用在用户接管后还触发自动回滚。
             normalize_auto_rule_metadata(new)
-            assign_rule_identities(new.get("rules", []), C.get("rules", []))
+            assign_rule_identities(new["rules"], None if migration else C.get("rules", []))
 
             # 节点列表有变化时，先把保存前的旧配置留一份，供「节点恢复」使用。
             # 必须在 stamp_node_updates 之前比较，否则 updated_at 变化会被误判成节点改动。
@@ -5234,7 +5328,7 @@ async def handle_web(reader, writer):
                     normalize_node_group(ob)
             outbounds_changed = (outbounds_fingerprint(new.get("outbounds")) !=
                                  outbounds_fingerprint(C.get("outbounds")))
-            if outbounds_changed:
+            if outbounds_changed and not migration:
                 try:
                     backup_name = create_node_backup(C)
                     print(f"[web] 节点变更前已备份配置: {backup_name}", flush=True)
@@ -5242,12 +5336,21 @@ async def handle_web(reader, writer):
                     print(f"[web] 节点备份失败（不影响保存）: {e}", flush=True)
 
             # 只有节点内容真的变了才刷新该节点的最后更新日期
-            stamp_node_updates(new, C)
+            if migration:
+                ensure_node_timestamps(new, time.time())
+            else:
+                stamp_node_updates(new, C)
 
             restart = (new.get("proxy_listen") != C.get("proxy_listen") or
                        new.get("web_listen") != C.get("web_listen"))
             try:
-                save_config(new)
+                if migration:
+                    _restore_migration(new, history, outbounds_changed)
+                else:
+                    save_config(new)
+            except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as e:
+                await send_json(writer, {"error": f"数据格式错误: {e}"}, 400)
+                return
             except Exception as e:
                 await send_json(writer, {"error": f"写入失败: {e}"}, 500)
                 return
@@ -6376,6 +6479,12 @@ def load_node_stats():
         print(f"[failover] 读取测速历史失败: {e}", flush=True)
         NODE_STATS = stats
         return stats
+    NODE_STATS = _parse_node_stats(raw)
+    return NODE_STATS
+
+
+def _parse_node_stats(raw):
+    stats = {}
     if isinstance(raw, dict):
         for name, item in raw.items():
             if not isinstance(name, str) or not isinstance(item, dict):
@@ -6392,7 +6501,6 @@ def load_node_stats():
                 }
             except (TypeError, ValueError):
                 continue
-    NODE_STATS = stats
     return stats
 
 
@@ -6795,8 +6903,6 @@ def load_traffic_stats():
     global TRAFFIC, TRAFFIC_SERIES, TRAFFIC_DIRTY, TRAFFIC_SINCE
     now = time.time()
     TRAFFIC_SINCE = now
-    stats = {}
-    series = {kind: _traffic_new_series() for kind in TRAFFIC_KINDS}
     try:
         with open(TRAFFIC_STATS_PATH, encoding="utf-8") as f:
             raw = json.load(f)
@@ -6806,6 +6912,14 @@ def load_traffic_stats():
         print(f"[traffic] 读取流量统计失败: {e}", flush=True)
         raw = {}
 
+    TRAFFIC, TRAFFIC_SERIES = _parse_traffic(raw, now)
+    TRAFFIC_DIRTY = False
+    return TRAFFIC
+
+
+def _parse_traffic(raw, now):
+    stats = {}
+    series = {kind: _traffic_new_series() for kind in TRAFFIC_KINDS}
     raw_series = raw.get("global") if isinstance(raw, dict) else None
     if isinstance(raw_series, dict):
         for kind in TRAFFIC_KINDS:
@@ -6864,10 +6978,35 @@ def load_traffic_stats():
             series[kind]["rx"] += rec["rx"]
             series[kind]["tx"] += rec["tx"]
 
-    TRAFFIC = stats
-    TRAFFIC_SERIES = series
-    TRAFFIC_DIRTY = False
-    return TRAFFIC
+    return stats, series
+
+
+def _traffic_payload():
+    payload = {"version": 2, "updated_at": time.time(), "global": {}, "nodes": {}}
+    for kind in TRAFFIC_KINDS:
+        rec = TRAFFIC_SERIES[kind]
+        buckets = [list(b) for b in rec["buckets"]]
+        if rec["cur_start"] and (rec["cur_rx"] or rec["cur_tx"]):
+            if buckets and buckets[-1][0] == rec["cur_start"]:
+                buckets[-1][1] += rec["cur_rx"]
+                buckets[-1][2] += rec["cur_tx"]
+            else:
+                buckets.append([rec["cur_start"], rec["cur_rx"], rec["cur_tx"]])
+        payload["global"][kind] = {
+            "rx": rec["rx"],
+            "tx": rec["tx"],
+            "buckets": buckets,
+        }
+    for name, rec in TRAFFIC.items():
+        payload["nodes"][name] = {
+            "rx": rec["rx"],
+            "tx": rec["tx"],
+            "kind": rec.get("kind") or "proxy",
+            "first_at": rec["first_at"],
+            "last_at": rec["last_at"],
+            "daily": rec.get("daily") or {},
+        }
+    return payload
 
 
 def save_traffic_stats():
@@ -6875,30 +7014,7 @@ def save_traffic_stats():
     global TRAFFIC_DIRTY, TRAFFIC_LAST_SAVE
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
-        payload = {"version": 2, "updated_at": time.time(), "global": {}, "nodes": {}}
-        for kind in TRAFFIC_KINDS:
-            rec = TRAFFIC_SERIES[kind]
-            buckets = [list(b) for b in rec["buckets"]]
-            if rec["cur_start"] and (rec["cur_rx"] or rec["cur_tx"]):
-                if buckets and buckets[-1][0] == rec["cur_start"]:
-                    buckets[-1][1] += rec["cur_rx"]
-                    buckets[-1][2] += rec["cur_tx"]
-                else:
-                    buckets.append([rec["cur_start"], rec["cur_rx"], rec["cur_tx"]])
-            payload["global"][kind] = {
-                "rx": rec["rx"],
-                "tx": rec["tx"],
-                "buckets": buckets,
-            }
-        for name, rec in TRAFFIC.items():
-            payload["nodes"][name] = {
-                "rx": rec["rx"],
-                "tx": rec["tx"],
-                "kind": rec.get("kind") or "proxy",
-                "first_at": rec["first_at"],
-                "last_at": rec["last_at"],
-                "daily": rec.get("daily") or {},
-            }
+        payload = _traffic_payload()
         tmp = TRAFFIC_STATS_PATH + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
@@ -7293,27 +7409,7 @@ def load_notifications():
     try:
         with open(NOTIFICATIONS_PATH, encoding="utf-8") as f:
             raw = json.load(f)
-        if isinstance(raw, list):
-            for item in raw[-MAX_NOTIFICATIONS:]:
-                if not isinstance(item, dict):
-                    continue
-                items.append({
-                    "id": str(item.get("id") or ""),
-                    "at": float(item.get("at") or 0),
-                    "level": item["level"] if item.get("level") in ("error", "info") else "warning",
-                    "category": str(item.get("category") or ""),
-                    "title": str(item.get("title") or "")[:200],
-                    "message": str(item.get("message") or "")[:2000],
-                    "node": str(item.get("node") or "")[:120],
-                    "rule": str(item.get("rule") or "")[:160],
-                    "read": bool(item.get("read")),
-                    "email_sent": bool(item.get("email_sent")),
-                    "email_error": str(item.get("email_error") or "")[:300],
-                    "undo": _normalize_notification_undo(item.get("undo")),
-                    "undone": bool(item.get("undone")),
-                    "undone_at": float(item.get("undone_at") or 0),
-                    "undo_result": str(item.get("undo_result") or "")[:500],
-                })
+        items = _parse_notifications(raw)
     except FileNotFoundError:
         pass
     except Exception as e:
@@ -7321,6 +7417,32 @@ def load_notifications():
     NOTIFICATIONS = items
     NOTIFICATIONS_LOADED = True
     return NOTIFICATIONS
+
+
+def _parse_notifications(raw):
+    items = []
+    if isinstance(raw, list):
+        for item in raw[-MAX_NOTIFICATIONS:]:
+            if not isinstance(item, dict):
+                continue
+            items.append({
+                "id": str(item.get("id") or ""),
+                "at": float(item.get("at") or 0),
+                "level": item["level"] if item.get("level") in ("error", "info") else "warning",
+                "category": str(item.get("category") or ""),
+                "title": str(item.get("title") or "")[:200],
+                "message": str(item.get("message") or "")[:2000],
+                "node": str(item.get("node") or "")[:120],
+                "rule": str(item.get("rule") or "")[:160],
+                "read": bool(item.get("read")),
+                "email_sent": bool(item.get("email_sent")),
+                "email_error": str(item.get("email_error") or "")[:300],
+                "undo": _normalize_notification_undo(item.get("undo")),
+                "undone": bool(item.get("undone")),
+                "undone_at": float(item.get("undone_at") or 0),
+                "undo_result": str(item.get("undo_result") or "")[:500],
+            })
+    return items
 
 
 def save_notifications():

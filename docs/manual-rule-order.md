@@ -93,3 +93,16 @@ PYTHON="$PWD/.venv/bin/python" node tests/test_manual_rule_order_browser.js
 `index.html` 的 `manualRuleOutboundModal`、`manualRuleCard`、`ruleModal` 和 `renderSettings` 管理组标识 `action_group`、显示名 `action_name`、策略 `action_mode`（sync / idle）和全局 `action_idle_minutes`。`main.py` 中 `_connect_custom_rule`、`_run_action`、`_commit_action` 负责请求、验证及写回。探测期间配置版本变化会放弃写回，同组并发故障只允许一次提交。空闲检查由 `idle_action_task` 和 `check_idle_actions` 执行。请求时间由 `record_rule_traffic` 更新，随 `runtime_state.py` 的统计快照保存、恢复。
 
 隔离验证使用临时数据目录、模拟代理和随机回环端口。`tests/test_node_groups.py` 覆盖 4+4 冲突、全组成功、并发、配置变动、写入回滚、空闲门槛和请求打断。`tests/test_manual_rule_order.py` 核对顺序与版本。`tests/test_manual_rule_order_browser.js` 在隔离 Chromium 中验证默认勾选、模式互斥、标签、时间保存和通知合并。未通过真实外部代理探测。
+
+### 全局设置中的配置迁移
+
+在来源端点击「导出全部配置」，在目标端点击「导入配置并覆盖」，选择下载的 JSON。导入前请先在目标端导出一份备份，核对节点数、手动与自动规则数、两种联动策略的规则数和默认出口。监听地址变化需要重启服务，迁移到不同机器时请检查地址是否可用。
+
+- 文件中的 `config.rules` 按原顺序保存。每条联动规则的 `action_group`、`action_name`、`action_mode` 决定成员关系、组名和标签，`idle` 显示「一致行动（最小改动）」，`sync` 显示「同步更换」。`config.action_idle_minutes` 保存空闲时间。`action_summary` 仅供核对，导入预览根据规则重新计算。原文件缺失联动字段时无法推断原分组。
+- 默认勾选历史数据，生成版本 2 文件。两端都需更新后端并刷新页面。一起覆盖规则统计、节点和规则流量、节点健康与测速历史、通知，以及当前浏览器的延迟与视频测速结果、节点勾选和流量图显示偏好。旧节点备份、采集目录、软件和系统代理设置、活动连接及临时进程不迁移。
+- 取消勾选历史数据可导出版本 1，仅覆盖配置。仍可导入旧版文件和原始配置 JSON。单文件上限为 16 MiB。
+- 默认保留目标端控制台、SMTP 和共享凭据。要一并迁移，需在导出时勾选凭据，并在导入确认框中勾选覆盖。来源端未启用控制台认证时，覆盖凭据会关闭目标端认证。即使不勾选，文件仍含节点连接密钥。文件以明文下载，不自动复制到剪贴板。仅通过可信渠道传输和导入。
+
+`index.html` 的 `exportGlobalConfig`、`handleConfigImportFile` 和 `importGlobalConfig` 使用原有两个按钮。版本 2 使用控制台认证下的 `GET/PUT /api/migration`。后端 `main.py::handle_web` 检查目标端配置版本，复用配置校验。`_restore_migration` 在临时目录校验统计并分文件替换，替换报错时回滚已替换文件。多文件操作不保证断电时整体回滚。检测或规则统计写盘中请稍后重试。
+
+隔离验证（2026-12-29）使用 `tests/test_manual_rule_order_browser.js` 下载文件，删除联动后覆盖导入并刷新，核对两种策略各两条、组名、17 分钟空闲时间、浏览器记录和旧版凭据选择。`tests/test_manual_rule_order.py` 验证同 ID 不同历史、损坏统计拒绝、末个文件替换失败回滚和重新读取磁盘。
