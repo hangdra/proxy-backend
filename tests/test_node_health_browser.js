@@ -115,7 +115,16 @@ let child,ws,profile;
     await until(()=>js("!!document.querySelector('#nodeList .tag.failover')"),'failover tag');
     assert.equal(await text('#nodeList .tag.failover'),'自动切换失败 ×2');
     assert.equal(await js("Array.from(document.querySelectorAll('#nodeList .card')).at(-1).dataset.i"), '1');
-    assert.match(await js("document.querySelector('#nodeList .tag.failover').title"),/第 1 次：.*分钟前.*\n第 2 次：.*分钟前/);
+    const point = await js(`(()=>{
+      const tag = document.querySelector('#nodeList .tag.failover');
+      tag.scrollIntoView({block:'center'});
+      const r = tag.getBoundingClientRect();
+      return {x:r.left+r.width/2,y:r.top+r.height/2};
+    })()`);
+    assert.equal(await text('#nodeList .failure-latest'), await js("fmtRuleTime(JSON.parse(document.querySelector('#nodeList .failure-info').dataset.failureTimes).at(-1))"));
+    await cdp('Input.dispatchMouseEvent',{type:'mouseMoved',...point});
+    assert.ok(await js("document.querySelector('#nodeList .failure-history').offsetHeight"));
+    assert.match(await text('#nodeList .failure-history'),/第 1 次：.*分钟前.*\n第 2 次：.*分钟前/);
     assert.equal(await text('#invalidNodePanel .tag.fail'),'健康检测失效');
     const runtime=await text('#managedRuntimeSummary');
     assert.match(runtime,/子进程暖保留上限 7/);assert.match(runtime,/驻留 7\/74/);assert.match(runtime,/活跃 3/);assert.match(runtime,/空闲 4/);assert.match(runtime,/检测任务 2/);

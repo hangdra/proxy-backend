@@ -22,6 +22,8 @@ Object.assign(c,{nodeRuleCounts:()=>new Map([['n1',10]]),nodePerf:()=>({speed:1,
   fmtRuleTime:String,fmtRelativeTime:()=> '2 分钟前'});
 vm.runInNewContext(order,c);
 assert.equal(vm.runInNewContext('orderedNodeEntries().at(-6).ob.name',c),'n1');
-assert.match(vm.runInNewContext('failureTag([1,2])',c),/第 1 次：2 分钟前.*\n第 2 次：2 分钟前.*自动切换失败 ×2/);
+assert.match(vm.runInNewContext('failureTag([1,2])',c),/自动切换失败 ×2<\/span><span class="failure-latest">2</);
+assert.doesNotMatch(vm.runInNewContext('failureTag([])',c),/failure-latest/);
+assert.match(vm.runInNewContext('failureTitle([1,2])',c),/第 1 次：2 分钟前.*\n第 2 次：2 分钟前/);
 assert.match(vm.runInNewContext('failureTag([1,2],true)',c),/降级失效 ×2/);
 assert.doesNotMatch(vm.runInNewContext('failureTag([1])',c),/×1/);

@@ -438,6 +438,14 @@ main{padding:clamp(22px, 1.8vw, 38px) clamp(16px, 1.6vw, 34px) 80px;max-width:va
 .auto-list .empty{padding:1.4em 1em;font-size:var(--fs-sm)}
 .auto-note{margin-top:.7em;color:var(--muted-2);font-size:var(--fs-xs);line-height:1.6}
 .tag.failover{background:#402f1d;color:#ffca80;cursor:help}
+.failure-info{position:relative;display:inline-flex;align-items:center;gap:.45em;cursor:help}
+.failure-latest{font-size:var(--fs-xs);color:var(--muted);white-space:nowrap}
+.failure-history{
+  display:none;position:absolute;z-index:10;top:100%;left:0;width:max-content;max-width:90vw;
+  white-space:pre-line;background:#232a35;color:var(--text);font-size:var(--fs-xs);font-weight:500;line-height:1.7;
+  padding:.55em .85em;border-radius:6px;box-shadow:0 4px 14px #0006;
+}
+.failure-info:is(:hover,:focus) .failure-history{display:block}
 .tag.fail{background:#3a2030;color:#ff8fa0}
 .tag.ok{background:#1d3a2c;color:var(--green)}
 @media(max-width:980px){.auto-grid{grid-template-columns:1fr}}
@@ -3362,6 +3370,7 @@ function renderNotifications() {
         ${n.node && !String(n.title).includes(n.node) ? `<span>节点 ${esc(n.node)}</span>` : ''}
         ${n.rule && !String(n.message).includes(n.rule) ? `<span>规则 ${esc(n.rule)}</span>` : ''}
         ${n.category ? `<span class="tag">${esc(NOTIF_CATEGORY_LABEL[n.category] || n.category)}</span>` : ''}
+        ${n.category === 'custom_drop' ? `<button class="btn sm ghost" data-copy-drop>复制详情</button>` : ''}
       </div>
       <div class="notif-item-msg">${esc(n.message || '')}</div>
       ${n.undo_result ? `<div class="notif-undo-result ${n.undone ? '' : 'error'}">${esc(n.undo_result)}</div>` : ''}
@@ -3430,6 +3439,13 @@ async function undoNotification(id, btn) {
 }
 
 $('#notifList').addEventListener('click', e => {
+  const copy = e.target.closest('button[data-copy-drop]');
+  if (copy) {
+    const item = copy.closest('.notif-item');
+    copyText(item.querySelector('.notif-item-title').textContent + '\n' +
+      item.querySelector('.notif-item-msg').textContent, copy);
+    return;
+  }
   const btn = e.target.closest('button[data-undo]');
   if (!btn || btn.disabled) return;
   undoNotification(btn.dataset.undo, btn);
@@ -3957,7 +3973,12 @@ function failureTitle(times) {
 
 function failureTag(times, invalid = false) {
   const count = times.length > 1 ? ' ×' + times.length : '';
-  return `<span class="tag ${invalid ? 'fail' : 'failover'}" data-failure-times="${esc(JSON.stringify(times))}" title="${esc(failureTitle(times))}">${invalid ? '降级失效' : '自动切换失败'}${count}</span>`;
+  const tag = `<span class="tag ${invalid ? 'fail' : 'failover'}">${invalid ? '降级失效' : '自动切换失败'}${count}</span>`;
+  if (!times.length) return tag;
+  return `<span class="failure-info" tabindex="0" title="" data-failure-times="${esc(JSON.stringify(times))}">
+    ${tag}${invalid ? '' : `<span class="failure-latest">${esc(fmtRuleTime(times.at(-1)))}</span>`}
+    <span class="failure-history" role="tooltip"></span>
+  </span>`;
 }
 
 let nodeHealth = null;
@@ -8912,10 +8933,17 @@ async function init() {
   setInterval(() => { if (notifOpen && document.visibilityState === 'visible') updateNotifAgo(); }, 30000);
 }
 
-document.addEventListener('mouseover', e => {
-  const raw = e.target.dataset?.failureTimes;
-  if (raw) e.target.title = failureTitle(JSON.parse(raw));
-});
+function showFailureHistory(e) {
+  const info = e.target.closest('.failure-info');
+  if (!info || info.contains(e.relatedTarget)) return;
+  const tip = info.querySelector('.failure-history');
+  tip.textContent = failureTitle(JSON.parse(info.dataset.failureTimes));
+  const rect = info.getBoundingClientRect();
+  tip.style.left = Math.min(0, document.documentElement.clientWidth - rect.left - tip.offsetWidth - 8) + 'px';
+  tip.style.top = rect.bottom + tip.offsetHeight > innerHeight ? -tip.offsetHeight + 'px' : '100%';
+}
+document.addEventListener('mouseover', showFailureHistory);
+document.addEventListener('focusin', showFailureHistory);
 $('#nodeHealthBtn').addEventListener('click', openNodeHealth);
 $('#addNodeBtn').addEventListener('click', () => nodeModal(-1));
 $('#exportNodesBtn').addEventListener('click', openExportModal);

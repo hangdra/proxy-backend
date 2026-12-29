@@ -3807,7 +3807,7 @@ async def _connect_candidate(ob, host, port):
         raise ConnectionError("候选连接期间进入冷却或失效")
     return streams
 
-async def _connect(ob, host, port, timeout=15):
+async def _connect(ob, host, port, timeout=15, *, defer_success=False):
     if node_invalid(ob):
         raise ConnectionError("disabled outbound")
     try:
@@ -3819,7 +3819,8 @@ async def _connect(ob, host, port, timeout=15):
     guard=_TUNNEL_STREAM_GUARD.get()
     if guard is not None and guard[0] is asyncio.current_task():
         guard[1].append(streams[1])
-    _observe_failover(ob, True)
+    if not defer_success:
+        _observe_failover(ob, True)
     return streams
 
 
@@ -4113,7 +4114,7 @@ async def idle_action_task():
             print(f"[action] 空闲检查失败: {exc}", flush=True)
 
 
-async def _connect_custom_rule(ob, rule, target, port):
+async def _connect_custom_rule(ob, rule, target, port, watch=None):
     """自定义分流节点的连接：按节点自己的 auto_switch 和流量上限处理。"""
     action = (rule or {}).get("action_mode")
     if action and not rule.get("auto"):
@@ -4133,6 +4134,10 @@ async def _connect_custom_rule(ob, rule, target, port):
         return None, None, None, "自定义节点不存在，连接已丢弃"
 
     auto_switch = bool(ob.get("auto_switch", True))
+    if (watch is not None and auto_switch and rule and not rule.get("auto")
+            and action != "sync" and port == 443 and not _is_ip(target)
+            and re.fullmatch(r"[a-zA-Z0-9._-]+", target)):
+        watch.extend((ob, rule, target))
     exceeded, status = quota_exceeded_for(ob)
     fail_reason = ""
     summary = "流量已达上限"
@@ -4154,7 +4159,10 @@ async def _connect_custom_rule(ob, rule, target, port):
         fail_reason = "流量已达上限"
     else:
         try:
-            r, w = await _connect(ob, target, port)
+            if watch:
+                r, w = await _connect(ob, target, port, defer_success=True)
+            else:
+                r, w = await _connect(ob, target, port)
             return r, w, ob, None
         except Exception as e:
             if not await direct_internet_ok(
@@ -4192,10 +4200,23 @@ async def _connect_custom_rule(ob, rule, target, port):
     else:
         candidates = _fallback_proxy_candidates(name)
     attempt_errors = []
+    if watch:
+        # Ordinary connection failures also need proof before persisting a fallback.
+        candidates = candidates[:FAILOVER_MAX_CANDIDATES]
     for cand in candidates:
         cand_name = cand.get("name")
         try:
+            if watch:
+                if _failover_blocked(cand) or quota_exceeded_for(cand)[0]:
+                    continue
+                ok, result = await _quick_probe_outbound(cand, _failover_probe_target(target, port))
+                if not ok:
+                    if result.get("confirmed_failure") and not _failover_blocked(cand):
+                        _observe_failover(cand, False)
+                    raise ConnectionError(result.get("error", "HTTPS 复测失败"))
             r, w = await _connect_candidate(cand, target, port)
+            if watch:
+                watch[0] = cand
             if action == "sync":
                 return r, w, cand, None
             saved = _save_manual_failover(rule, ob, cand)
@@ -4216,6 +4237,7 @@ async def _connect_custom_rule(ob, rule, target, port):
             print(f"[custom] 备用节点 {cand_name} 连接失败: {e}", flush=True)
 
     group_no = node_group(ob)
+    destination = f"[{target}]:{port}" if ":" in target and not target.startswith("[") else f"{target}:{port}"
     if candidates:
         title = f"自定义节点不可用且同分组备用节点均失败：{name}"
         detail = (f"同分组（{group_caption(group_no)}）备用节点尝试失败："
@@ -4226,7 +4248,7 @@ async def _connect_custom_rule(ob, rule, target, port):
     add_notification(
         "warning", "custom_drop",
         title,
-        f"原因：{fail_reason}；{detail}；规则 {rule_text or '—'} 的连接已丢弃。",
+        f"访问目标：{destination}\n原因：{fail_reason}\n{detail}；规则 {rule_text or '—'} 的连接已丢弃。",
         node=name, rule=rule_text,
         dedupe_key=f"custom-drop:{name}",
         cooldown=300,
@@ -4267,7 +4289,7 @@ async def _connect_default_quota(ob, target, port, context="默认代理"):
     return None, None, ob, "默认代理流量已达上限，等待自动切换"
 
 
-async def _open_tunnel_impl(host, port):
+async def _open_tunnel_impl(host, port, response_watch=None):
     """按分流规则建立隧道，返回 (reader, writer, outbound, error)。
 
     - 未命中规则时一律先直连；443 端口必须再通过一次真实 TLS 握手才算
@@ -4300,7 +4322,7 @@ async def _open_tunnel_impl(host, port):
         # 明确指定了某个代理节点：按节点自己的上限 / 自动切换设置处理，
         # 不走全局「默认出口故障切换」。
         if not follow_default and not is_direct:
-            return await _connect_custom_rule(ob, rule, target, port)
+            return await _connect_custom_rule(ob, rule, target, port, response_watch)
         auto_direct = is_auto_direct_rule(rule) and not _auto_rule_manual_locked(rule)
         if (auto_direct and is_direct and rule.get("confirm_at")
                 and default_proxy_outbound()):
@@ -4405,14 +4427,14 @@ async def _open_tunnel_impl(host, port):
         return None, None, ob, f"{type(e).__name__}: {e}"
 
 
-async def open_tunnel(host, port, *, traffic_capture=None):
+async def open_tunnel(host, port, *, traffic_capture=None, response_watch=None):
     """兼容原有返回值的消费者入口；成功后把本次流量记到命中的规则上。"""
     _CURRENT_TUNNEL_RULE.set(None)
     _FORCED_MATCHED_RULE.set(None)
     opened=[]; kept=None
     guard_token=_TUNNEL_STREAM_GUARD.set((asyncio.current_task(),opened))
     try:
-        r, w, ob, err = await _open_tunnel_impl(host, port)
+        r, w, ob, err = await _open_tunnel_impl(host, port, response_watch)
         if err is None:
             if FORCED.get() and ob and not is_direct_node(ob):
                 if len(FORCED_SUCCESSES) >= 4096:
@@ -4442,6 +4464,128 @@ async def open_tunnel(host, port, *, traffic_capture=None):
         _TUNNEL_STREAM_GUARD.reset(guard_token)
         _CURRENT_TUNNEL_RULE.set(None)
         _FORCED_MATCHED_RULE.set(None)
+
+
+FIRST_RESPONSE_TIMEOUT = 10
+_ZERO_RX = {}
+_ZERO_RX_TASKS = {}
+
+
+def _record_zero_rx(ob, rule, host):
+    key = (rule.get("id"), ob["name"])
+    if _MANAGED_TEST_ENDING or key in _ZERO_RX_TASKS or rule.get("outbound") != ob["name"]:
+        return
+    if len(_ZERO_RX) >= 4096 and key not in _ZERO_RX:
+        _ZERO_RX.pop(next(iter(_ZERO_RX)))
+    samples = _ZERO_RX.setdefault(key, deque(maxlen=3))
+    now = time.monotonic()
+    samples.append(now)
+    if len(samples) == 3 and now - samples[0] <= 60:
+        _ZERO_RX_TASKS[key] = asyncio.create_task(
+            _check_zero_rx(key, samples, ob, rule, host))
+
+
+async def _check_zero_rx(key, samples, ob, rule, host):
+    def current():
+        selected, meta = select_outbound(host)
+        return (_ZERO_RX.get(key) is samples and rule.get("outbound") == ob["name"]
+                and rule.get("enabled", True) and not rule.get("auto")
+                and rule.get("action_mode") != "sync" and ob.get("auto_switch", True)
+                and selected is ob and meta.get("rule") is rule)
+
+    try:
+        if not current() or not await direct_internet_ok(max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE):
+            return
+        target = _failover_probe_target(host, 443)
+        # Test the live managed client. A separate healthy process could mask a stalled one.
+        result = await _test_one_target(ob, target, managed=False)
+        if not current():
+            return
+        if result.get("ok"):
+            _observe_failover(ob, True)
+            return
+        if not result.get("confirmed_failure"):
+            return
+        candidates = rank_failover_candidates(exclude=ob["name"], group=node_group(ob))
+        for cand in candidates[:FAILOVER_MAX_CANDIDATES]:
+            if not current():
+                return
+            if (_failover_blocked(cand) or quota_exceeded_for(cand)[0]
+                    or find_outbound(cand["name"]) is not cand):
+                continue
+            ok, _ = await _quick_probe_outbound(cand, target)
+            if not current():
+                return
+            if (not ok or _failover_blocked(cand) or quota_exceeded_for(cand)[0]
+                    or find_outbound(cand["name"]) is not cand or node_group(cand) != node_group(ob)):
+                continue
+            # A working control distinguishes a broken route from a site outage.
+            # Concurrent rules sharing the same node count only once during cooldown.
+            if not _failover_blocked(ob):
+                _observe_failover(ob, False)
+            _observe_failover(cand, True)
+            saved = _save_manual_failover(rule, ob, cand)
+            add_notification("info" if saved else "warning", "custom_switch",
+                             f"自动切换 · {ob['name']} → {cand['name']}" if saved else "自动切换未保存",
+                             f"{host}:443 连续零下行，原出口复测失败，备用出口 HTTPS 响应正常。"
+                             + ("已保存新出口。" if saved else "未保存新出口。"),
+                             node=cand["name"], rule=_rule_label(rule))
+            return
+        add_notification("warning", "custom_drop", f"连续零下行 · {ob['name']}",
+                         f"{host}:443 复测失败，同组无可验证的备用出口，保留原规则。",
+                         node=ob["name"], rule=_rule_label(rule),
+                         dedupe_key=f"zero-rx:{key}", cooldown=300)
+    except Exception as exc:
+        print(f"[custom] 零下行复测异常: {exc}", flush=True)
+    finally:
+        if _ZERO_RX.get(key) is samples:
+            _ZERO_RX.pop(key)
+        _ZERO_RX_TASKS.pop(key, None)
+
+
+async def _forward_tunnel(reader, writer, up_r, up_w, ob, rule_bytes, watch):
+    name = ob["name"]
+    kind = "direct" if is_direct_node(ob) else "proxy"
+    timer = None
+    received = False
+    client_done = False
+
+    def missing():
+        if timer and not timer.cancelled():
+            timer.cancel()
+            if not received and not client_done:
+                _record_zero_rx(*watch)
+
+    def upload(n):
+        nonlocal timer
+        if watch and not received and timer is None:
+            timer = asyncio.get_running_loop().call_later(FIRST_RESPONSE_TIMEOUT, missing)
+        add_traffic(name, "tx", n, kind, rule_bytes=rule_bytes)
+
+    def download(n):
+        nonlocal received
+        if watch and not received:
+            received = True
+            if timer:
+                timer.cancel()
+            _ZERO_RX.pop((watch[1].get("id"), name), None)
+            _observe_failover(ob, True)
+        add_traffic(name, "rx", n, kind, rule_bytes=rule_bytes)
+
+    async def forward(uploading):
+        nonlocal client_done
+        if uploading:
+            await pipe(reader, up_w, upload)
+            client_done = True
+        else:
+            await pipe(up_r, writer, download)
+            missing()
+
+    try:
+        await asyncio.gather(forward(True), forward(False))
+    finally:
+        if timer:
+            timer.cancel()
 
 
 async def pipe(src, dst, on_bytes=None):
@@ -4512,7 +4656,8 @@ async def handle_socks5(reader, writer, first):
     up_w=None
     try:
         capture = []
-        up_r, up_w, ob, err = await open_tunnel(host, port, traffic_capture=capture)
+        watch = []
+        up_r, up_w, ob, err = await open_tunnel(host, port, traffic_capture=capture, response_watch=watch)
         rule_bytes = capture[0] if capture else None
         if err:
             print(f"[socks5] {host}:{port} 失败: {err}", flush=True)
@@ -4523,11 +4668,7 @@ async def handle_socks5(reader, writer, first):
         writer.write(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
         await writer.drain()
         print(f"[socks5] {host}:{port} -> {ob['name']}", flush=True)
-        node_name = ob["name"]
-        node_kind = "direct" if (ob.get("type") or "direct") == "direct" else "proxy"
-        await asyncio.gather(
-            pipe(reader, up_w, lambda n: add_traffic(node_name, "tx", n, node_kind, rule_bytes=rule_bytes)),
-            pipe(up_r, writer, lambda n: add_traffic(node_name, "rx", n, node_kind, rule_bytes=rule_bytes)))
+        await _forward_tunnel(reader, writer, up_r, up_w, ob, rule_bytes, watch)
     finally:
         STATS["active"] -= 1
         if up_w is not None:
@@ -4612,7 +4753,8 @@ async def handle_http(reader, writer, first):
     up_w=None
     try:
         capture = []
-        up_r, up_w, ob, err = await open_tunnel(host, port, traffic_capture=capture)
+        watch = [] if is_connect else None
+        up_r, up_w, ob, err = await open_tunnel(host, port, traffic_capture=capture, response_watch=watch)
         rule_bytes = capture[0] if capture else None
         if err:
             print(f"[http] {host}:{port} 失败: {err}", flush=True)
@@ -4624,11 +4766,7 @@ async def handle_http(reader, writer, first):
             writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await writer.drain()
             print(f"[http] CONNECT {host}:{port} -> {ob['name']}", flush=True)
-            node_name = ob["name"]
-            node_kind = "direct" if (ob.get("type") or "direct") == "direct" else "proxy"
-            await asyncio.gather(
-                pipe(reader, up_w, lambda n: add_traffic(node_name, "tx", n, node_kind, rule_bytes=rule_bytes)),
-                pipe(up_r, writer, lambda n: add_traffic(node_name, "rx", n, node_kind, rule_bytes=rule_bytes)))
+            await _forward_tunnel(reader, writer, up_r, up_w, ob, rule_bytes, watch)
             return
 
         # 普通 HTTP：经隧道后用 origin-form 转发
@@ -8198,7 +8336,10 @@ async def main(prebound_sockets=None):
         rule_bytes_stop.set()
         selfcheck_task.cancel()
         action_task.cancel()
-        await asyncio.gather(action_task, return_exceptions=True)
+        checks = list(_ZERO_RX_TASKS.values())
+        for check in checks:
+            check.cancel()
+        await asyncio.gather(action_task, *checks, return_exceptions=True)
         review_task.cancel()
         success_flusher.cancel()
         for task in list(_probe_tasks.values()) + list(_direct_checks.values()):

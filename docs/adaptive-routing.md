@@ -4,6 +4,30 @@
 
 **一次请求走了代理，不代表保存的规则已经转为代理。** 直连失败后，后端可以先为本次请求尝试代理。已有直连规则是否改写，取决于后续的直连与默认代理对照复测。
 
+## 自动切换已实现功能与排查顺序
+
+以下按 2026-12-29 核对的代码整理。先用 `main.py::select_outbound` 确认实际命中的规则，再查下表。单看最近一条切换通知无法判断某条规则有没有收到请求、尝试复测或恢复。
+
+| 已实现功能 | 触发条件和结果 | 代码与回归入口 |
+| --- | --- | --- |
+| 默认代理故障切换 | `PROXY` 跟随 `final_outbound`，由全局 `auto_failover` 控制。旧默认复测恢复则保留，否则按同组候选验证结果更换全局默认。成功与失败后的重试间隔分别为 8 秒和 60 秒。 | `_failover_default_proxy`、`_switch_default_proxy` · `test_failover_toggle.py`、`test_auto_learn.py` |
+| 手动规则固定出口 | 由节点 `auto_switch` 控制。建连失败先检查直连网络，流量超限另走配额分支。独立规则只保存自身出口。保存前校验规则与节点身份，避免覆盖并发编辑。 | `_connect_custom_rule`、`_save_manual_failover` · `test_node_groups.py` |
+| 组内候选与备用验证 | 按历史速度排序，过滤原节点、跨组、直连、失效、冷却和超限节点。受首包监测的规则在保存备用出口前，还要从同一域名收到 HTTPS 响应。 | `rank_failover_candidates`、`_quick_probe_outbound` · `test_node_groups.py`、`test_first_response.py` |
+| [首包与零下行](#自定义-https-隧道连续零下行) | HTTP CONNECT / SOCKS5、手动指定代理、域名 443、自动切换开启且非同步联动。上传后 10 秒无下行或上游提前关闭，60 秒内连续 3 次合并复测。原出口确认失败且备用可用才记故障并尝试切换。 | `_forward_tunnel`、`_record_zero_rx`、`_check_zero_rx` · `test_first_response.py` |
+| [失败标记、冷却、降级与恢复](#出站节点如何读失败占比) | 共用节点健康记录。成功可清除连续失败次数，冷却独立到期。冷却限制候选资格，已有绑定仍能连接。达标后降级，当前默认等接管后再处理。 | `_observe_failover`、`_failover_blocked`、`_demote_if_due`、`_prune_failover_observations` · `test_observed_failover.py`、`test_node_health.py` |
+| [手动规则联动](manual-rule-order.md#更改出口与联动组) | 同步模式验证全组目标再统一更换。最小改动模式允许单条先切换，空闲后再尝试统一。 | `_run_action`、`idle_action_task` · `test_manual_rule_order.py` |
+| [通知合并与丢弃详情](#通知合并与联动提醒) | 相同事件可去重或合并展示。结合规则、访问目标、是否保存和失败原因判断结果。 | `add_notification`、`index.html::notificationRows`、`renderNotifications` · `test_node_health.py` |
+
+### 遇到“打不开却没切换”时
+
+1. **按目标查规则。** 例如 `x.com` 与 `abs.twimg.com` 可以绑定不同出口。后者的切换时间不能当成前者的最后尝试时间。先核对实际规则、出口、联动模式和对应开关。
+2. **区分建连和收到数据。** 日志中的 `CONNECT … -> 节点` 只说明隧道已建立。结合[规则流量](rule-traffic.md)和节点流量查看同一时间段的上传、下载增量。单个节点累计值可能包含其他规则，不能单独证明连续三次零下行。
+3. **分清三个计数。** 零下行样本按规则和出口在内存统计，重启清空。节点连续失败次数和冷却起点持久化到 `node_health.json`。默认代理的任务重试间隔另算。三次零下行只触发一轮复测，不等于三次节点失败。
+4. **核实参数来源。** `failover_cooldown_minutes` 代码默认 10 分钟，`failover_failure_limit` 默认 3 次。本机 2026-12-29 排查时分别配置为 1440 分钟和 3 次。当前值以现场配置为准。
+5. **解释未保存的分支。** 检查是否已有下行、客户端先关闭、直连网络不可用、原出口复测恢复、同组无可验证候选、规则被编辑或保存失败。首包检测只处理零下行，已有响应但页面报错时，应另查响应和资源域名。切换只影响后续连接。
+
+**交付记录（2026-12-29）** 本次首包修复通过 110 项隔离测试，获授权后通过 `./restart.sh` 加载，`./status.sh` 确认原生服务就绪。未主动进行外网测试，未确认 x.com 页面恢复。后续排查应重新核对运行版本和当次请求。
+
 ## 1. 从请求到规则
 
 ```mermaid
@@ -169,7 +193,7 @@ flowchart TD
 2. 全局设置的 `failover_cooldown_minutes` 默认 10 分钟，`failover_failure_limit` 默认 3 次，均为正整数。每次失败重新计时。`_failover_blocked` 用于候选排序、优先借用默认出口、备用连接、联动组和默认出口切换。冷却期间已有规则仍可连接，成功连接或检测成功会清零连续次数，冷却仍持续到期。到期只恢复候选资格，不清零。
 3. `_demote_if_due` 在达标后标记「降级失效」，移入失效区并退出组统计。当前默认出口等其他节点接管后再降级，撤回切换不能直接选回失效节点。保存较低阈值时会重新检查已有记录。手动恢复清除次数及冷却，保留健康待核实记录。
 4. `data/node_health.json` 按名称和连接指纹保存连续时间、分组、最后失败时间及失效来源。`_prune_failover_observations` 在启动与更新配置时重建索引，排除已移除或连接身份不同的节点，清除未失效节点跨组的连续记录。旧版仅存内存的次数不会补造。
-5. `GET /api/status` 返回 `failover_failed_nodes`、`failover_failure_times` 和带来源的失效列表。`index.html` 的 `orderedNodeEntries` 将失败节点排在正常节点后，`failureTag` 首次显示「自动切换失败」，重复显示「自动切换失败 ×2」等，悬停逐次显示相对时间与日期。`invalidNodePanel` 区分「降级失效」和「健康检测失效」。
+5. `GET /api/status` 返回 `failover_failed_nodes`、`failover_failure_times` 和带来源的失效列表。`index.html` 的 `orderedNodeEntries` 将失败节点排在正常节点后，`failureTag` 首次显示「自动切换失败」，重复显示「自动切换失败 ×2」等，标签后常显最近一次失败的本地日期和时间（精确到分钟）。没有时间记录时只显示标签。鼠标移入标签或时间、或键盘聚焦时，`showFailureHistory` 立即显示逐次相对时间和日期。已通过 `tests/test_observed_failover_ui.js` 和 `tests/test_node_health_browser.js` 验证最近时间与悬停显示。`invalidNodePanel` 区分「降级失效」和「健康检测失效」。
 6. 隔离验证通过。Python 的 test_observed_failover、test_node_health、test_node_groups、test_manual_rule_order、test_failover_toggle 共 35 项，覆盖冷却边界、重载、恢复、默认出口接管及撤回。Node 的 test_observed_failover_ui.js、test_node_health_ui.js 与 test_node_health_browser.js 通过，Chrome 使用随机回环模拟接口核验排序、标签、提示内容及健康检测弹窗。
 
 ### 节点健康检测
@@ -238,3 +262,20 @@ flowchart TD
 `main.py` 的 `_failover_default_proxy`、`_connect_default_quota`、`_connect_custom_rule` 和 `_run_action` 产生结果。`add_notification`、`load_notifications` 保留 error 级别，邮件以警告发送。同一联动组的同步冲突在 5 分钟内只提醒一次。`index.html` 的 `notificationRows` 与 `renderNotifications` 将 120 秒内标题、消息、级别和目标节点相同的自定义切换合并显示次数与规则。原始记录和已读状态保留，带撤回操作的记录单独展示。
 
 本次离线回归通过 94 项 Python 测试（自动学习 58、节点分组 19、故障开关 7、热路径 5、运行状态 3、手动排序 2）及隔离 Chromium 界面回归。联动流程和探测范围见[手动规则联动组](manual-rule-order.md#更改出口与联动组)。
+
+### 自定义节点连接丢弃通知
+
+`main.py::_connect_custom_rule` 在同组备用节点全部失败或没有候选时，先列出本次访问的主机和端口（IPv6 加方括号），再分行显示主节点原因和同组情况。沿用按节点 300 秒去重，目标对应触发通知的那次连接。隧道连接不提供网页路径。
+
+`index.html::renderNotifications` 为 custom_drop 通知提供“复制详情”，由 notifList 点击事件调用 copyText 复制标题和正文。旧记录只能复制原有内容。
+
+隔离验证通过 tests/test_node_health.py 全部 5 项，覆盖域名、IPv6 和主备错误。Node 语法检查及模拟点击复制内容校验通过。
+
+### 自定义 HTTPS 隧道连续零下行
+
+- `main.py:4117 _connect_custom_rule` 对 HTTP CONNECT 和 SOCKS5 入站中明确指定代理、开启节点自动切换的手动规则，监测域名目标的 443 端口。同步联动组、默认出口、IP 目标和普通 HTTP 沿用原流程。建连失败或配额触发切换时，受监测规则会先对同组候选验证目标 HTTPS 响应，再连接并尝试保存，最多检查 8 个候选。
+- `_connect` 推迟原出口的成功记账。`_forward_tunnel` 从首次成功转发上传数据开始计时，10 秒无下行或上游提前关闭记一次。空闲连接、计时到期前客户端先关闭不计。首个下行数据块清除连续样本，按原流程记成功，已有冷却继续到期。隧道内不解析用户的加密内容。
+- `main.py:4474 _record_zero_rx` 按规则 ID 和出口名收集最近 3 次样本。60 秒内连续 3 次触发一个后台任务，同一规则和出口的并发请求合并。样本仅驻留内存，服务重启后重新累计。
+- `_check_zero_rx` 先检查直连网络，再通过当前客户端向触发域名发起独立的 HTTPS HEAD / 探测。原出口确认失败后，按已有排名最多检查 8 个同组候选。探测复用现有状态行判定，能收到 HTTP 状态即可，不保证页面内容可用。复测时规则变化或收到真实下行会阻止旧任务写回。原出口恢复、直连不可用、探测环境异常或无可验证的候选时保留规则。无可验证候选时发出提醒。
+- 有可用候选时，原出口通过 `_observe_failover` 沿用已有失败标记、冷却和降级设置。已有冷却期间，同一节点的零下行不重复计失败。`_save_manual_failover` 只更改后续请求的出口，不重放已发送的数据。
+- 隔离验证通过 110 项，包括 `tests/test_first_response.py` 的 11 项，以及 test_observed_failover、test_node_groups、test_node_health、test_failover_toggle、test_manual_rule_order、test_hot_paths、test_auto_learn。自动学习用例独立初始化配置路径和冷却记录。使用内存流、临时目录和随机回环端口，未发起外网测试。

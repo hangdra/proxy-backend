@@ -11,6 +11,20 @@ os.environ.setdefault("DATA_DIR",tempfile.mkdtemp(prefix="health-test-"))
 import main
 
 class TestHealth(unittest.IsolatedAsyncioTestCase):
+    async def test_drop_destination(self):
+        with patch.object(main, "quota_exceeded_for", return_value=(False, {})), \
+             patch.object(main, "_connect", side_effect=TimeoutError("timeout")), \
+             patch.object(main, "direct_internet_ok", return_value=True), \
+             patch.object(main, "_observe_failover"), \
+             patch.object(main, "rank_failover_candidates", return_value=[{"name": "backup"}]), \
+             patch.object(main, "_connect_candidate", side_effect=OSError("offline")), \
+             patch.object(main, "add_notification") as notify:
+            for host, address in [("example.test", "example.test"), ("::1", "[::1]")]:
+                await main._connect_custom_rule({"name": "primary"}, {"value": "test"}, host, 443)
+                message = notify.call_args.args[3]
+                self.assertTrue(message.startswith(f"访问目标：{address}:443\n原因：TimeoutError: timeout\n"))
+                self.assertIn("backup（OSError: offline）", message)
+
     async def test_lifecycle(self):
         nodes=[dict(name=str(i),type="http",server="localhost",port=i+1,group=1) for i in range(5)]
         with tempfile.TemporaryDirectory() as tmp, patch.object(main,"DATA_DIR",tmp), patch.object(main,"C",dict(outbounds=nodes,final_outbound="0",test_target="https://example.com/",rules=[])), patch.object(main,"_HEALTH",{}):

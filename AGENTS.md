@@ -1,5 +1,20 @@
 # Proxy Console 项目开发规章
 
+## 接手任务先核对已有功能
+
+- 提出优化或修改代码前，先读下表对应文档，核对当前代码分支、配置开关和测试。已实现的能力不要再列为新增建议。用户反馈“没有生效”时，先查实际命中路径、触发条件和跳过原因。只有能指出现有实现未覆盖的具体场景或回归证据时，才提出针对性改动。
+- 自动切换先读 [自动切换已实现功能与排查顺序](docs/adaptive-routing.md#自动切换已实现功能与排查顺序)。失败标记、节点冷却、连续失败降级、同组筛选、HTTPS 首包检测和备用出口验证均已有实现，适用范围各不相同。修改这些行为时同步维护该表和对应测试。
+- 文档与实现有出入时，以当前代码和可复现结果为准，说明差异并更新文档。区分代码默认值、现场配置与已部署版本，历史验证记录不能证明当前网站可用。
+
+| 任务 | 现行文档 |
+| --- | --- |
+| 自动学习、直连复测、出口切换、健康检测与通知 | [分流与出口转换](docs/adaptive-routing.md) |
+| 手动规则排序、同步更换与空闲统一出口 | [手动规则与联动组](docs/manual-rule-order.md) |
+| 规则上下行统计与数据归属 | [规则流量](docs/rule-traffic.md) |
+| Hysteria / sing-box 客户端按需启动与回收 | [客户端生命周期](docs/managed-client-lifecycle.md) |
+| 节点导入导出、节点采集 | [节点传输](docs/node-transfer.md)、[节点采集](docs/free-node-hunting.md) |
+| Mac 原生服务、切换与回退 | [原生服务](docs/native-macos.md) |
+
 ## 生产服务启停（Mac 原生）
 
 - 本机正式服务由当前用户的 LaunchAgent 管理。正式服务只使用 `./start.sh`、`./stop.sh`、`./status.sh`、`./restart.sh`，不能绕过脚本直接运行 `python main.py`、`python -m main` 或 `python native_macos.py _serve`。

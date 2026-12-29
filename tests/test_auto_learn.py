@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _TMP = tempfile.TemporaryDirectory(prefix="proxy-console-test-")
@@ -83,7 +84,12 @@ def http_sig(status=200, location="", content_type="text/html", body_len=1000):
 
 class AutoLearnTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        with open(os.path.join(_TMP.name, "config.json"), "w", encoding="utf-8") as f:
+        # Each case owns its routing config and cooldown history, even after other suites import main.
+        state = patch.multiple(main, DATA_DIR=_TMP.name, CONFIG_PATH=os.path.join(_TMP.name, "config.json"),
+                               _HEALTH={}, _HEALTH_ID_CACHE={}, _FAILED_OUTBOUNDS={})
+        state.start()
+        self.addCleanup(state.stop)
+        with open(main.CONFIG_PATH, "w", encoding="utf-8") as f:
             json.dump(BASE_CONFIG, f)
         main.C = main.load_config()
         main._direct_tls_ok = ORIGINAL_DIRECT_TLS_OK
