@@ -11,6 +11,7 @@ assert.match(s, /join\(''\) \+ invalidPanel/);
 const els = new Map();
 const element = id => {
   if (!els.has(id)) els.set(id, {innerHTML:'',dataset:{},isConnected:true,
+    closest(){return this},getBoundingClientRect(){return {top:0}},offsetHeight:0,clientTop:0,
     classList:{add(){}},setAttribute(){},querySelectorAll(){ return []; },hasAttribute(){ return false; }, focus(){},
     addEventListener(k,f) { this[k] = f; }});
   return els.get(id);
@@ -46,10 +47,10 @@ const server = http.createServer(async (req,res) => {
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   try {
     const base='http://127.0.0.1:'+server.address().port;
-    const c=vm.createContext({cfg:{outbounds:[]},dirty:false,saving:false,$:element,$$:()=>[],
+    const c=vm.createContext({nodeFilter:{groups:new Set()},cfg:{outbounds:[]},pickedNames:()=>[],dirty:false,saving:false,$:element,$$:()=>[],
       document:{activeElement:null},queueMicrotask:()=>{},setTimeout:()=>1,clearTimeout:()=>{},
       openModalShell(title,body,foot,wide,close) {
-        assert.equal(title,'健康检测'); assert.match(body,/失败后没有成功记录/);
+        assert.equal(title,'健康检测'); assert.match(body,/失败后没有成功记录|所选分组/);
         const mask=element('mask'); mask.onClose=close; return {mask};
       },
       renderNodes:()=>{},fmtRuleTime:n=>String(n),
@@ -103,5 +104,35 @@ const server = http.createServer(async (req,res) => {
     await evalJs("changeNodeHealth('restore',['failed'])");
     assert.equal(evalJs('invalidNodePanel(nodeHealth.invalid)'),'');
     assert.match(toast.at(-1)[0],/已恢复节点/);
+    mask.onClose();
+    c.nodeFilter.groups=new Set(['1','2']);
+    c.pickedNames=()=>['one-ok','another'];
+    c.visibleTestableOutbounds=()=>c.pickedNames().map(name=>({name}));
+    data={candidates,available:[{name:'another',id:'second',source:'group'}],invalid:[],task:{}};
+    evalJs('openNodeHealth()');
+    await evalJs('refreshNodeHealth()');
+    assert.equal(evalJs('[...nodeHealthModal.picked].join()'),'one-ok,second');
+    assert.doesNotMatch(list.innerHTML,/&lt;failed&gt;/);
+    assert.match(list.innerHTML,/分组选择/);
+    const boxes=['x','y'].map(invalidId=>({dataset:{invalidId},checked:false}));
+    const all=element('[data-invalid-all]');
+    all.matches=()=>true;
+    c.$$=sel=>sel.endsWith(':checked') ? boxes.filter(b=>b.checked) : boxes;
+    const events={};
+    c.$=sel=>sel==='#nodeList'?{addEventListener:(key,fn)=>events[key]=fn}:element(sel);
+    let deleted;
+    c.batchDeleteNodes=names=>deleted=Array.from(names);
+    evalJs("nodeHealth.invalid=[{name:'X',id:'x'},{name:'Y',id:'y'}]");
+    const start=s.lastIndexOf("$('#nodeList').addEventListener('click'",s.indexOf('const restore = e.target.closest(\'[data-health-restore]'));
+    evalJs(s.slice(start,s.indexOf('/* 延迟结果右侧',start)));
+    all.checked=true;
+    events.change({target:all});
+    assert.match(evalJs('invalidNodePanel(nodeHealth.invalid)'),/删除所选失效节点（2）/);
+    const click=()=>events.click({target:{closest:sel=>sel==='[data-invalid-delete]'}});
+    click();
+    assert.deepEqual(deleted,['X','Y']);
+    boxes[0].checked=false;
+    click();
+    assert.deepEqual(deleted,['Y']);
   } finally { server.close(); }
 })().catch(e=>{ console.error(e);process.exitCode=1; });

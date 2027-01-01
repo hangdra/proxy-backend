@@ -3277,6 +3277,7 @@ async def establish(ob, host, port):
 _FAILED_OUTBOUNDS = {}
 _HEALTH = None
 _HEALTH_TASK = None
+_HEALTH_SUCCEEDED = set()
 _HEALTH_ID_CACHE = {}
 _HEALTH_PROGRESS = dict(running=False,total=0,done=0,results=[],cancelled=False)
 def _health_id(ob):
@@ -3446,6 +3447,8 @@ def _health_observe(ob,ok):
     if current is None or (current is not ob and _health_id(current)!=_health_id(ob)):
         return
     ident = _health_live_id(ob)
+    if ok and _HEALTH_PROGRESS["running"]:
+        _HEALTH_SUCCEEDED.add(ident)
     rec = _health_store().get(ident)
     if ok and not (rec and rec.get("failed_at")):
         return
@@ -3466,7 +3469,7 @@ def _health_observe(ob,ok):
         print(f"[health] write failed: {e}",flush=True)
 def _health_list(now=None, *, invalid_only=False):
     now=time.time() if now is None else now
-    candidates,invalid=[],[]
+    candidates,invalid,available=[],[],[]
     for ob in C.get("outbounds",[]):
         if is_direct_node(ob):
             continue
@@ -3482,7 +3485,9 @@ def _health_list(now=None, *, invalid_only=False):
                                 failures=rec.get("failover_times", [])))
         elif item["failed_at"] and item["failed_at"]>=now-7*86400:
             candidates.append(item)
-    return dict(candidates=sorted(candidates,key=lambda x:-x["failed_at"]),invalid=invalid,task=_HEALTH_PROGRESS)
+        elif not invalid_only:
+            available.append(dict(name=ob["name"],id=ident,source="group"))
+    return dict(candidates=sorted(candidates,key=lambda x:-x["failed_at"]),available=available,invalid=invalid,task=_HEALTH_PROGRESS)
 def _health_error_results(lines, kind, message):
     return dict(error_kind=kind, error=message, results=[
         dict(target=line, ok=False, confirmed_failure=False, attempted=False) for line in lines])
@@ -3636,13 +3641,16 @@ async def _health_run(ids):
                             if not await direct_internet_ok(max_age=CONNECTIVITY_FAILURE_CHECK_MAX_AGE):
                                 row.update(error_kind="local_network",error="本机联网对照也失败，未判定节点失效")
                             elif (name!=C.get("final_outbound") and find_outbound(name) is ob and
-                                  _health_id(ob)==ident and _health_store().get(ident,{}).get("failed_at")):
-                                old=dict(_health_store()[ident])
-                                _health_store()[ident]["disabled_at"]=time.time()
+                                  _health_id(ob)==ident and ident not in _HEALTH_SUCCEEDED and not node_invalid(ob)):
+                                old=_health_store().get(ident)
+                                _health_store()[ident]=dict(old or {},disabled_at=time.time())
                                 try:
                                     _health_save()
                                 except OSError:
-                                    _health_store()[ident]=old
+                                    if old is None:
+                                        _health_store().pop(ident,None)
+                                    else:
+                                        _health_store()[ident]=old
                                     raise
                                 row["status"]="invalid"
                                 bump_config_rev()
@@ -3655,6 +3663,7 @@ async def _health_run(ids):
     except asyncio.CancelledError:
         _HEALTH_PROGRESS["cancelled"]=True
     finally:
+        _HEALTH_SUCCEEDED.clear()
         _HEALTH_PROGRESS["running"]=False
 
 async def _health_request(req):
@@ -3688,7 +3697,8 @@ async def _health_request(req):
         _prune_failover_observations()
         bump_config_rev()
     elif action=="test":
-        candidates={x["id"] for x in _health_list()["candidates"]}
+        current=_health_list()
+        candidates={x["id"] for x in current["candidates"]+current["available"]}
         if not ids or not set(ids)<=candidates:
             return {"error":"stale health selection"},409
         _HEALTH_PROGRESS.update(running=True,total=len(ids),done=0,results=[],cancelled=False)

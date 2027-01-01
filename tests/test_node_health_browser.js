@@ -131,6 +131,18 @@ let child,ws,profile;
     assert.match(await js("document.querySelector('#managedRuntimeSummary').title"),/活跃连接不受上限限制/);
     assert.equal(await js("(()=>{let e=document.querySelector('#managedRuntimeSummary');return e.scrollWidth<=e.clientWidth+1;})()"),true);
   }
+  if (!backendUrl) {
+    await js('selectedNodes=new Set([cfg.outbounds[31].name,cfg.outbounds[21].name]);renderNodes()');
+    await click('#nodeHealthBtn');
+    await until(()=>count('[data-health-id]:checked').then(n=>n===2),'inherit two checked nodes');
+    assert.deepEqual(await js('[...document.querySelectorAll("[data-health-id]:checked")].map(e=>e.dataset.healthId)'),['candidate-20','candidate-30']);
+    assert(await js('Math.abs(document.querySelector(".node-health-candidates .is-picked").getBoundingClientRect().top-document.querySelector(".node-health-candidates th").getBoundingClientRect().bottom)<2'));
+    await click('[data-health-id="candidate-20"]');
+    await js('refreshNodeHealth()');
+    assert.equal(await count('[data-health-id]:checked'),1);
+    await click('#modalRoot [data-close]');
+  }
+  await js('selectedNodes=new Set();renderNodes()');
   await click('#nodeHealthBtn');
   if (backendUrl) {
     await until(()=>count('.node-health-candidates tbody tr').then(n=>n===3),'three real API fixture candidates');

@@ -33,14 +33,21 @@ class TestHealth(unittest.IsolatedAsyncioTestCase):
             main._HEALTH[ids[4]]["failed_at"]=time.time()-8*86400
             main._health_observe(nodes[3],True)
             self.assertEqual({x["id"] for x in main._health_list()["candidates"]},set(ids[:3]))
+            nodes[3]["group"]=2
+            ids[3]=main._health_id(nodes[3])
+            self.assertIn(ids[3],{x["id"] for x in main._health_list()["available"]})
             async def probe(ob,lines):
                 name=ob['name']
-                return {"results":[{"target":lines[0],"attempted":True,"ok":False,"confirmed_failure":name=="1"}]}
+                if name=="2": main._health_observe(ob,True)
+                return {"results":[{"target":lines[0],"attempted":True,"ok":False,"confirmed_failure":True}]}
             with patch.object(main,"_health_probe",side_effect=probe),patch.object(main,"direct_internet_ok",new=AsyncMock(return_value=True)):
-                _,code=await main._health_request({"action":"test","ids":ids[:3]})
+                _,code=await main._health_request({"action":"test","ids":ids[:4]})
                 self.assertEqual(code,200)
                 await main._HEALTH_TASK
-            self.assertEqual([x["status"] for x in main._HEALTH_PROGRESS["results"]],["protected","invalid","unknown"])
+            self.assertEqual([x["status"] for x in main._HEALTH_PROGRESS["results"]],["protected","invalid","unknown","invalid"])
+            self.assertTrue(main.node_invalid(nodes[3]))
+            self.assertFalse(main.node_invalid(nodes[2]))
+            self.assertEqual((await main._health_request({"action":"test","ids":[ids[3]]}))[1],409)
             self.assertTrue(main.node_invalid(nodes[1]))
             self.assertNotIn(nodes[1],main.rank_failover_candidates(exclude="0"))
             main._HEALTH=None

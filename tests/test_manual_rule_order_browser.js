@@ -165,6 +165,10 @@ async function until(fn,note){for(let i=0;i<200;i++){const x=await fn();if(x)ret
   await cdp('Input.dispatchMouseEvent',{type:'mousePressed',x:cp.x,y:cp.y,button:'left',buttons:1,clickCount:1});
   await cdp('Input.dispatchMouseEvent',{type:'mouseReleased',x:cp.x,y:cp.y,button:'left',buttons:0,clickCount:1});
   assert.equal(await js('!!manualRuleDrag'),false);
+  const visibleOutbound=()=>js('[...document.querySelectorAll("#ruleList [data-act=outbound]")].filter(b=>b.offsetWidth).map(b=>b.closest(".card").dataset.i)');
+  assert.deepEqual(await visibleOutbound(),['0']);
+  await click(mainRule(0)+' strong');
+  assert.deepEqual(await visibleOutbound(),[]);
   await pick(0);assert.equal(await js('document.querySelectorAll("#ruleList input:checked").length'),1);
   assert.equal((await cfg())._version,unchanged._version);
   // Touch pointer through the explicit handle leaves body swipe scrolling.
@@ -179,8 +183,23 @@ async function until(fn,note){for(let i=0;i<200;i++){const x=await fn();if(x)ret
   await until(async()=>JSON.stringify(vals(await cfg()))===JSON.stringify(touchOrder),'touch handle persisted');
   await until(()=>js('!manualRuleOrderBusy&&!saving'),'touch saved');
   await js('document.querySelectorAll("#ruleList input:checked").forEach(e=>e.click())');
-  await pick(0);await pick(2);await click('#manualRuleOutboundBtn');
+  await pick(0);await click(mainRule(2)+' .card-body');
+  assert.deepEqual(await visibleOutbound(),['0','2']);
+  await click(mainRule(2)+' [data-act=outbound]');
   assert(await js('document.querySelector("#f-sync").checked'));
+  await js('document.querySelector("#f-batch-out").value="fixture-proxy";document.querySelector("#f-batch-out").onchange()');
+  await js('document.querySelector("#f-group").value="原联动组"');
+  const field=await coords('#f-group');
+  const mouseAtGroup=(type,x,buttons)=>cdp('Input.dispatchMouseEvent',{type,x,y:field.y,button:'left',buttons,clickCount:1});
+  await mouseAtGroup('mousePressed',field.x,1);
+  await mouseAtGroup('mouseMoved',5,1);
+  await mouseAtGroup('mouseReleased',5,0);
+  assert(await js('!!document.querySelector("#f-group")'),'dragging out must keep the dialog open');
+  assert(await js('(()=>{const e=document.querySelector("#f-group");return e.selectionStart===0 && e.selectionEnd===e.value.length})()'));
+  await mouseAtGroup('mousePressed',5,1);
+  await mouseAtGroup('mouseReleased',5,0);
+  assert(await js('!document.querySelector("#f-group")'),'backdrop click closes the dialog');
+  await click('#manualRuleOutboundBtn');
   await js('document.querySelector("#f-batch-out").value="fixture-proxy";document.querySelector("#f-batch-out").onchange()');
   await click('#f-idle');
   assert(!await js('document.querySelector("#f-sync").checked'));

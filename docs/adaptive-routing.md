@@ -197,6 +197,13 @@ flowchart TD
 6. 隔离验证通过。Python 的 test_observed_failover、test_node_health、test_node_groups、test_manual_rule_order、test_failover_toggle 共 35 项，覆盖冷却边界、重载、恢复、默认出口接管及撤回。Node 的 test_observed_failover_ui.js、test_node_health_ui.js 与 test_node_health_browser.js 通过，Chrome 使用随机回环模拟接口核验排序、标签、提示内容及健康检测弹窗。
 
 ### 节点健康检测
+选择分组后，`index.html` 的 `openNodeHealth` 固定当前分组、国家和区域筛选下的可见代理范围。每次 `refreshNodeHealth` 将七天待核实名单与 `main.py` 的 `_health_list` 返回的其余可用代理（available）合并后限定在此范围，后者标注「分组选择」。未选分组仍只列七天待核实项。勾选分组只控制范围，实际测试以弹窗勾选为准。节点和结果显示分组名。`_health_request` 校验当前有效 ID，排除直连和已失效项。`_health_run` 允许无失败历史的节点在全目标明确失败且本机联网正常时失效，仍保护默认出口、身份变化和本轮实际连接成功的节点。
+
+`invalidNodePanel` 展开后按 ID 单选或全选全部分组的失效节点，独立于主列表。删除时仅取仍在失效名单中的已选项，沿用 `batchDeleteNodes` 的确认、规则引用和保留出口检查。隔离验证通过健康检测、分组、自动切换共 27 项 Python 测试，test_node_health_ui.js 校验跨组勾选和批删目标，test_node_health_browser.js 核对模拟页面。未操作正式节点。
+
+打开弹窗时，`index.html` 的 `openNodeHealth` 通过 `pickedNames()` 记录当前出站列表可见且勾选的代理（包括默认全选）。`refreshNodeHealth` 首次读取成功后按名称匹配待核实名单，勾选对应 ID。`renderNodeHealthModal` 仅首次展示名单时滚动到列表顺序中的首个勾选项。检测运行中仍先显示结果，切回名单后定位。轮询不重新套用外部选择，弹窗内改选不回写，仍须手动开始检测。
+离线模拟验证了匹配、忽略名单外节点、首次定位和刷新保留改选及滚动位置。`tests/test_node_health_browser.js` 增加逆序勾选两项的定位回归，沙箱限制回环监听，未实跑浏览器。
+
 `GET /api/node-health` 读取最近七天实际失败且尚未成功的节点；以节点名和连接内容指纹作为 ID，失败历史与失效标记持久存于 `data/node_health.json`。此前未记录的实际失败不补造。成功连接或已有延迟测试成功清除待检记录。POST 同一路径支持 test / cancel / restore。节点串行，按现有配置的全部测试目标检测；每节点内最多 8 个目标并发，每目标限时 14 秒。部分成功保留；全部明确失败且本机网络正常才失效，测试器错误、配置变化、取消或当前默认出口不失效。失效节点保留配置，排除自动切换；指定失效节点时遵循原规则自动切换或丢弃连接，不回退直连。恢复显式撤销标记。回归：tests/test_node_health.py。
 
 #### 旧版失败历史一次性恢复
