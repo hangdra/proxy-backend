@@ -149,6 +149,18 @@ def isolated_backend(cfg, forced, fake_bin=None):
                     raise AssertionError(f"isolated native server exited with code {p.returncode}")
 
 class ControllerTests(unittest.TestCase):
+    def test_open_file_limit_respects_existing_limits(self):
+        for soft, hard, expected in [(256, native.resource.RLIM_INFINITY, 4096),
+                                     (256, 512, 512), (8192, 8192, None)]:
+            with self.subTest(soft=soft, hard=hard), patch.object(
+                native.resource, "getrlimit", return_value=(soft, hard)
+            ), patch.object(native.resource, "setrlimit") as setter:
+                native.raise_open_file_limit()
+                if expected is None:
+                    setter.assert_not_called()
+                else:
+                    setter.assert_called_once_with(native.resource.RLIMIT_NOFILE, (expected, hard))
+
     def test_reserve_all_ports_conflict_leaves_first_free(self):
         a,b,c=my_ports(3)
         with socket.socket() as old:

@@ -13,6 +13,7 @@ import pathlib
 import platform
 import plistlib
 import re
+import resource
 import shutil
 import shlex
 import signal
@@ -338,8 +339,22 @@ def ports_free():
         return True
 
 
+def raise_open_file_limit():
+    # Each forwarded connection needs two sockets, in addition to concurrent probes.
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = 4096 if hard == resource.RLIM_INFINITY else min(4096, hard)
+    if soft != resource.RLIM_INFINITY and soft < target:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        except (OSError, ValueError) as exc:
+            print(f"[原生服务] 无法提高文件描述符上限，沿用 {soft}：{exc}", file=sys.stderr)
+        else:
+            print(f"[原生服务] 文件描述符软上限 {soft} → {target}")
+
+
 def serve(data=DATA, forced=PORTS["forced"], *, idle_ttl=None):
     """The only code path that writes data, after claiming all three sockets."""
+    raise_open_file_limit()
     data = pathlib.Path(data).resolve()
     cfg = project_config(data)
     ensure_binaries(any(o.get("type")=="hysteria" for o in cfg["outbounds"]))
